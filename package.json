@@ -1,0 +1,40 @@
+{
+  "name": "woodlaser-studio",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "โปรแกรมออกแบบและแปลงภาพ/ลายเซ็นเป็นลายเส้นสำหรับพวงกุญแจไม้เลเซอร์ (LightBurn Ready)",
+  "scripts": {
+    "dev": "concurrently -n API,WEB -c blue,green \"tsx watch server/index.ts --port 3001\" \"vite --host\"",
+    "build": "tsc --noEmit && vite build",
+    "start": "tsx server/index.ts --port 3000",
+    "tunnel": "npx -y cloudflared tunnel --url http://localhost:3000"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "lucide-react": "^0.475.0",
+    "onnxruntime-node": "^1.31.1",
+    "potrace": "^2.1.8",
+    "qrcode": "^1.5.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "sharp": "^0.35.6"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.13.5",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "tailwindcss": "^4.0.9",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0"
+  }
+}

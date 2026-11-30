@@ -1,0 +1,14 @@
+node_modules
+dist
+.env
+.env.*
+!.env.example
+data/
+server/local-config.json
+server/back-logo-config.json
+server/orders.json
+server/order-designs
+server/ai-cache
+server/models/lineart/*.onnx
+*.log
+.ai-engine

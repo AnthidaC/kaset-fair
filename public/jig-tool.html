@@ -1,0 +1,1874 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ICSEC Jig Tool</title>
+<style>
+:root{--bg:#f6f5f2;--fg:#1d1c1a;--mut:#6b675f;--card:#ffffff;--line:#dcd8cf;--acc:#b4531a;--acc2:#8a3f12;--ok:#1f7a3d;--warn:#a05a00;--err:#b3261e;--inp:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#1b1a18;--fg:#ece9e2;--mut:#a29d92;--card:#262421;--line:#3d3a35;--acc:#e08a4b;--acc2:#f0a06a;--ok:#5cc77f;--warn:#e0a24b;--err:#ff8a80;--inp:#1f1d1b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,"Segoe UI",Tahoma,sans-serif}
+header{padding:18px 16px 6px;max-width:1280px;margin:0 auto}
+h1{font-size:21px;margin:0 0 2px}
+h2{font-size:17px;margin:0 0 10px}
+h3{font-size:14px;margin:14px 0 6px}
+p.sub{margin:0;color:var(--mut);font-size:13px}
+main{max-width:1280px;margin:0 auto;padding:10px 16px 40px;display:grid;grid-template-columns:minmax(0,1fr) 400px;gap:16px;align-items:start}
+@media (max-width:980px){main{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px}
+.side{position:sticky;top:10px;max-height:calc(100vh - 20px);overflow:auto;padding-right:2px}
+.side .card{margin-bottom:10px;padding:10px 12px}
+.side h2{font-size:15px;margin-bottom:6px}
+.side .corners{grid-template-columns:1fr 1fr;max-width:none}
+.side button{font-size:14px}
+#runeng{font-size:16px;padding:10px 14px}
+#sadj .cbtn{visibility:hidden;background:#fff3e0;border-color:#e0a050}
+#sadj.cmode .cbtn{visibility:visible}
+#sadj .cbtn.last{outline:2px solid var(--acc)}
+@media (max-width:980px){.side{position:static}}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{padding:4px 5px;text-align:left;border-bottom:1px solid var(--line);vertical-align:middle}
+th{font-weight:600;color:var(--mut);font-size:12px}
+input,select,button,textarea{font:inherit;color:var(--fg)}
+input[type=number],input[type=text],select{background:var(--inp);border:1px solid var(--line);border-radius:6px;padding:4px 6px;width:100%;min-width:0}
+input[type=range]{width:100%}
+button{background:var(--acc);color:#fff;border:0;border-radius:7px;padding:7px 12px;cursor:pointer}
+button:hover{background:var(--acc2)}
+button.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
+button.ghost:hover{background:var(--line)}
+button.sm{padding:3px 8px;font-size:12px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px 12px}
+@media (max-width:560px){.grid2,.grid3{grid-template-columns:1fr}}
+label.f{display:block;font-size:12px;color:var(--mut)}
+label.f>span{display:block;margin-bottom:2px}
+.note{font-size:12.5px;color:var(--mut);margin:6px 0}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}
+.slotlist{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:6px;margin-bottom:10px}
+.slotbtn{background:var(--inp);color:var(--fg);border:1px solid var(--line);text-align:left;padding:6px 8px;border-radius:8px;font-size:13px}
+.slotbtn:hover{background:var(--line)}
+.slotitem{display:flex;gap:5px;align-items:stretch}
+.slotitem>input{flex:0 0 20px;width:20px;height:20px;align-self:center;cursor:pointer}
+.slotitem .slotbtn{flex:1;min-width:0}
+.slotbtn.off{opacity:.55}
+.slotbtn.sel{border-color:var(--acc);outline:2px solid var(--acc)}
+.slotbtn small{display:block;color:var(--mut)}
+canvas{max-width:100%;display:block}
+#edcv{border:1px solid var(--line);background:#fff;width:100%;touch-action:none;cursor:default}
+#ov{width:100%;border:1px solid var(--line);border-radius:8px;background:#f4efe6;cursor:pointer}
+textarea{width:100%;height:110px;background:var(--inp);border:1px solid var(--line);border-radius:6px;font:12px/1.4 Consolas,monospace;padding:6px}
+code{background:var(--line);padding:0 4px;border-radius:4px;font-size:12.5px}
+.pill{display:inline-block;border:1px solid var(--line);border-radius:99px;padding:0 8px;font-size:12px;color:var(--mut)}
+details{margin-top:8px}summary{cursor:pointer;color:var(--mut);font-size:13px}
+.copy{font-family:Consolas,monospace;font-size:12px}
+.pill.ok{color:var(--ok);border-color:var(--ok)}.pill.warn{color:var(--warn);border-color:var(--warn)}.pill.err{color:var(--err);border-color:var(--err)}
+.jog{display:grid;grid-template-columns:repeat(3,46px);gap:4px}
+.jog button{padding:8px 0;font-size:16px;background:var(--inp);color:var(--fg);border:1px solid var(--line)}
+.jog button:hover:not(:disabled){background:var(--line)}
+button:disabled{opacity:.45;cursor:not-allowed}
+#slog{background:var(--inp);border:1px solid var(--line);border-radius:6px;font:12px/1.4 Consolas,monospace;padding:6px;height:90px;overflow:auto;white-space:pre-wrap;margin-top:8px}
+.corners{display:grid;grid-template-columns:1fr 1fr;gap:8px;max-width:520px}
+.corner{border:1px solid var(--line);border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:5px;align-items:stretch}
+.corner small{color:var(--mut);font:12px Consolas,monospace}
+.bar{height:10px;background:var(--line);border-radius:99px;overflow:hidden}
+.bar>i{display:block;height:100%;width:0;background:var(--acc)}
+</style>
+</head>
+<body>
+<header>
+  <h1>ICSEC Jig Tool</h1>
+  <p class="sub">Calibrate ตำแหน่งจากรูน็อต 4 มุมของจิ๊ก แล้วสร้าง G-code แกะภาพลงในช่องพวงกุญแจแต่ละช่อง (ใช้กับ LaserGRBL / AlgoLaser DIY Kit 5W)</p>
+</header>
+
+<main>
+<div>
+
+
+<section class="card" id="s1">
+  <h2>1) Calibrate ตำแหน่งด้วยรู 4 มุม</h2>
+  <p class="note">วางจิ๊กบนฐานให้แน่น แล้ว <b>Home</b> เครื่อง เปิดจุดชี้ตำแหน่งกำลังต่ำ (ปุ่ม <code>Laser 10%</code> หรือปุ่มจุดชี้ด้านล่าง) เลื่อนหัวให้จุดเลเซอร์อยู่<b>กึ่งกลางรู</b> แล้วกรอกค่า X,Y ที่ LaserGRBL แสดง (ช่อง MCO) ลงในตาราง ควรเข้าหาแต่ละรูจากทิศเดียวกันเสมอ (เช่น จากซ้ายล่างขึ้นไป) เพื่อตัดผลของ backlash ใส่อย่างน้อย 2 รู แนะนำครบ 4 รู</p>
+  <div class="row" style="margin-bottom:8px">
+    <label class="f" style="min-width:300px"><span>กำลังตั้งค่าจิ๊กอันไหน (แต่ละอัน calibrate แยกกัน)</span>
+      <select id="jigsel"><option value="A">จิ๊ก A (อันเต็ม แนวตั้ง)</option><option value="B">จิ๊ก B (อันที่สอง ยืนยันแค่ 2 รูล่าง ไม่ต้อง calibrate เต็ม)</option></select></label>
+  </div>
+  <div class="row" style="align-items:flex-start;flex-wrap:wrap;gap:14px">
+  <div style="flex:1;min-width:440px;overflow-x:auto">
+  <div class="row" id="bopts" style="margin-bottom:8px" hidden>
+    <label class="f" style="min-width:300px"><span>จุดยืนยันตำแหน่งของจิ๊ก B</span>
+      <select id="pmode"><option value="holesL">รูน็อตบนซ้าย + ล่างซ้าย</option><option value="rect">มุมในของสี่เหลี่ยมพวงกุญแจ (แนวตั้ง: บนซ้าย-บนขวา · แนวนอน: ขวาบน-ขวาล่าง)</option></select></label>
+    <label class="f" style="min-width:200px"><span>สี่เหลี่ยมพวงกุญแจที่ใช้อ้างอิง</span>
+      <select id="refslot"></select></label>
+    <div class="note" style="flex:1;min-width:200px">จิ๊ก B มีแค่ครึ่งซ้าย: สี่เหลี่ยมใหญ่ + พวงกุญแจซ้าย 3 ช่อง</div>
+  </div>
+  <table>
+    <thead><tr><th>รู</th><th>ตามไฟล์ X</th><th>ตามไฟล์ Y</th><th>วัดจริง X</th><th>วัดจริง Y</th><th>คลาด (มม.)</th><th>ทำนาย / สั่งเครื่อง</th></tr></thead>
+    <tbody id="caltb"></tbody>
+  </table>
+  </div>
+  <div style="flex:0 0 auto"><b style="font-size:13px">ผังบนเครื่อง (มองจากด้านบน)</b><br><canvas id="mview" style="border:1px solid #bbb;border-radius:6px;max-width:100%"></canvas><div class="note" id="mvnote" style="max-width:360px"></div></div>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <label class="f" style="min-width:210px"><span>วิธีคำนวณ (ใช้เมื่อกรอก ≥3 รู)</span>
+      <select id="calmode"><option value="sim">หมุน + เลื่อน + สเกลเดียวกัน (แนะนำ)</option><option value="aff">Affine (สเกล X/Y แยกกัน)</option></select></label>
+    <label class="f" style="min-width:230px"><span>การวางจิ๊กบนเครื่อง</span>
+      <select id="orient"><option value="0">แนวตั้ง (วางตามไฟล์)</option><option value="90">หมุน 90° ทวนเข็ม (ท้ายจิ๊ก → ขวา)</option><option value="-90">หมุน 90° ตามเข็ม (ท้ายจิ๊ก → ซ้าย)</option><option value="180">หมุน 180°</option></select></label>
+    <label style="display:flex;gap:6px;align-items:center;font-size:13px"><input type="checkbox" id="lockscale"> ล็อกสเกล 100% เมื่อใช้ 2 รู</label>
+    <button class="ghost sm" id="calclear">ล้างค่า calibrate</button>
+  </div>
+  <p class="note">ใช้ 2 รูได้: กดบันทึกเฉพาะ 2 รูที่ <b>อยู่ทแยงมุมกัน</b> (ห่างกันมากที่สุด จะได้มุมหมุนแม่น) ปล่อยอีก 2 รูว่างไว้ ปุ่มบันทึกจะบอกว่าแต่ละรูของจิ๊กอยู่มุมไหนบนเครื่องตามการวางที่เลือก</p>
+  <div id="calinfo" class="note"></div>
+  <h3>ตรวจรู 4 มุมหลัง calibrate</h3>
+  <p class="note">สร้างโค้ดให้หัวเดินไปหยุดที่แต่ละรู (จุดชี้กำลังต่ำ) ดูว่าจุดอยู่กลางรูหรือไม่ กำลังตั้งต่ำมากให้เห็นแค่จุดสลัว ไม่ไหม้ไม้</p>
+  <div class="row">
+    <label class="f" style="width:110px"><span>กำลังจุดชี้ (S)</span><input type="number" id="g_ptrS" min="1" max="50"></label>
+    <label class="f" style="width:130px"><span>ค้างต่อจุด (วินาที)</span><input type="number" id="g_ptrT" min="0.5" step="0.5"></label>
+    <button id="runptr" class="needser">▶ ให้หัวไปตรวจรู 4 มุมเลย</button>
+    <button id="dlptr" class="ghost">ดาวน์โหลดโค้ดตรวจรู (.nc)</button>
+  </div>
+</section>
+
+<section class="card" id="s2">
+  <h2>2) ภาพในแต่ละช่อง</h2>
+  <div class="row" style="margin-bottom:6px"><b style="font-size:13px">เลือกช่องที่จะแกะ (ติ๊ก = แกะ):</b><button class="ghost sm" id="allon">เลือกทั้งหมด</button><button class="ghost sm" id="noneon">ไม่เลือกเลย</button><button class="ghost sm" id="imgon">เลือกเฉพาะช่องที่มีภาพ</button></div>
+  <div class="slotlist" id="slotlist"></div>
+  <div id="ed" hidden>
+    <div class="row" style="justify-content:space-between;margin-bottom:6px">
+      <b id="edname"></b>
+      <span class="pill" id="edinfo"></span>
+    </div>
+    <div class="grid2">
+      <div>
+        <canvas id="edcv" width="10" height="10"></canvas>
+        <p class="note">ล็อกการลาก/ซูมบนภาพไว้กันเผลอเปลี่ยนขนาด (ติ๊กปลดล็อกทางขวาหากต้องการปรับด้วยเมาส์)</p>
+      </div>
+      <div>
+        <label class="f"><span>เลือกไฟล์ภาพ (PNG / JPG / SVG)</span><input type="file" id="file" accept="image/*"></label>
+        <div class="row" style="margin:6px 0"><button class="ghost sm" id="clearimg">ล้างภาพ</button><button class="ghost sm" id="resetpos">รีเซ็ตตำแหน่ง</button></div>
+        <label style="display:flex;gap:6px;align-items:center;font-size:12.5px;margin:4px 0 6px"><input type="checkbox" id="p_unlock_drag"> ปลดล็อกลาก/ซูมบนภาพพรีวิว (ปกติล็อกไว้กันเผลอย่อ/ขยาย)</label>
+        <label class="f"><span>วิธีแปลงภาพ</span>
+          <select id="p_mode"><option value="dither">Dither (ขาว-ดำ แบบจุด เหมาะกับรูปถ่าย)</option><option value="thr">Threshold (ขาว-ดำ คมชัด เหมาะกับโลโก้)</option><option value="gray">Grayscale (ปรับกำลังตามความเข้ม)</option></select></label>
+        <div class="grid2" style="margin-top:6px">
+          <label class="f"><span>Threshold <b id="v_thr"></b></span><input type="range" id="p_thr" min="1" max="254"></label>
+          <label class="f"><span>ความสว่าง <b id="v_bri"></b></span><input type="range" id="p_bri" min="-100" max="100"></label>
+          <label class="f"><span>คอนทราสต์ <b id="v_con"></b></span><input type="range" id="p_con" min="-80" max="200"></label>
+          <label class="f"><span>ขอบเว้นในช่อง (มม.)</span><input type="number" id="p_margin" min="0" step="0.5"></label>
+          <label class="f"><span>ขนาด (%)</span><input type="number" id="p_scale" min="5" max="800" step="1"></label>
+          <label class="f"><span>หมุน (องศา)</span><input type="number" id="p_rot" step="1"></label>
+          <label class="f"><span>เลื่อน X (มม.)</span><input type="number" id="p_ox" step="0.1"></label>
+          <label class="f"><span>เลื่อน Y (มม.)</span><input type="number" id="p_oy" step="0.1"></label>
+          <label class="f"><span>ความแรง S สูงสุด (ว่าง/0 = ใช้ค่ารวม)</span><input type="number" id="p_smax" min="0" max="1000" step="10" placeholder="ค่ารวม"></label>
+          <label class="f"><span>ความเร็วแกะ mm/min (ว่าง/0 = ค่ารวม)</span><input type="number" id="p_feed" min="0" step="100" placeholder="ค่ารวม"></label>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <label><input type="checkbox" id="p_flip"> กลับหัว 180° (แถวที่วางหัวกลับในจิ๊ก)</label>
+          <button class="ghost sm" id="rowcopy">ใช้ความแรง/ความเร็ว/เก็บขอบนี้กับทั้งแถว</button>
+        </div>
+        <div style="margin-top:8px;padding:8px;border:1px dashed var(--line);border-radius:8px">
+          <label><input type="checkbox" id="p_edge"> <b>ยิงซ้ำเก็บขอบ</b> (รอบเร็ว วิ่งตามเส้นขอบของรูปทรงในภาพ หลังแกะเสร็จ ช่วยให้ขอบคม)</label>
+          <div class="grid2" style="margin-top:6px">
+            <label class="f"><span>ความแรงเก็บขอบ S (ว่าง = เท่า S ของช่อง)</span><input type="number" id="p_edgeS" min="0" max="1000" step="10" placeholder="เท่าช่อง"></label>
+            <label class="f"><span>ความเร็วเก็บขอบ mm/min (ว่าง = 4000)</span><input type="number" id="p_edgeF" min="0" step="100" placeholder="4000"></label>
+          </div>
+          <p class="note" style="margin:4px 0 0">ขอบคิดจากค่า Threshold ของภาพ (เส้นสีแดงในพรีวิว) ปรับ Threshold ถ้าเส้นขอบไม่ตรงรูป</p>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <label><input type="checkbox" id="p_inv"> กลับสี (แกะส่วนสว่าง)</label>
+          <label><input type="checkbox" id="p_on"> ใช้ช่องนี้ตอนสร้างโค้ด</label>
+        </div>
+      </div>
+    </div>
+  </div>
+  <details>
+    <summary>ปรับตำแหน่ง/ขนาดช่อง (มม. ตามพิกัดในไฟล์ จุดกำเนิดมุมซ้ายล่างของหน้ากระดาษ 300×300)</summary>
+    <table><thead><tr><th>ช่อง</th><th>กลาง X</th><th>กลาง Y</th><th>กว้าง</th><th>สูง</th></tr></thead><tbody id="geotb"></tbody></table>
+    <p class="note">ค่าเริ่มต้นดึงมาจาก ICSEC-Keychain-big1_test.svg ช่องแถว 1–2 ใช้ส่วนตัวสี่เหลี่ยมของพวงกุญแจ ช่องแถว 3 ใช้วงกลมใหญ่ (ไม่รวมห่วงเล็ก) ถ้าชิ้นงานจริงเล็กหรือใหญ่กว่านี้ ปรับได้ที่นี่</p>
+  </details>
+</section>
+
+<section class="card" id="s3">
+  <h2>3) สร้าง G-code</h2>
+  <div class="grid3">
+    <label class="f"><span>ความเร็วแกะ (mm/min)</span><input type="number" id="g_feed" min="100" step="100"></label>
+    <label class="f"><span>S สูงสุด (≤ $30)</span><input type="number" id="g_smax" min="1" max="1000"></label>
+    <label class="f"><span>S ต่ำสุด (โหมด Grayscale)</span><input type="number" id="g_smin" min="0" max="1000"></label>
+    <label class="f"><span>ระยะระหว่างเส้น/จุด (มม.)</span><input type="number" id="g_res" min="0.03" max="0.5" step="0.01"></label>
+    <label class="f"><span>จำนวนรอบ</span><input type="number" id="g_passes" min="1" max="10"></label>
+    <label class="f"><span>Overscan ปลายเส้น (มม.)</span><input type="number" id="g_os" min="0" max="10" step="0.5"></label>
+    <label class="f"><span>โหมดเลเซอร์</span><select id="g_lm"><option value="M4">M4 Dynamic (แนะนำสำหรับแกะภาพ)</option><option value="M3">M3 Constant</option></select></label>
+    <label class="f"><span>พื้นที่เครื่อง X สูงสุด</span><input type="number" id="g_maxx"></label>
+    <label class="f"><span>พื้นที่เครื่อง Y สูงสุด</span><input type="number" id="g_maxy"></label>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <label><input type="checkbox" id="g_merge"> <b>แกะต่อเนื่องข้ามช่อง</b> (รวมช่องที่อยู่แถวเดียวกันเป็นเส้นสแกนยาว ไม่ไล่จบทีละช่อง)</label>
+    <label><input type="checkbox" id="g_bidir"> แกะไป-กลับ (เร็วขึ้น ถ้า backlash แกน X น้อย)</label>
+    <label><input type="checkbox" id="g_g10"> ใช้พิกัดเครื่อง (ใส่ <code>G92.1</code> และ <code>G10 L2 P1 X0 Y0</code> ที่หัวไฟล์)</label>
+  </div>
+  <p class="note">ข้อสำคัญ: ค่าที่กรอกตอน calibrate ต้องเป็นค่าชุดเดียวกับที่โค้ดใช้ ถ้ากรอกจากช่อง MCO (พิกัดเครื่อง) ให้ติ๊กข้อข้างบน ถ้ากรอกจากพิกัดงานที่มี <code>G92</code> อยู่ ให้ไม่ติ๊ก และห้ามเปลี่ยน <code>G92</code> หลังจากนั้น</p>
+  <div class="row" style="margin-top:6px">
+    <button id="gen">สร้างโค้ดแกะภาพ (.nc)</button>
+    <button id="genframe" class="ghost">โค้ดวาดขอบช่อง (ทดสอบตำแหน่ง)</button>
+    <label class="f" style="width:110px"><span>กำลังวาดขอบ (S)</span><input type="number" id="g_frameS" min="1" max="1000"></label>
+    <label class="f" style="width:130px"><span>ความเร็วขอบ (mm/min)</span><input type="number" id="g_frameF" min="100" step="100"></label>
+  </div>
+  <div id="geninfo" class="note"></div>
+  <textarea id="gentxt" readonly placeholder="ตัวอย่างโค้ดจะแสดงที่นี่ (30 บรรทัดแรก)"></textarea>
+  <p class="note">ใน LaserGRBL เปิดไฟล์ด้วย File → Open File ตั้ง LaserGRBL ให้เริ่มจากตำแหน่งปัจจุบันไม่ได้ จึงควร <code>$H</code> ก่อนรันทุกครั้ง ทดสอบกับกระดาษ/ไม้เศษก่อน และอย่าทิ้งเครื่องขณะทำงาน</p>
+</section>
+
+</div>
+
+<aside class="side">
+<section class="card" id="s0">
+  <h2>ควบคุมเครื่อง</h2>
+  <details><summary>วิธีเชื่อมต่อ</summary><p class="note">ใช้ได้ใน Chrome หรือ Edge บนคอมพิวเตอร์ <b>ปิด LaserGRBL ก่อน</b> เพราะพอร์ต COM ใช้ได้ทีละโปรแกรม กดเชื่อมต่อแล้วเลือกพอร์ตของเครื่อง (ความเร็ว 115200 ตั้งให้แล้ว)</p></details>
+  <div class="row">
+    <button id="conn">เชื่อมต่อเครื่อง</button>
+    <span id="sstate" class="pill">ไม่ได้เชื่อมต่อ</span>
+    <span id="spos" class="pill">X – Y –</span>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <button class="ghost needser" id="bhome">Home ($H)</button>
+    <button class="ghost needser" id="bunlock">Unlock ($X)</button>
+    <button class="ghost needser" id="bptroff">ปิดเลเซอร์ (M5)</button>
+    <button class="needser" id="bestop" style="background:var(--err)">หยุดฉุกเฉิน (Reset)</button>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <label><input type="checkbox" id="ptrfollow" class="needser"> <b>เปิดจุดชี้ตำแหน่ง</b> (เลเซอร์ S<span id="ptrSlbl">10</span> ติดตลอดเวลาที่เลื่อนหัว ปรับ S ได้ที่หัวข้อ 1 สูงสุด 50)</label>
+  </div>
+  <div class="row" style="margin-top:10px;align-items:flex-start;gap:20px">
+    <div class="jog">
+      <span></span><button class="needser" data-jog="0,1">↑</button><span></span>
+      <button class="needser" data-jog="-1,0">←</button><span></span><button class="needser" data-jog="1,0">→</button>
+      <span></span><button class="needser" data-jog="0,-1">↓</button><span></span>
+    </div>
+    <div style="min-width:180px">
+      <label class="f"><span>ระยะต่อการกด (มม.)</span>
+        <select id="jstep"><option>0.1</option><option>0.5</option><option>1</option><option selected>5</option><option>10</option><option>50</option></select></label>
+      <label class="f" style="margin-top:6px"><span>ความเร็วเลื่อน (mm/min)</span>
+        <select id="jfeed"><option>500</option><option>1500</option><option selected>3000</option><option>6000</option></select></label>
+    </div>
+    <div style="flex:1;min-width:200px">
+      <label class="f"><span>ส่งคำสั่งเอง (Enter)</span><input type="text" id="rawcmd" class="needser" placeholder="เช่น $$ หรือ G0 X100 Y100"></label>
+    </div>
+  </div>
+  <h3>บันทึกตำแหน่งรู 4 มุม</h3>
+  <p class="note">เปิดจุดชี้ เลื่อนหัวให้จุดอยู่กลางรู แล้วกดปุ่มของมุมนั้น (จัดวางตรงกับมุมของจิ๊ก) ปุ่ม "ไป" ใช้ส่งหัวไปยังรูตามค่าที่คำนวณจากที่บันทึกไว้แล้ว</p>
+  <div class="corners">
+    <div class="corner"><button class="needser" data-grab="TL">บันทึก ซ้ายบน</button><small id="cs_TL">ยังไม่บันทึก</small><button class="ghost sm needser" data-goto="TL">ไปที่รู</button></div>
+    <div class="corner"><button class="needser" data-grab="TR">บันทึก ขวาบน</button><small id="cs_TR">ยังไม่บันทึก</small><button class="ghost sm needser" data-goto="TR">ไปที่รู</button></div>
+    <div class="corner"><button class="needser" data-grab="BL">บันทึก ซ้ายล่าง</button><small id="cs_BL">ยังไม่บันทึก</small><button class="ghost sm needser" data-goto="BL">ไปที่รู</button></div>
+    <div class="corner"><button class="needser" data-grab="BR">บันทึก ขวาล่าง</button><small id="cs_BR">ยังไม่บันทึก</small><button class="ghost sm needser" data-goto="BR">ไปที่รู</button></div>
+    <div class="corner" style="display:none"><button class="needser" data-grab="RA">บันทึก มุม A</button><small id="cs_RA">ยังไม่บันทึก</small><button class="ghost sm needser" data-goto="RA">ไปที่มุม</button></div>
+    <div class="corner" style="display:none"><button class="needser" data-grab="RB">บันทึก มุม B</button><small id="cs_RB">ยังไม่บันทึก</small><button class="ghost sm needser" data-goto="RB">ไปที่มุม</button></div>
+  </div>
+  <div id="slog"></div>
+</section>
+  <div class="card" id="srun">
+  <h2>สั่งงาน</h2>
+  <div class="row">
+    <button id="runeng" class="needser">▶ สั่งแกะภาพเลย</button>
+    <button id="runframe" class="ghost needser">▶ วาดขอบช่อง</button>
+    <button id="jpause" class="ghost needser">⏸ พัก</button>
+    <button id="jresume" class="ghost needser">⏵ ต่อ</button>
+    <button id="jstop" class="ghost needser" style="color:var(--err)">⏹ หยุด</button>
+  </div>
+  <div class="bar" style="margin-top:8px"><i id="jbar"></i></div>
+  <div class="note" id="jtxt">ยังไม่มีงานที่กำลังรัน</div>
+  </div>
+  <div class="card" id="sadj">
+    <h2>ปรับศูนย์ช่อง: <span id="adjname" style="font-weight:400">(ยังไม่ได้เลือกช่อง)</span></h2>
+    <div class="row" style="align-items:flex-start;gap:14px">
+      <div class="jog">
+        <button class="cbtn needser" data-corner="TL" title="จุดชี้ไปหยุดที่มุมซ้ายบนของช่อง">↖</button><button data-nudge="0,1" title="เลื่อนขึ้น (+Y)">↑</button><button class="cbtn needser" data-corner="TR" title="จุดชี้ไปหยุดที่มุมขวาบนของช่อง">↗</button>
+        <button data-nudge="-1,0" title="เลื่อนซ้าย (-X)">←</button><button id="adjreset" class="ghost" title="คืนค่าเดิมของช่องนี้ (ศูนย์และขนาด)">⟲</button><button data-nudge="1,0" title="เลื่อนขวา (+X)">→</button>
+        <button class="cbtn needser" data-corner="BL" title="จุดชี้ไปหยุดที่มุมซ้ายล่างของช่อง">↙</button><button data-nudge="0,-1" title="เลื่อนลง (-Y)">↓</button><button class="cbtn needser" data-corner="BR" title="จุดชี้ไปหยุดที่มุมขวาล่างของช่อง">↘</button>
+      </div>
+      <div style="min-width:130px;flex:1">
+        <label class="f"><span>ระยะต่อการกด (มม.)</span><select id="adjstep"><option>0.05</option><option selected>0.1</option><option>0.25</option><option>0.5</option><option>1</option><option>2</option></select></label>
+        <label class="f" style="margin-top:6px"><span>วนกี่รอบต่อการกด</span><input type="number" id="adjn" min="1" max="50" value="3"></label>
+        <label style="display:flex;gap:6px;align-items:center;font-size:13px;margin-top:6px"><input type="checkbox" id="adjcorner"> <b>เช็คมุม</b></label>
+      </div>
+    </div>
+    <div class="row" style="margin-top:8px;gap:6px">
+      <b style="font-size:13px">ขนาดช่อง:</b>
+      <span class="pill">กว้าง</span><button class="ghost sm" data-size="-1,0">−</button><button class="ghost sm" data-size="1,0">+</button>
+      <span class="pill">สูง</span><button class="ghost sm" data-size="0,-1">−</button><button class="ghost sm" data-size="0,1">+</button>
+      <span class="pill">ทั้งคู่</span><button class="ghost sm" data-size="-1,-1">−</button><button class="ghost sm" data-size="1,1">+</button>
+    </div>
+    <div class="note" id="adjinfo">เลือกช่องในรายการหรือบนภาพรวม แล้วกดลูกศรเพื่อเลื่อนศูนย์กลางของช่อง (ทิศตามที่เห็นบนเครื่อง) ⟲ = คืนค่าเดิม</div>
+    <div class="row">
+      <button class="needser" id="adjloop">▶ วนรอบช่อง</button>
+      <button class="needser" id="adjx">▶ กากบาท X</button>
+      <button class="needser" id="adjboth">▶ วนรอบ + X</button>
+    </div>
+    <div class="note">ใช้จุดชี้กำลังต่ำ (ค่า "กำลังวาดขอบ" ในหัวข้อ 3) ไม่ไหม้ไม้ เส้น X ลากมุมต่อมุมของพื้นที่แกะ จุดตัดคือศูนย์กลาง</div>
+  </div>
+  <div class="card" id="sfile">
+    <h2>ไฟล์การตั้งค่า</h2>
+    <div class="row">
+      <button id="expset" class="ghost">⬇ ส่งออกการตั้งค่า (.json)</button>
+      <button id="impset" class="ghost">⬆ นำเข้าการตั้งค่า</button>
+      <input type="file" id="impfile" accept=".json,application/json" hidden>
+    </div>
+    <div class="row" style="margin-top:6px">
+      <button id="expimgs" class="ghost">📁 ส่งออกรูปเป็นโฟลเดอร์</button>
+      <button id="impimgs" class="ghost">📁 นำเข้ารูปจากโฟลเดอร์</button>
+      <input type="file" id="impdir" webkitdirectory multiple hidden>
+    </div>
+    <div class="note" id="setmsg"><b>การตั้งค่า</b> (.json) คุมทุกอย่าง: calibrate, ศูนย์/ขนาดช่อง, ขนาดและตำแหน่งภาพ, กำลัง ความเร็ว กลับหัว ติ๊กเลือก · <b>รูป</b> เก็บเป็นไฟล์ภาพจริงในโฟลเดอร์ ตั้งชื่อตามรหัสช่อง เช่น <code>k1l.png</code> <code>b_sq.jpg</code> (ไฟล์ภาพต้นฉบับ ไม่แปลง)</div>
+  </div>
+  <div class="card">
+    <details open><summary><b>ภาพรวมจิ๊ก</b></summary>
+    <canvas id="ov" width="460" height="520"></canvas>
+    <p class="note">คลิกช่องเพื่อเลือก (พิกัดตามไฟล์ ยังไม่รวมการ calibrate) วงเล็กสีแดงคือรูน็อต 4 มุม</p></details>
+  </div>
+</aside>
+</main>
+
+<script>
+(function(){
+'use strict';
+const $=(s,r)=>(r||document).querySelector(s);
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+const KEY='icsecJig.v1';
+
+/* ---------- ข้อมูลจิ๊ก (มม. ระบบพิกัด y ขึ้นบน หน้ากระดาษ 300x300 จากไฟล์ SVG) ---------- */
+const HOLES0=[
+  {id:'TL',name:'บนซ้าย',x:45,y:270},
+  {id:'TR',name:'บนขวา',x:255,y:270},
+  {id:'BR',name:'ล่างขวา',x:255,y:30},
+  {id:'BL',name:'ล่างซ้าย',x:45,y:30}
+];
+const PLATE={x:40,y:25,w:220,h:250};
+const SLOTS=[
+  {id:'sq',  name:'สี่เหลี่ยมใหญ่', shape:'rect',    cx:100,    cy:217.12,w:89,   h:89},
+  {id:'ci',  name:'วงกลมใหญ่',      shape:'ellipse', cx:200,    cy:217.12,w:89,   h:89},
+  {id:'k1l', name:'แถว 1 ซ้าย',      shape:'rect',    cx:118.68, cy:138.37,w:52.7, h:32.2},
+  {id:'k1r', name:'แถว 1 ขวา',       shape:'rect',    cx:181.33, cy:138.37,w:52.7, h:32.2},
+  {id:'k2l', name:'แถว 2 ซ้าย',      shape:'rect',    cx:122.68, cy:98.37, w:44.7, h:30},
+  {id:'k2r', name:'แถว 2 ขวา',       shape:'rect',    cx:177.33, cy:98.37, w:44.7, h:30},
+  {id:'k3l', name:'แถว 3 ซ้าย (กลม)',shape:'ellipse', cx:125.03, cy:58.37, w:40,   h:40},
+  {id:'k3r', name:'แถว 3 ขวา (กลม)', shape:'ellipse', cx:174.98, cy:58.37, w:40,   h:40}
+];
+SLOTS.forEach(s=>{s.jig='A';});
+SLOTS.filter(s=>s.id==='sq'||/l$/.test(s.id)).forEach(s=>SLOTS.push(Object.assign({},s,{id:'b_'+s.id,name:'จิ๊ก B · '+s.name,jig:'B'})));
+const DEF_G={feed:2000,smax:800,smin:0,res:0.1,passes:1,lm:'M4',os:2,bidir:false,merge:true,g10:true,maxx:400,maxy:400,frameS:10,frameF:1500,ptrS:10,ptrT:1.5};
+const DEF_SLOT={mode:'dither',thr:128,bri:0,con:0,inv:false,scale:100,ox:0,oy:0,rot:0,margin:1.5,on:true,flip:false,smax:0,feed:0,edge:false,edgeS:0,edgeF:0};
+const rowOf=id=>{const m=/k(\d)/.exec(id);return m?m[1]:'big';};
+
+/* ---------- state ---------- */
+let state=load();
+const imgs={};      // id -> Image
+const imgFiles={};  // id -> ไฟล์ภาพต้นฉบับ (Blob/File) ใช้ส่งออกเป็นโฟลเดอร์โดยไม่แปลงภาพ
+const cache={};     // id -> {key,P}
+let sel=null;
+const ID_T=()=>({a:1,b:0,c:0,d:1,tx:0,ty:0,n:0,kind:'none'});
+let T=ID_T();
+const Ts={A:ID_T(),B:ID_T()};
+let cur='A';   // จิ๊กที่กำลังแก้ใน UI
+const jg=j=>(j==='B'?state.jigB:state);
+const jigReady=j=>j==='A'||Ts[j].n>=2;
+
+function load(src){
+  let s={};
+  if(src&&typeof src==='object') s=src;
+  else{try{s=JSON.parse(localStorage.getItem(KEY)||'{}')||{};}catch(e){}}
+  const st={
+    cal:s.cal||{}, mode:s.mode||'sim', orient:(s.orient===undefined?0:s.orient), lock:(s.lock===undefined?true:s.lock),
+    holes:HOLES0.map(h=>Object.assign({id:h.id,x:h.x,y:h.y},(s.holes||[]).find(q=>q.id===h.id)||{})),
+    jigB:Object.assign({cal:{},mode:'sim',orient:0,lock:true,pmode:'holesL',refSlot:'b_k1l'},(s.jigB&&s.jigB.v===3)?s.jigB:{},{v:3},{holes:HOLES0.map(h=>Object.assign({id:h.id,x:h.x,y:h.y},((s.jigB||{}).holes||[]).find(q=>q.id===h.id)||{}))}),
+    g:Object.assign({},DEF_G,s.g||{}),
+    slots:{}, geo:s.geo||{}
+  };
+  SLOTS.forEach(sl=>{st.slots[sl.id]=Object.assign({},DEF_SLOT,(sl.jig==='B'&&/(ci|r)$/.test(sl.id))?{on:false}:{},rowOf(sl.id)==='2'?{flip:true}:{},(s.slots||{})[sl.id]||{});});
+  if(!s.v4){st.slots.sq.on=true;st.slots.ci.on=true;} // คืนค่าสี่เหลี่ยม/วงกลมใหญ่ของจิ๊ก A ให้ใช้งานได้
+  st.v4=1;
+  return st;
+}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(state));}catch(e){}}
+const geo=s=>Object.assign({},s,state.geo[s.id]||{});
+
+/* ---------- Calibration ---------- */
+function solve2(m,v){ // m 2x2, v 2
+  const det=m[0][0]*m[1][1]-m[0][1]*m[1][0];
+  if(Math.abs(det)<1e-9) return null;
+  return [(v[0]*m[1][1]-v[1]*m[0][1])/det,(m[0][0]*v[1]-m[1][0]*v[0])/det];
+}
+function computeT(){Ts.A=computeOne(state);Ts.B=computeOne(state.jigB);T=Ts[cur];}
+/* จุดอ้างอิงมุมสี่เหลี่ยมของช่องพวงกุญแจ (จิ๊ก B): แนวตั้ง/180° ใช้ขอบบน ซ้าย-ขวา · แนวนอน (±90°) ใช้ขอบขวา บน-ล่าง (ตามที่มองบนเครื่อง) */
+function refPoints(G){
+  const s=SLOTS.find(q=>q.id===G.refSlot)||SLOTS.find(q=>q.id==='b_k1l'),g=geo(s);
+  const o=G.orient,th=o*Math.PI/180,c=Math.cos(th),sn=Math.sin(th);
+  const cs=[[-1,-1],[1,-1],[1,1],[-1,1]].map(([sx,sy])=>{const dx=sx*g.w/2,dy=sy*g.h/2;return {x:g.cx+dx,y:g.cy+dy,rx:dx*c-dy*sn,ry:dx*sn+dy*c};});
+  const vert=Math.abs(o)===90;
+  const two=cs.filter(p=>vert?p.rx>0:p.ry>0).sort((a,b)=>vert?b.ry-a.ry:a.rx-b.rx);
+  return two.map((p,i)=>({id:i?'RB':'RA',x:p.x,y:p.y,name:'มุม'+(p.ry>0?'บน':'ล่าง')+(p.rx<0?'ซ้าย':'ขวา')}));
+}
+function activeHoles(G){
+  if(G===state.jigB){
+    if(G.pmode==='rect') return refPoints(G);
+    const want=G.pmode==='holesL'?['TL','BL']:(G.pmode==='holesR'?['TR','BR']:['BL','BR']);
+    return G.holes.filter(h=>want.includes(h.id));
+  }
+  return G.holes;
+}
+function computeOne(G){
+  const pairs=[];
+  activeHoles(G).forEach(h=>{
+    const c=G.cal[h.id];
+    if(c&&isFinite(c.x)&&isFinite(c.y)) pairs.push({id:h.id,p:[h.x,h.y],q:[c.x,c.y]});
+  });
+  const n=pairs.length;
+  let t={a:1,b:0,c:0,d:1,tx:0,ty:0,n:n,kind:'none'};
+  if(n===0){return t;}
+  const mp=[0,0],mq=[0,0];
+  pairs.forEach(r=>{mp[0]+=r.p[0]/n;mp[1]+=r.p[1]/n;mq[0]+=r.q[0]/n;mq[1]+=r.q[1]/n;});
+  if(n===1){
+    t.tx=mq[0]-mp[0];t.ty=mq[1]-mp[1];t.kind='shift';return t;
+  }
+  const useAff=(n>=3&&G.mode==='aff');
+  if(!useAff){
+    let nr=0,ni=0,den=0;
+    pairs.forEach(r=>{
+      const px=r.p[0]-mp[0],py=r.p[1]-mp[1],qx=r.q[0]-mq[0],qy=r.q[1]-mq[1];
+      nr+=px*qx+py*qy; ni+=px*qy-py*qx; den+=px*px+py*py;
+    });
+    if(den<1e-9){return t;}
+    const zr=nr/den,zi=ni/den;
+    const mag=Math.hypot(zr,zi);t.meas=mag;
+    if(n===2&&G.lock&&mag>1e-9){t.a=zr/mag;t.b=-zi/mag;t.c=zi/mag;t.d=zr/mag;t.kind='lock';}
+    else{t.a=zr;t.b=-zi;t.c=zi;t.d=zr;t.kind='sim';}
+  }else{
+    let sxx=0,sxy=0,syy=0,bx=[0,0],by=[0,0];
+    pairs.forEach(r=>{
+      const px=r.p[0]-mp[0],py=r.p[1]-mp[1],qx=r.q[0]-mq[0],qy=r.q[1]-mq[1];
+      sxx+=px*px;sxy+=px*py;syy+=py*py;
+      bx[0]+=px*qx;bx[1]+=py*qx;by[0]+=px*qy;by[1]+=py*qy;
+    });
+    const m=[[sxx,sxy],[sxy,syy]];
+    const r1=solve2(m,bx),r2=solve2(m,by);
+    if(!r1||!r2){return t;}
+    t.a=r1[0];t.b=r1[1];t.c=r2[0];t.d=r2[1];t.kind='aff';
+  }
+  t.tx=mq[0]-(t.a*mp[0]+t.b*mp[1]);
+  t.ty=mq[1]-(t.c*mp[0]+t.d*mp[1]);
+  return t;
+}
+const map=(x,y,j)=>{const t=Ts[j||'A'];return [t.a*x+t.b*y+t.tx,t.c*x+t.d*y+t.ty];};
+function setJig(j){
+  cur=j;const G=jg(j);
+  $('#jigsel').value=j;
+  $('#orient').value=String(G.orient);$('#lockscale').checked=G.lock;$('#calmode').value=G.mode;
+  $('#bopts').hidden=(j!=='B');
+  if(j==='B'){$('#pmode').value=G.pmode;$('#refslot').value=G.refSlot;}
+  buildCalTable();refreshCal();render();
+}
+
+function buildCalTable(){
+  const tb=$('#caltb');tb.innerHTML='';
+  const G=jg(cur);
+  activeHoles(G).forEach((h,i)=>{
+    const tr=document.createElement('tr');
+    const c=G.cal[h.id]||{};
+    const ro=h.id[0]==='R'?' disabled':'';
+    tr.innerHTML=`<td id="nm_${h.id}"><b>${h.name||h.id}</b></td>
+      <td><input type="number" step="0.01" data-h="${h.id}" data-k="x" value="${(+h.x).toFixed(2)}"${ro}></td>
+      <td><input type="number" step="0.01" data-h="${h.id}" data-k="y" value="${(+h.y).toFixed(2)}"${ro}></td>
+      <td><input type="number" step="0.001" data-c="${h.id}" data-k="x" value="${c.x??''}"></td>
+      <td><input type="number" step="0.001" data-c="${h.id}" data-k="y" value="${c.y??''}"></td>
+      <td id="res_${h.id}">–</td>
+      <td><span class="copy" id="pred_${h.id}"></span><div class="row" style="margin-top:3px"><button class="ghost sm needser" data-goto="${h.id}">ไปที่รู</button><button class="sm needser" data-grab="${h.id}">จับตำแหน่งหัว</button><button class="ghost sm" data-copy="${h.id}">คัดลอก</button></div></td>`;
+    tb.appendChild(tr);
+  });
+  tb.querySelectorAll('input').forEach(inp=>inp.addEventListener('input',()=>{
+    const v=parseFloat(inp.value);
+    if(inp.dataset.h){
+      const h=G.holes.find(q=>q.id===inp.dataset.h);
+      if(h&&isFinite(v)) h[inp.dataset.k]=v;
+    }else{
+      const id=inp.dataset.c;G.cal[id]=G.cal[id]||{};
+      if(isFinite(v)) G.cal[id][inp.dataset.k]=v; else delete G.cal[id][inp.dataset.k];
+    }
+    save();refreshCal();render();
+  }));
+  tb.querySelectorAll('[data-copy]').forEach(b=>b.addEventListener('click',()=>{
+    const id=b.dataset.copy;const h=activeHoles(G).find(q=>q.id===id);
+    const q=map(h.x,h.y,cur);copyText(`G0 X${q[0].toFixed(3)} Y${q[1].toFixed(3)}`);
+  }));
+  tb.querySelectorAll('[data-goto]').forEach(b=>b.addEventListener('click',()=>{
+    const h=activeHoles(G).find(q=>q.id===b.dataset.goto);if(!h) return;const q=map(h.x,h.y,cur);gotoXY(q[0],q[1]);
+  }));
+  tb.querySelectorAll('[data-grab]').forEach(b=>b.addEventListener('click',()=>grabPos(b.dataset.grab)));
+  updSerUI();
+}
+function holeSide(h){
+  const th=jg(cur).orient*Math.PI/180,rx=h.x-150,ry=h.y-150;
+  const x=rx*Math.cos(th)-ry*Math.sin(th),y=rx*Math.sin(th)+ry*Math.cos(th);
+  return (y>0?'บน':'ล่าง')+(x<0?'ซ้าย':'ขวา');
+}
+function updHoleLabels(){
+  const G=jg(cur),o=G.orient,act=activeHoles(G),ids=act.map(h=>h.id);
+  ['TL','TR','BL','BR','RA','RB'].forEach(id=>{
+    const h=act.find(q=>q.id===id)||HOLES0.find(q=>q.id===id);
+    let lab='',btn='';
+    if(h){
+      if(id[0]==='R'){lab=h.name+'ของสี่เหลี่ยมพวงกุญแจ';btn='บันทึก '+lab;}
+      else{const hn=h.name||(HOLES0.find(q=>q.id===id)||{}).name||id;const side=holeSide(h);lab=o===0?hn:`รู ${hn}ของจิ๊ก (อยู่ ${side} บนเครื่อง)`;btn=o===0?'บันทึก '+side:'บันทึก '+side+' (รู'+hn+'ของจิ๊ก)';}
+    }
+    const nm=$('#nm_'+id);if(nm) nm.innerHTML='<b>'+lab+'</b>';
+    document.querySelectorAll('.corners [data-grab="'+id+'"]').forEach(b=>{
+      if(b.parentElement) b.parentElement.style.display=ids.includes(id)?'':'none';
+      if(h) b.textContent=(cur==='B'?'[จิ๊ก B] ':'')+btn;
+    });
+  });
+}
+function refreshCal(){
+  computeT();updHoleLabels();
+  const G=jg(cur);
+  activeHoles(G).forEach(h=>{
+    if(!$('#res_'+h.id)) return;
+    const q=map(h.x,h.y,cur);
+    const el=$('#pred_'+h.id);if(el) el.textContent=`X${q[0].toFixed(2)} Y${q[1].toFixed(2)}`;
+    const c=G.cal[h.id];const re=$('#res_'+h.id);
+    const cs=$('#cs_'+h.id);
+    if(cs){const ok=c&&isFinite(c.x)&&isFinite(c.y);cs.textContent=ok?`✓ X${c.x.toFixed(3)} Y${c.y.toFixed(3)}`:'ยังไม่บันทึก';cs.style.color=ok?'var(--ok)':'';}
+    if(c&&isFinite(c.x)&&isFinite(c.y)&&T.n>=2){
+      const e=Math.hypot(q[0]-c.x,q[1]-c.y);
+      re.textContent=e.toFixed(2);
+      re.className=e>0.5?'err':(e>0.25?'warn':'ok');
+    }else{re.textContent='–';re.className='';}
+  });
+  const info=$('#calinfo');
+  if(T.n===0){info.innerHTML='ยังไม่ได้ calibrate (โค้ดจะใช้พิกัดตามไฟล์ตรงๆ)';return;}
+  if(T.n===1){info.innerHTML='ใช้ 1 รู: คำนวณได้แค่การเลื่อนตำแหน่ง ยังไม่รู้การหมุนของจิ๊ก ควรกรอกอย่างน้อย 2 รู';return;}
+  const sc=Math.hypot(T.a,T.c);
+  const ang=Math.atan2(T.c,T.a)*180/Math.PI;
+  const meas=(T.meas!==undefined?T.meas:sc);
+  let html=`ใช้ ${T.n} รู (${T.kind==='aff'?'affine':(T.kind==='lock'?'2 รู ล็อกสเกล':'similarity')}): หมุน <b>${ang.toFixed(3)}°</b>, สเกลที่วัดได้ <b>${(meas*100).toFixed(3)}%</b>, เลื่อน X ${T.tx.toFixed(2)}, Y ${T.ty.toFixed(2)}`;
+  if(Math.abs(meas-1)>0.004) html+=`<br><span class="warn">สเกลที่วัดได้ต่างจาก 100% เกิน 0.4% ตรวจว่ากดถูกรู/ถูกแกน หรือ steps/mm ยังไม่ตรง</span>`;
+  // มุมที่คาดไว้ตามการวางจิ๊ก
+  const exp=G.orient,dAng=((ang-exp+540)%360)-180;
+  if(Math.abs(dAng)>2) html+=`<br><span class="warn">มุมหมุนต่างจากที่เลือกไว้ (${exp}°) อยู่ ${dAng.toFixed(1)}° ตรวจว่าเลือกการวางถูกและกดรูถูกมุม หรือจิ๊กวางเอียง</span>`;
+  if(T.n===2){
+    const ps=activeHoles(G).filter(h=>{const c=G.cal[h.id];return c&&isFinite(c.x)&&isFinite(c.y);});
+    const dist=Math.hypot(ps[0].x-ps[1].x,ps[0].y-ps[1].y);
+    if(dist<100) html+=`<br><span class="warn">สองจุดนี้ห่างกัน ${dist.toFixed(0)} มม. ถ้ากดคลาด 0.1 มม. มุมจะคลาดประมาณ ${(0.1/dist*57.3).toFixed(2)}° (ปลายไกล ~${(0.1/dist*220).toFixed(2)} มม.) กดให้ตรงจริง ใช้จุดชี้ช่วย แล้วตรวจด้วยปุ่มวาดขอบช่อง</span>`;
+    else if(dist<200) html+=`<br><span class="warn">สองจุดนี้ห่างกันแค่ ${dist.toFixed(0)} มม. มุมหมุนจะไม่แม่น เลือกจุดที่อยู่ห่างกันมากขึ้น</span>`;
+    else html+=`<br><span class="note">2 รู ห่างกัน ${dist.toFixed(0)} มม. ไม่มีค่าคลาดตรวจสอบ ใช้ปุ่ม "ตรวจรู" ดูว่าจุดตกกลางรูที่เหลือหรือไม่</span>`;
+  }
+  info.innerHTML=html;
+}
+function copyText(t){
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).catch(()=>fallbackCopy(t));}
+  else fallbackCopy(t);
+}
+function fallbackCopy(t){const ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();try{document.execCommand('copy');}catch(e){}ta.remove();}
+
+/* ---------- ประมวลผลภาพของแต่ละช่อง ---------- */
+function slotArea(s){
+  const g=geo(s),p=state.slots[s.id];
+  return {cx:g.cx,cy:g.cy,W:Math.max(1,g.w-2*p.margin),H:Math.max(1,g.h-2*p.margin),shape:s.shape};
+}
+function inside(shape,x,y,W,H){
+  if(shape==='rect') return true;
+  const dx=(x+0.5-W/2)/(W/2),dy=(y+0.5-H/2)/(H/2);
+  return dx*dx+dy*dy<=1;
+}
+function procKey(s){
+  const p=state.slots[s.id],g=geo(s);
+  return JSON.stringify([p.mode,p.thr,p.bri,p.con,p.inv,p.scale,p.ox,p.oy,p.rot,p.flip,p.margin,state.g.res,g.cx,g.cy,g.w,g.h,imgs[s.id]&&imgs[s.id].src.length]);
+}
+function getProc(s){
+  if(!imgs[s.id]) return null;
+  const key=procKey(s);
+  if(cache[s.id]&&cache[s.id].key===key) return cache[s.id].P;
+  const P=processSlot(s);
+  cache[s.id]={key,P};
+  return P;
+}
+function processSlot(s){
+  const p=state.slots[s.id],img=imgs[s.id],res=state.g.res,a=slotArea(s);
+  const Wp=Math.max(1,Math.round(a.W/res)),Hp=Math.max(1,Math.round(a.H/res));
+  const c=document.createElement('canvas');c.width=Wp;c.height=Hp;
+  const ctx=c.getContext('2d',{willReadFrequently:true});
+  ctx.fillStyle='#fff';ctx.fillRect(0,0,Wp,Hp);
+  ctx.save();ctx.beginPath();
+  if(s.shape==='rect') ctx.rect(0,0,Wp,Hp); else ctx.ellipse(Wp/2,Hp/2,Wp/2,Hp/2,0,0,Math.PI*2);
+  ctx.clip();
+  const iw=img.naturalWidth||img.width||1,ih=img.naturalHeight||img.height||1;
+  const k=Math.min(a.W/iw,a.H/ih)*p.scale/100;
+  ctx.translate(Wp/2+p.ox/res,Hp/2-p.oy/res);
+  ctx.rotate(-(p.rot+(p.flip?180:0))*Math.PI/180);
+  ctx.scale(k/res,k/res);
+  ctx.imageSmoothingQuality='high';
+  ctx.drawImage(img,-iw/2,-ih/2);
+  ctx.restore();
+  const d=ctx.getImageData(0,0,Wp,Hp).data;
+  const N=Wp*Hp,gray=new Float32Array(N),mask=new Uint8Array(N);
+  const con=1+p.con/100,bri=p.bri*2.55;
+  for(let y=0;y<Hp;y++)for(let x=0;x<Wp;x++){
+    const i=y*Wp+x;
+    if(!inside(s.shape,x,y,Wp,Hp)){gray[i]=255;continue;}
+    mask[i]=1;
+    let v=0.299*d[i*4]+0.587*d[i*4+1]+0.114*d[i*4+2];
+    v=(v-128)*con+128+bri;
+    if(p.inv) v=255-v;
+    gray[i]=clamp(v,0,255);
+  }
+  const burn=new Float32Array(N);
+  if(p.mode==='thr'){
+    for(let i=0;i<N;i++) burn[i]=(mask[i]&&gray[i]<p.thr)?1:0;
+  }else if(p.mode==='gray'){
+    for(let i=0;i<N;i++){
+      if(!mask[i]) continue;
+      let b=(255-gray[i])/255;
+      b=Math.round(b*31)/31;
+      burn[i]=b<0.04?0:b;
+    }
+  }else{
+    const buf=Float32Array.from(gray);
+    for(let y=0;y<Hp;y++)for(let x=0;x<Wp;x++){
+      const i=y*Wp+x;
+      if(!mask[i]) continue;
+      const old=buf[i],nw=old<128?0:255,err=old-nw;
+      burn[i]=nw===0?1:0;
+      if(x+1<Wp) buf[i+1]+=err*7/16;
+      if(y+1<Hp){
+        if(x>0) buf[i+Wp-1]+=err*3/16;
+        buf[i+Wp]+=err*5/16;
+        if(x+1<Wp) buf[i+Wp+1]+=err*1/16;
+      }
+    }
+  }
+  const pv=document.createElement('canvas');pv.width=Wp;pv.height=Hp;
+  const pc=pv.getContext('2d');const out=pc.createImageData(Wp,Hp);
+  for(let i=0;i<N;i++){
+    const v=mask[i]?Math.round(255*(1-burn[i])):235;
+    out.data[i*4]=v;out.data[i*4+1]=v;out.data[i*4+2]=v;out.data[i*4+3]=255;
+  }
+  pc.putImageData(out,0,0);
+  // หน้ากากรูปทรงสำหรับรอบเก็บขอบ: ใช้ค่า Threshold กับภาพ (ทุกโหมด) จะได้ขอบของรูปทรงจริง ไม่ใช่ขอบของจุด dither
+  const emask=new Uint8Array(N);
+  for(let i=0;i<N;i++) emask[i]=(mask[i]&&gray[i]<p.thr)?1:0;
+  return {Wp,Hp,burn,a,preview:pv,res,emask};
+}
+/* ---------- รอบเก็บขอบ (vector ตามเส้นขอบของรูปทรงในภาพ ยิงเร็ว) ---------- */
+const EDGE_F=4000;
+function rdp(pts,eps){
+  if(pts.length<3) return pts;
+  const [ax,ay]=pts[0],[bx,by]=pts[pts.length-1],dx=bx-ax,dy=by-ay,L=Math.hypot(dx,dy);
+  let dm=-1,im=0;
+  for(let i=1;i<pts.length-1;i++){
+    const d=L<1e-9?Math.hypot(pts[i][0]-ax,pts[i][1]-ay):Math.abs(dy*pts[i][0]-dx*pts[i][1]+bx*ay-by*ax)/L;
+    if(d>dm){dm=d;im=i;}
+  }
+  if(dm<=eps) return [pts[0],pts[pts.length-1]];
+  const l=rdp(pts.slice(0,im+1),eps),r=rdp(pts.slice(im),eps);
+  return l.slice(0,-1).concat(r);
+}
+function edgeLoops(P){
+  if(P._loops) return P._loops;
+  const {Wp,Hp,emask}=P,W1=Wp+1;
+  const b=(i,j)=>i>=0&&j>=0&&i<Wp&&j<Hp&&emask[j*Wp+i]===1;
+  const K=(i,j)=>j*W1+i,out=new Map();
+  const add=(a,c)=>{let l=out.get(a);if(!l){l=[];out.set(a,l);}l.push(c);};
+  for(let j=0;j<Hp;j++)for(let i=0;i<Wp;i++){
+    if(!b(i,j)) continue;
+    if(!b(i,j-1)) add(K(i,j),K(i+1,j));
+    if(!b(i+1,j)) add(K(i+1,j),K(i+1,j+1));
+    if(!b(i,j+1)) add(K(i+1,j+1),K(i,j+1));
+    if(!b(i-1,j)) add(K(i,j+1),K(i,j));
+  }
+  const loops=[];
+  for(const [start,list] of out){
+    while(list.length){
+      const ks=[start];let k=list.pop(),guard=0;
+      while(k!==start&&guard++<4e6){ks.push(k);const l=out.get(k);if(!l||!l.length) break;k=l.pop();}
+      if(ks.length<8) continue; // จุดเล็กมาก (น้อยกว่า ~2×2 พิกเซล) ข้าม
+      const pts=ks.map(q=>[q%W1,Math.floor(q/W1)]);pts.push(pts[0]);
+      // ตัดจุดที่อยู่แนวเดียวกัน แล้วทำให้ขอบบันไดเรียบด้วย RDP
+      const c=[pts[0]];
+      for(let i=1;i<pts.length-1;i++){const p0=c[c.length-1],p1=pts[i],p2=pts[i+1];if((p1[0]-p0[0])*(p2[1]-p1[1])!==(p1[1]-p0[1])*(p2[0]-p1[0])) c.push(p1);}
+      c.push(pts[pts.length-1]);
+      loops.push(rdp(c,0.75));
+    }
+  }
+  P._loops=loops;
+  return loops;
+}
+function appendEdgePass(L,st){
+  const g=state.g,res=g.res;let n=0,cur=null;
+  SLOTS.forEach(s=>{
+    const ps=state.slots[s.id];if(!ps.on||!ps.edge) return;
+    const P=getProc(s);if(!P||!jigReady(s.jig)) return;
+    const loops=edgeLoops(P);if(!loops.length) return;
+    const left=P.a.cx-P.Wp*res/2,top=P.a.cy+P.Hp*res/2;
+    const ef=ps.edgeF>0?ps.edgeF:EDGE_F,es=ps.edgeS>0?ps.edgeS:(ps.smax>0?ps.smax:g.smax);
+    const mp=c=>{const q=map(left+c[0]*res,top-c[1]*res,s.jig);
+      st.mn[0]=Math.min(st.mn[0],q[0]);st.mn[1]=Math.min(st.mn[1],q[1]);st.mx[0]=Math.max(st.mx[0],q[0]);st.mx[1]=Math.max(st.mx[1],q[1]);return q;};
+    const rem=loops.map(l=>l.map(mp));
+    L.push(`; เก็บขอบ ${s.name} (${rem.length} เส้น · F${ef} S${es})`);
+    if(!cur) cur=rem[0][0];
+    let firstF=true;
+    while(rem.length){
+      let bi=0,bd=1e18;
+      rem.forEach((lp,i)=>{const d=(lp[0][0]-cur[0])**2+(lp[0][1]-cur[1])**2;if(d<bd){bd=d;bi=i;}});
+      const lp=rem.splice(bi,1)[0];
+      st.tsec+=Math.sqrt(bd)/12000*60;
+      L.push(`G0 X${f3(lp[0][0])} Y${f3(lp[0][1])}`);
+      for(let i=1;i<lp.length;i++){
+        L.push(`G1 X${f3(lp[i][0])} Y${f3(lp[i][1])} S${es}`+(firstF?` F${ef}`:''));firstF=false;
+        st.tsec+=Math.hypot(lp[i][0]-lp[i-1][0],lp[i][1]-lp[i-1][1])/ef*60;
+      }
+      cur=lp[lp.length-1];
+    }
+    n++;
+  });
+  return n;
+}
+
+/* ---------- UI: รายการช่อง + ตัวแก้ ---------- */
+function buildSlotList(){
+  const box=$('#slotlist');box.innerHTML='';
+  SLOTS.forEach(s=>{
+    const g=geo(s);
+    const wrap=document.createElement('div');wrap.className='slotitem';
+    const cb=document.createElement('input');cb.type='checkbox';cb.checked=!!state.slots[s.id].on;cb.title='ติ๊ก = แกะช่องนี้ · ไม่ติ๊ก = ข้าม';
+    cb.addEventListener('change',()=>{state.slots[s.id].on=cb.checked;if(sel===s.id&&$('#p_on'))$('#p_on').checked=cb.checked;save();buildSlotList();render();});
+    const b=document.createElement('button');
+    b.className='slotbtn'+(sel===s.id?' sel':'')+(state.slots[s.id].on?'':' off');
+    b.innerHTML=`${imgs[s.id]?'✓ ':''}${s.name}<small>${g.w.toFixed(1)}×${g.h.toFixed(1)} มม.${state.slots[s.id].on?'':' · ไม่แกะ'}${state.slots[s.id].edge?' · +เก็บขอบ':''}</small>`;
+    b.addEventListener('click',()=>selectSlot(s.id));
+    wrap.appendChild(cb);wrap.appendChild(b);box.appendChild(wrap);
+  });
+  try{if(window.parent&&window.parent!==window) window.parent.postMessage({type:'jig-slots-changed'},'*');}catch(e){}
+}
+function buildGeoTable(){
+  const tb=$('#geotb');tb.innerHTML='';
+  SLOTS.forEach(s=>{
+    const g=geo(s);const tr=document.createElement('tr');
+    tr.innerHTML=`<td>${s.name}</td>`+['cx','cy','w','h'].map(k=>`<td><input type="number" step="0.01" data-s="${s.id}" data-k="${k}" value="${g[k]}"></td>`).join('');
+    tb.appendChild(tr);
+  });
+  tb.querySelectorAll('input').forEach(inp=>inp.addEventListener('input',()=>{
+    const v=parseFloat(inp.value);if(!isFinite(v)||v<=0&&inp.dataset.k!=='cx'&&inp.dataset.k!=='cy') return;
+    const id=inp.dataset.s;state.geo[id]=state.geo[id]||{};state.geo[id][inp.dataset.k]=v;
+    save();buildSlotList();render();
+  }));
+}
+function selectSlot(id){
+  sel=id;
+  $('#ed').hidden=false;
+  const s=SLOTS.find(q=>q.id===id),p=state.slots[id];
+  if(s.jig!==cur) setJig(s.jig);
+  $('#edname').textContent=s.name;
+  ['mode','thr','bri','con','scale','rot','ox','oy','margin'].forEach(k=>{$('#p_'+k).value=p[k];});
+  $('#p_smax').value=p.smax>0?p.smax:'';$('#p_feed').value=p.feed>0?p.feed:'';
+  $('#p_inv').checked=p.inv;$('#p_on').checked=p.on;$('#p_flip').checked=!!p.flip;
+  $('#p_edge').checked=!!p.edge;$('#p_edgeS').value=p.edgeS>0?p.edgeS:'';$('#p_edgeF').value=p.edgeF>0?p.edgeF:'';
+  updLabels();buildSlotList();render();
+}
+function updLabels(){
+  if(!sel) return;const p=state.slots[sel];
+  $('#v_thr').textContent=p.thr;$('#v_bri').textContent=p.bri;$('#v_con').textContent=p.con;
+}
+function bindSlotControls(){
+  ['mode','thr','bri','con','scale','rot','ox','oy','margin'].forEach(k=>{
+    $('#p_'+k).addEventListener('input',e=>{
+      if(!sel) return;
+      const el=e.target;state.slots[sel][k]=(k==='mode')?el.value:(isFinite(parseFloat(el.value))?parseFloat(el.value):state.slots[sel][k]);
+      if(k==='margin') state.slots[sel].margin=Math.max(0,state.slots[sel].margin);
+      updLabels();save();render();
+    });
+  });
+  $('#p_edge').addEventListener('change',e=>{if(!sel)return;state.slots[sel].edge=e.target.checked;save();buildSlotList();render();});
+  ['smax','feed','edgeS','edgeF'].forEach(k=>$('#p_'+k).addEventListener('input',e=>{
+    if(!sel) return;const v=parseFloat(e.target.value);state.slots[sel][k]=(isFinite(v)&&v>0)?v:0;save();
+  }));
+  $('#p_flip').addEventListener('change',e=>{if(!sel)return;state.slots[sel].flip=e.target.checked;save();render();});
+  $('#rowcopy').addEventListener('click',()=>{
+    if(!sel) return;const p=state.slots[sel],r=rowOf(sel);let n=0;
+    SLOTS.forEach(s=>{if(rowOf(s.id)===r&&s.id!==sel){Object.assign(state.slots[s.id],{smax:p.smax,feed:p.feed,edge:p.edge,edgeS:p.edgeS,edgeF:p.edgeF});n++;}});
+    save();buildSlotList();alert('คัดลอกความแรง/ความเร็ว/เก็บขอบไปอีก '+n+' ช่องในแถวเดียวกันแล้ว (รวมจิ๊ก A และ B)');
+  });
+  $('#p_inv').addEventListener('change',e=>{if(!sel)return;state.slots[sel].inv=e.target.checked;save();render();});
+  $('#p_on').addEventListener('change',e=>{if(!sel)return;state.slots[sel].on=e.target.checked;save();buildSlotList();render();});
+  $('#file').addEventListener('change',e=>{
+    const f=e.target.files[0];if(!f||!sel) return;
+    const id=sel,url=URL.createObjectURL(f),im=new Image();
+    im.onload=()=>{imgs[id]=im;imgFiles[id]=f;state.slots[id].ox=0;state.slots[id].oy=0;state.slots[id].scale=100;state.slots[id].rot=0;selectSlot(id);};
+    im.onerror=()=>alert('เปิดไฟล์ภาพนี้ไม่ได้');
+    im.src=url;e.target.value='';
+  });
+  $('#clearimg').addEventListener('click',()=>{if(!sel)return;delete imgs[sel];delete imgFiles[sel];delete cache[sel];buildSlotList();render();});
+  $('#resetpos').addEventListener('click',()=>{if(!sel)return;Object.assign(state.slots[sel],{ox:0,oy:0,scale:100,rot:0});selectSlot(sel);save();});
+  // ลาก/ซูมบนพรีวิว (ล็อกไว้เป็นค่าเริ่มต้นกันเผลอย่อ/ขยายด้วยลูกกลิ้งเมาส์)
+  const cv=$('#edcv'),unlockEl=$('#p_unlock_drag');let drag=null;
+  if(unlockEl){
+    unlockEl.addEventListener('change',()=>{
+      cv.style.cursor=unlockEl.checked?'grab':'default';
+      if(!unlockEl.checked && drag){drag=null;}
+    });
+  }
+  cv.addEventListener('pointerdown',e=>{
+    if(!unlockEl||!unlockEl.checked) return;
+    if(!sel||!imgs[sel]) return;
+    const p=state.slots[sel];drag={x:e.clientX,y:e.clientY,ox:p.ox,oy:p.oy};cv.setPointerCapture(e.pointerId);cv.style.cursor='grabbing';
+  });
+  cv.addEventListener('pointermove',e=>{
+    if(!drag||!sel) return;
+    const s=SLOTS.find(q=>q.id===sel),a=slotArea(s),mm=a.W/cv.getBoundingClientRect().width;
+    const p=state.slots[sel];
+    p.ox=+(drag.ox+(e.clientX-drag.x)*mm).toFixed(2);
+    p.oy=+(drag.oy-(e.clientY-drag.y)*mm).toFixed(2);
+    $('#p_ox').value=p.ox;$('#p_oy').value=p.oy;render();
+  });
+  const end=()=>{if(drag){drag=null;cv.style.cursor=(unlockEl&&unlockEl.checked)?'grab':'default';save();}};
+  cv.addEventListener('pointerup',end);cv.addEventListener('pointercancel',end);
+  cv.addEventListener('wheel',e=>{
+    if(!unlockEl||!unlockEl.checked) return;
+    if(!sel||!imgs[sel]) return;e.preventDefault();
+    const p=state.slots[sel];p.scale=Math.round(clamp(p.scale*(e.deltaY<0?1.05:1/1.05),5,800));
+    $('#p_scale').value=p.scale;save();render();
+  },{passive:false});
+}
+function bindGlobal(){
+  ['feed','smax','smin','res','passes','os','maxx','maxy','frameS','frameF','ptrS','ptrT'].forEach(k=>{
+    const el=$('#g_'+k);el.value=state.g[k];
+    el.addEventListener('input',()=>{const v=parseFloat(el.value);if(isFinite(v)){state.g[k]=v;save();render();}});
+  });
+  $('#g_lm').value=state.g.lm;$('#g_lm').addEventListener('change',e=>{state.g.lm=e.target.value;save();});
+  $('#g_merge').checked=state.g.merge;$('#g_merge').addEventListener('change',e=>{state.g.merge=e.target.checked;save();});
+  $('#g_bidir').checked=state.g.bidir;$('#g_bidir').addEventListener('change',e=>{state.g.bidir=e.target.checked;save();});
+  $('#g_g10').checked=state.g.g10;$('#g_g10').addEventListener('change',e=>{state.g.g10=e.target.checked;save();});
+  $('#orient').value=String(state.orient);
+  $('#refslot').innerHTML=SLOTS.filter(s=>s.jig==='B'&&s.shape==='rect').map(s=>`<option value="${s.id}">${s.name.replace('จิ๊ก B · ','')}</option>`).join('');
+  $('#orient').addEventListener('change',e=>{const G=jg(cur);G.orient=parseInt(e.target.value,10)||0;if(cur==='B'){delete G.cal.RA;delete G.cal.RB;}save();buildCalTable();refreshCal();render();});
+  document.querySelectorAll('[data-bhalf]').forEach(b=>b.addEventListener('click',()=>{
+    const m=b.dataset.bhalf;
+    SLOTS.filter(s=>s.jig==='B').forEach(s=>{state.slots[s.id].on=(m==='all')||(m==='L'&&/(sq|l)$/.test(s.id))||(m==='R'&&/(ci|r)$/.test(s.id));});
+    if(m==='L'||m==='R'){state.jigB.pmode=(m==='L'?'holesL':'holesR');$('#pmode').value=state.jigB.pmode;}
+    save();buildSlotList();buildCalTable();refreshCal();render();
+  }));
+  $('#pmode').addEventListener('change',e=>{state.jigB.pmode=e.target.value;save();buildCalTable();refreshCal();render();});
+  $('#refslot').addEventListener('change',e=>{const G=state.jigB;G.refSlot=e.target.value;delete G.cal.RA;delete G.cal.RB;save();buildCalTable();refreshCal();render();});
+  $('#lockscale').checked=state.lock;
+  $('#lockscale').addEventListener('change',e=>{jg(cur).lock=e.target.checked;save();refreshCal();render();});
+  $('#calmode').value=state.mode;
+  $('#calmode').addEventListener('change',e=>{jg(cur).mode=e.target.value;save();refreshCal();render();});
+  $('#jigsel').addEventListener('change',e=>setJig(e.target.value));
+  $('#noneon').addEventListener('click',()=>{SLOTS.forEach(s=>{state.slots[s.id].on=false;});if(sel&&$('#p_on'))$('#p_on').checked=false;save();buildSlotList();render();});
+  $('#imgon').addEventListener('click',()=>{SLOTS.forEach(s=>{state.slots[s.id].on=!!imgs[s.id];});if(sel&&$('#p_on'))$('#p_on').checked=state.slots[sel].on;save();buildSlotList();render();});
+  $('#allon').addEventListener('click',()=>{SLOTS.forEach(s=>{state.slots[s.id].on=true;});if(sel&&$('#p_on'))$('#p_on').checked=state.slots[sel].on;save();buildSlotList();render();});
+  $('#calclear').addEventListener('click',()=>{if(confirm('ล้างค่าที่วัดของจิ๊ก '+cur+' ?')){jg(cur).cal={};save();buildCalTable();refreshCal();render();}});
+}
+
+/* ---------- วาดพรีวิว ---------- */
+let rq=0;
+function render(){if(rq) return;rq=requestAnimationFrame(()=>{rq=0;drawEditor();drawOverview();drawMachine();updAdj();updSerUI();});}
+const PLATE_B={x:40,y:25,w:220,h:250};
+function nominalB(){
+  const th=jg('B').orient*Math.PI/180,c=Math.cos(th),s=Math.sin(th);
+  const t={a:c,b:-s,c:s,d:c,tx:0,ty:0};
+  const rc=(x,y)=>[t.a*x+t.b*y,t.c*x+t.d*y];
+  const cs=[[PLATE_B.x,PLATE_B.y],[PLATE_B.x+PLATE_B.w,PLATE_B.y],[PLATE_B.x+PLATE_B.w,PLATE_B.y+PLATE_B.h],[PLATE_B.x,PLATE_B.y+PLATE_B.h]].map(p=>rc(p[0],p[1]));
+  const A=[[PLATE.x,PLATE.y],[PLATE.x+PLATE.w,PLATE.y],[PLATE.x+PLATE.w,PLATE.y+PLATE.h],[PLATE.x,PLATE.y+PLATE.h]].map(p=>map(p[0],p[1],'A'));
+  t.tx=Math.max(...A.map(p=>p[0]))-Math.min(...cs.map(p=>p[0]));
+  t.ty=Math.min(...A.map(p=>p[1]))-Math.min(...cs.map(p=>p[1]));
+  return t;
+}
+function drawMachine(){
+  const cv=$('#mview');if(!cv) return;
+  const W=state.g.maxx,H=state.g.maxy,k=0.9,pad=14;
+  cv.width=Math.round(W*k+pad*2);cv.height=Math.round(H*k+pad*2);
+  const ctx=cv.getContext('2d');
+  const X=x=>pad+x*k,Y=y=>pad+(H-y)*k;
+  ctx.fillStyle='#f4efe6';ctx.fillRect(0,0,cv.width,cv.height);
+  ctx.strokeStyle='#888';ctx.lineWidth=1;ctx.strokeRect(X(0),Y(H),W*k,H*k);
+  ctx.font='10px sans-serif';ctx.fillStyle='#666';ctx.fillText('0,0',X(0)+2,Y(0)-3);ctx.fillText(W+','+H,X(W)-38,Y(H)+11);
+  const jigs=[
+    {j:'A',t:Ts.A,plate:PLATE,slots:SLOTS.filter(s=>s.jig==='A'),est:Ts.A.n<2,col:'#e2c892',ed:'#7a5a2b'},
+    {j:'B',t:(Ts.B.n>=2?Ts.B:nominalB()),plate:PLATE_B,slots:SLOTS.filter(s=>s.jig==='B'),est:Ts.B.n<2,col:'#c9dcb5',ed:'#46663a'}
+  ];
+  jigs.forEach(J=>{
+    const mp=(x,y)=>{const q=[J.t.a*x+J.t.b*y+J.t.tx,J.t.c*x+J.t.d*y+J.t.ty];return [X(q[0]),Y(q[1])];};
+    const poly=pts=>{ctx.beginPath();pts.forEach((p,i)=>{const q=mp(p[0],p[1]);i?ctx.lineTo(q[0],q[1]):ctx.moveTo(q[0],q[1]);});ctx.closePath();};
+    ctx.save();ctx.globalAlpha=J.est?0.55:1;
+    const pl=J.plate;poly([[pl.x,pl.y],[pl.x+pl.w,pl.y],[pl.x+pl.w,pl.y+pl.h],[pl.x,pl.y+pl.h]]);
+    ctx.fillStyle=J.col;ctx.fill();ctx.strokeStyle=J.ed;ctx.lineWidth=cur===J.j?2.5:1.2;
+    if(J.est) ctx.setLineDash([5,4]);ctx.stroke();ctx.setLineDash([]);
+    J.slots.forEach(s=>{
+      const g=geo(s);
+      if(s.shape==='rect') poly([[g.cx-g.w/2,g.cy-g.h/2],[g.cx+g.w/2,g.cy-g.h/2],[g.cx+g.w/2,g.cy+g.h/2],[g.cx-g.w/2,g.cy+g.h/2]]);
+      else{const pts=[];for(let i=0;i<36;i++){const a=i/36*2*Math.PI;pts.push([g.cx+g.w/2*Math.cos(a),g.cy+g.h/2*Math.sin(a)]);}poly(pts);}
+      ctx.fillStyle=state.slots[s.id].on?(imgs[s.id]?'#fff':'#f7f1e4'):'#cfc3ab';ctx.fill();ctx.strokeStyle=J.ed;ctx.lineWidth=0.8;ctx.stroke();
+    });
+    activeHoles(jg(J.j)).forEach(h=>{
+      const q=mp(h.x,h.y);ctx.beginPath();ctx.arc(q[0],q[1],4,0,Math.PI*2);ctx.strokeStyle='#b3261e';ctx.lineWidth=1.5;ctx.stroke();
+      ctx.fillStyle='#b3261e';ctx.font='10px sans-serif';ctx.fillText(h.id,q[0]+6,q[1]-5);
+    });
+    ctx.restore();
+    // จุดที่บันทึกจริง (พิกัดเครื่อง)
+    const G=jg(J.j);
+    activeHoles(G).forEach(h=>{
+      const c=G.cal[h.id];if(!c||!isFinite(c.x)||!isFinite(c.y)) return;
+      ctx.beginPath();ctx.arc(X(c.x),Y(c.y),3,0,Math.PI*2);ctx.fillStyle='#1f7a3d';ctx.fill();
+    });
+    const lp=mp(pl.x+pl.w/2,pl.y+pl.h/2);ctx.fillStyle=J.ed;ctx.font='bold 13px sans-serif';ctx.fillText('จิ๊ก '+J.j+(J.est?' (โดยประมาณ)':''),lp[0]-30,lp[1]);
+  });
+  const nt=$('#mvnote');
+  if(nt){
+    const bb=Ts.B.n>=2?'ยืนยันตำแหน่งแล้ว':'ยังไม่ได้ยืนยัน (เส้นประ = ตำแหน่งโดยประมาณตามการหมุนที่เลือก)';
+    let ov='';
+    const tb=jigs[1].t;let mxx=-1e9,mxy=-1e9;
+    SLOTS.filter(s=>s.jig==='B'&&state.slots[s.id].on).forEach(s=>{const g=geo(s);
+      [[-1,-1],[1,-1],[1,1],[-1,1]].forEach(([a,b])=>{const x=g.cx+a*g.w/2,y=g.cy+b*g.h/2;mxx=Math.max(mxx,tb.a*x+tb.b*y+tb.tx);mxy=Math.max(mxy,tb.c*x+tb.d*y+tb.ty);});});
+    if(mxx>W||mxy>H) ov=`<br><span class="warn">⚠ ช่องของจิ๊ก B ล้นพื้นที่เครื่อง (ไปถึง X ${mxx.toFixed(0)}, Y ${mxy.toFixed(0)} เทียบ ${W}×${H}) ลองใช้ครึ่งซ้าย/ขวา หรือขยับจิ๊กชิดซ้าย</span>`;
+    nt.innerHTML='เขียว = จุดที่บันทึกจริง · แดง = รูตามแบบ<br>จิ๊ก A: '+(Ts.A.n>=2?'calibrate แล้ว':'ยังไม่ calibrate')+' · จิ๊ก B: '+bb+ov;
+  }
+}
+function drawEditor(){
+  if(!sel) return;
+  const s=SLOTS.find(q=>q.id===sel),cv=$('#edcv');
+  const P=getProc(s);
+  if(!P){
+    const a=slotArea(s);cv.width=400;cv.height=Math.max(40,Math.round(400*a.H/a.W));
+    const ctx=cv.getContext('2d');ctx.fillStyle='#eee';ctx.fillRect(0,0,cv.width,cv.height);
+    ctx.fillStyle='#666';ctx.font='14px sans-serif';ctx.textAlign='center';ctx.fillText('ยังไม่มีภาพ',cv.width/2,cv.height/2);
+    $('#edinfo').textContent=`ช่องว่าง ${a.W.toFixed(1)}×${a.H.toFixed(1)} มม.`;return;
+  }
+  cv.width=P.Wp;cv.height=P.Hp;
+  const ectx=cv.getContext('2d');ectx.drawImage(P.preview,0,0);
+  if(state.slots[sel].edge){
+    ectx.strokeStyle='rgba(220,30,30,.95)';ectx.lineWidth=Math.max(1,P.Wp/400);
+    edgeLoops(P).forEach(lp=>{ectx.beginPath();lp.forEach((c,i)=>i?ectx.lineTo(c[0],c[1]):ectx.moveTo(c[0],c[1]));ectx.stroke();});
+  }
+  $('#edinfo').textContent=`พื้นที่แกะ ${P.a.W.toFixed(1)}×${P.a.H.toFixed(1)} มม. · ${P.Wp}×${P.Hp} จุด`;
+}
+const OV={k:2.0,ox:30,oy:285,pad:18};
+function drawOverview(){
+  const cv=$('#ov'),ctx=cv.getContext('2d');
+  const k=OV.k,pad=OV.pad;
+  const X=x=>pad+(x-(PLATE.x-8))*k,Y=y=>pad+((PLATE.y+PLATE.h+8)-y)*k;
+  cv.width=Math.round(pad*2+(PLATE.w+16)*k);cv.height=Math.round(pad*2+(PLATE.h+16)*k);
+  ctx.fillStyle='#f4efe6';ctx.fillRect(0,0,cv.width,cv.height);
+  ctx.fillStyle='#e2c892';ctx.fillRect(X(PLATE.x),Y(PLATE.y+PLATE.h),PLATE.w*k,PLATE.h*k);
+  ctx.strokeStyle='#7a5a2b';ctx.lineWidth=1.5;ctx.strokeRect(X(PLATE.x),Y(PLATE.y+PLATE.h),PLATE.w*k,PLATE.h*k);
+  SLOTS.filter(s=>s.jig===cur).forEach(s=>{
+    const g=geo(s),w=g.w*k,h=g.h*k,x=X(g.cx)-w/2,y=Y(g.cy)-h/2;
+    ctx.save();ctx.beginPath();
+    if(s.shape==='rect') ctx.rect(x,y,w,h); else ctx.ellipse(X(g.cx),Y(g.cy),w/2,h/2,0,0,Math.PI*2);
+    ctx.fillStyle=state.slots[s.id].on?'#f7f1e4':'#cfc3ab';ctx.fill();
+    ctx.clip();
+    const P=getProc(s);
+    if(P){const a=P.a;ctx.drawImage(P.preview,X(a.cx)-a.W*k/2,Y(a.cy)-a.H*k/2,a.W*k,a.H*k);}
+    ctx.restore();
+    ctx.beginPath();
+    if(s.shape==='rect') ctx.rect(x,y,w,h); else ctx.ellipse(X(g.cx),Y(g.cy),w/2,h/2,0,0,Math.PI*2);
+    ctx.lineWidth=sel===s.id?3:1.2;ctx.strokeStyle=sel===s.id?'#b4531a':'#5b4a2e';ctx.stroke();
+  });
+  jg(cur).holes.forEach(h=>{
+    ctx.beginPath();ctx.arc(X(h.x),Y(h.y),4,0,Math.PI*2);ctx.strokeStyle='#b3261e';ctx.lineWidth=2;ctx.stroke();
+    const c=jg(cur).cal[h.id];
+    if(c&&isFinite(c.x)&&isFinite(c.y)){ctx.fillStyle='#1f7a3d';ctx.beginPath();ctx.arc(X(h.x),Y(h.y),1.8,0,Math.PI*2);ctx.fill();}
+  });
+  cv._hit=(px,py)=>{
+    for(const s of SLOTS.filter(q=>q.jig===cur)){
+      const g=geo(s);const dx=(px-X(g.cx))/k,dy=-(py-Y(g.cy))/k;
+      if(s.shape==='rect'){if(Math.abs(dx)<=g.w/2&&Math.abs(dy)<=g.h/2) return s.id;}
+      else if((dx*dx)/((g.w/2)**2)+(dy*dy)/((g.h/2)**2)<=1) return s.id;
+    }
+    return null;
+  };
+}
+
+/* ---------- สร้าง G-code ---------- */
+const f3=n=>n.toFixed(3);
+function header(title){
+  const g=state.g,L=[];
+  L.push('; '+title);
+  L.push('; สร้างโดย ICSEC Jig Tool '+new Date().toISOString().slice(0,19).replace('T',' '));
+  L.push('G21','G90','G94');
+  if(g.g10){L.push('G92.1','G54','G10 L2 P1 X0 Y0');} else L.push('G54');
+  L.push('M5');
+  return L;
+}
+function outlinePts(s){
+  const a=slotArea(s),pts=[];
+  if(s.shape==='rect'){
+    const x0=a.cx-a.W/2,x1=a.cx+a.W/2,y0=a.cy-a.H/2,y1=a.cy+a.H/2;
+    pts.push([x0,y1],[x1,y1],[x1,y0],[x0,y0],[x0,y1]);
+  }else{
+    for(let i=0;i<=72;i++){const t=i/72*2*Math.PI;pts.push([a.cx+a.W/2*Math.cos(t),a.cy+a.H/2*Math.sin(t)]);}
+  }
+  return pts;
+}
+function boundsWarn(minq,maxq){
+  const g=state.g,w=[];
+  if(minq[0]<0||minq[1]<0||maxq[0]>g.maxx||maxq[1]>g.maxy)
+    w.push(`พิกัดเกินพื้นที่เครื่อง (X ${minq[0].toFixed(1)}..${maxq[0].toFixed(1)}, Y ${minq[1].toFixed(1)}..${maxq[1].toFixed(1)} เทียบ 0..${g.maxx}, 0..${g.maxy})`);
+  return w;
+}
+function genPointer(){
+  const g=state.g,L=header('ตรวจรู 4 มุม (จุดชี้ตำแหน่ง)');
+  const mn=[1e9,1e9],mx=[-1e9,-1e9];
+  const G=jg(cur);
+  activeHoles(G).forEach((h,i)=>{
+    if(cur==='B'&&!(G.cal[h.id]&&isFinite(G.cal[h.id].x))) return; // จิ๊ก B ตรวจเฉพาะจุดที่กรอกไว้
+    const q=map(h.x,h.y,cur);mn[0]=Math.min(mn[0],q[0]);mn[1]=Math.min(mn[1],q[1]);mx[0]=Math.max(mx[0],q[0]);mx[1]=Math.max(mx[1],q[1]);
+    L.push(`; จิ๊ก ${cur} จุด ${h.name||h.id}`);
+    L.push(`G0 X${f3(q[0])} Y${f3(q[1])}`,'G1 F1000',`M3 S${g.ptrS}`,`G4 P${g.ptrT}`,'M5');
+  });
+  L.push('M5 S0');
+  return {text:L.join('\n')+'\n',warn:boundsWarn(mn,mx)};
+}
+function genFrame(){
+  const g=state.g,L=header('วาดขอบช่อง (ทดสอบตำแหน่ง)');
+  const mn=[1e9,1e9],mx=[-1e9,-1e9];let n=0;
+  const skipped=[];
+  SLOTS.forEach(s=>{
+    if(!state.slots[s.id].on) return;
+    if(!jigReady(s.jig)){if(!skipped.includes(s.jig))skipped.push(s.jig);return;}
+    n++;L.push('; '+s.name);
+    const pts=outlinePts(s).map(p=>map(p[0],p[1],s.jig));
+    pts.forEach(q=>{mn[0]=Math.min(mn[0],q[0]);mn[1]=Math.min(mn[1],q[1]);mx[0]=Math.max(mx[0],q[0]);mx[1]=Math.max(mx[1],q[1]);});
+    L.push(`G0 X${f3(pts[0][0])} Y${f3(pts[0][1])}`,`G1 F${g.frameF}`,`M3 S${g.frameS}`);
+    pts.slice(1).forEach(q=>L.push(`G1 X${f3(q[0])} Y${f3(q[1])}`));
+    L.push('M5');
+  });
+  L.push('M5 S0');
+  const w=n?boundsWarn(mn,mx):['ไม่มีช่องที่เปิดใช้'];
+  skipped.forEach(j=>w.push(`ข้ามช่องของจิ๊ก ${j} เพราะยังกรอกรู calibrate ไม่ถึง 2 รู`));
+  return {text:L.join('\n')+'\n',warn:w,n};
+}
+/* แกะต่อเนื่อง: รวมช่องที่อยู่แนว Y เดียวกันเป็นเส้นสแกนยาวเส้นเดียว ข้ามช่องและข้ามจิ๊ก A→B ได้ (ช่วงว่างวิ่งด้วย G0) ไม่ไล่จบทีละช่อง
+   จิ๊กที่วางตรง (หมุน < 5°) รวมเป็นกลุ่มเดียวกัน จิ๊กที่หมุนมากจะแกะแยกกลุ่ม */
+function genEngraveMerged(){
+  const g=state.g,L=header('แกะภาพลงช่องพวงกุญแจ (แกะต่อเนื่องข้ามช่อง/ข้ามจิ๊ก)');
+  L.push(`${g.lm} S0`);
+  const st={len:0,rows:0,slots:0,mn:[1e9,1e9],mx:[-1e9,-1e9],lines:0,tsec:0};
+  const warn=[],skipped=[],used=[],res=g.res;
+  let prev=null,cf=g.feed,curF=null,cj='A';
+  const m=(x,y)=>{const q=map(x,y,cj);
+    st.mn[0]=Math.min(st.mn[0],q[0]);st.mn[1]=Math.min(st.mn[1],q[1]);st.mx[0]=Math.max(st.mx[0],q[0]);st.mx[1]=Math.max(st.mx[1],q[1]);return q;};
+  const w=q=>`X${f3(q[0])} Y${f3(q[1])}`;
+  const mv=q=>{if(prev){const d=Math.hypot(q[0]-prev[0],q[1]-prev[1]);st.len+=d;st.tsec+=d/Math.max(1,cf)*60;}prev=q;};
+  // รวบรวมช่อง
+  const items=[];
+  SLOTS.forEach(s=>{
+    if(!state.slots[s.id].on) return;
+    const P=getProc(s);if(!P) return;
+    if(!jigReady(s.jig)){if(!skipped.includes(s.jig))skipped.push(s.jig);return;}
+    const ps=state.slots[s.id],smx=ps.smax>0?ps.smax:g.smax,sm=Math.min(smx,g.smin);
+    if(smx>1000) warn.push(`${s.name}: S สูงสุดเกิน 1000 (ค่า $30 ของเครื่อง)`);
+    if(!used.includes(s.jig)) used.push(s.jig);
+    items.push({s,jid:s.jig,P,left:P.a.cx-P.Wp*res/2,top:P.a.cy+P.Hp*res/2,S:b=>b<=0?0:Math.round(sm+(smx-sm)*b),feed:ps.feed>0?ps.feed:g.feed});
+  });
+  st.slots=items.length;
+  // จัดกลุ่ม: จิ๊กที่หมุนน้อย (ขนานแกน) รวมกัน ที่เหลือแยกกลุ่มละจิ๊ก
+  const ang=j=>Math.abs(Math.atan2(Ts[j].c,Ts[j].a)*180/Math.PI);
+  const groups=[];
+  const straight=items.filter(it=>ang(it.jid)<5);
+  if(straight.length) groups.push({name:straight.map(t=>t.jid).filter((v,i,a)=>a.indexOf(v)===i).join('+'),items:straight});
+  ['A','B'].forEach(j=>{const r=items.filter(it=>it.jid===j&&ang(j)>=5);if(r.length) groups.push({name:j,items:r});});
+  groups.forEach(gr=>{
+    // คีย์แถว = พิกัด Y ของเครื่อง (ปัดตามระยะ res) ทุกจิ๊กจึงเรียงเข้าแถวเดียวกันตามตำแหน่งจริงบนเครื่อง
+    const lines=new Map();
+    gr.items.forEach(it=>{
+      const {P}=it,cx=it.left+P.Wp*res/2;
+      for(let j=0;j<P.Hp;j++){
+        const base=j*P.Wp;let i0=-1,i1=-1;
+        for(let i=0;i<P.Wp;i++) if(P.burn[base+i]>0){if(i0<0)i0=i;i1=i;}
+        if(i0<0) continue;
+        const dy=it.top-(j+0.5)*res;
+        const key=Math.round(map(cx,dy,it.jid)[1]/res);
+        if(!lines.has(key)) lines.set(key,[]);
+        lines.get(key).push({it,j,base,i0,i1,dy,mx:map(it.left+i0*res,dy,it.jid)[0]});
+      }
+    });
+    const keys=[...lines.keys()].sort((a,b)=>b-a);
+    for(let pass=0;pass<g.passes;pass++){
+      L.push(`; กลุ่ม ${gr.name} รอบ ${pass+1}/${g.passes} (เส้นสแกนยาวข้ามช่อง)`);
+      let rowCount=0,firstRow=true;
+      keys.forEach(key=>{
+        const runs=lines.get(key).sort((a,b)=>a.mx-b.mx);
+        const lr=g.bidir?(rowCount%2===0):true,dir=lr?1:-1;
+        if(!lr) runs.reverse();
+        let endX=null,lastJ=null;
+        runs.forEach((r,ri)=>{
+          const {it,base,i0,i1,dy}=r,burn=it.P.burn,left=it.left,S=it.S;
+          cj=it.jid;
+          const startX=lr?left+i0*res:left+(i1+1)*res;
+          const fs=(curF!==it.feed)?` F${it.feed}`:'';if(fs){curF=it.feed;}cf=it.feed;
+          let fsPend='',q;
+          if(ri===0){
+            if(firstRow){const q0=m(startX-dir*g.os,dy+5);L.push('G0 '+w(q0));prev=q0;firstRow=false;}
+            q=m(startX-dir*g.os,dy);L.push('G0 '+w(q));prev=q;
+            q=m(startX,dy);L.push(`G1 ${w(q)} S0${fs}`);mv(q);
+          }else{
+            const qs=map(startX,dy,it.jid),gap=Math.hypot(qs[0]-prev[0],qs[1]-prev[1]);
+            q=m(startX,dy);
+            if(gap>5){L.push(`G0 ${w(q)}`);st.tsec+=gap/12000*60;prev=q;fsPend=fs;}
+            else{L.push(`G1 ${w(q)} S0${fs}`);mv(q);}
+          }
+          const segs=[];
+          if(lr){let i=i0;while(i<=i1){const sv=S(burn[base+i]);let kk=i;while(kk+1<=i1&&S(burn[base+kk+1])===sv)kk++;segs.push([left+(kk+1)*res,sv]);i=kk+1;}}
+          else{let i=i1;while(i>=i0){const sv=S(burn[base+i]);let kk=i;while(kk-1>=i0&&S(burn[base+kk-1])===sv)kk--;segs.push([left+kk*res,sv]);i=kk-1;}}
+          segs.forEach((sg,si)=>{q=m(sg[0],dy);L.push(`G1 ${w(q)} S${sg[1]}`+(si===0?fsPend:''));mv(q);});
+          endX=segs[segs.length-1][0];lastJ=r;
+        });
+        cj=lastJ.it.jid;
+        const q=m(endX+dir*g.os,lastJ.dy);L.push(`G1 ${w(q)} S0`);mv(q);
+        rowCount++;st.rows++;
+      });
+    }
+  });
+  st.edges=appendEdgePass(L,st);
+  L.push('M5 S0');
+  if(!st.slots) warn.push('ไม่มีช่องที่มีภาพและเปิดใช้ ให้เลือกภาพในขั้นที่ 2 ก่อน');
+  else warn.push(...boundsWarn(st.mn,st.mx));
+  skipped.forEach(j=>warn.push(`ข้ามช่องของจิ๊ก ${j} เพราะยังกรอกรู calibrate ไม่ถึง 2 รู (จิ๊ก B ต้องกดบันทึกจุดยืนยันตำแหน่งก่อน)`));
+  used.forEach(j=>{if(Ts[j].n<2) warn.push(`จิ๊ก ${j} กรอกรู calibrate ไม่ครบ (น้อยกว่า 2 รู) ตำแหน่งอาจคลาด`);});
+  st.lines=L.length;
+  return {text:L.join('\n')+'\n',warn,st,sec:st.tsec*1.15+st.rows*0.05};
+}
+function genEngrave(){
+  if(state.g.merge) return genEngraveMerged();
+  const g=state.g,L=header('แกะภาพลงช่องพวงกุญแจ');
+  L.push(`${g.lm} S0`);
+  const st={len:0,rows:0,slots:0,mn:[1e9,1e9],mx:[-1e9,-1e9],lines:0};
+  const warn=[];
+  let prev=null;
+  let cj='A';const skipped=[],used=[];
+  const m=(x,y)=>{const q=map(x,y,cj);
+    st.mn[0]=Math.min(st.mn[0],q[0]);st.mn[1]=Math.min(st.mn[1],q[1]);st.mx[0]=Math.max(st.mx[0],q[0]);st.mx[1]=Math.max(st.mx[1],q[1]);
+    return q;};
+  const w=(q)=>`X${f3(q[0])} Y${f3(q[1])}`;
+  let cf=g.feed;st.tsec=0;
+  const mv=(q)=>{if(prev){const d=Math.hypot(q[0]-prev[0],q[1]-prev[1]);st.len+=d;st.tsec+=d/Math.max(1,cf)*60;}prev=q;};
+  SLOTS.forEach(s=>{
+    if(!state.slots[s.id].on) return;
+    const P=getProc(s);
+    if(!P){return;}
+    if(!jigReady(s.jig)){if(!skipped.includes(s.jig))skipped.push(s.jig);return;}
+    cj=s.jig;if(!used.includes(cj))used.push(cj);
+    st.slots++;
+    const {Wp,Hp,burn,a}=P,res=g.res;
+    const left=a.cx-Wp*res/2,top=a.cy+Hp*res/2;
+    const ps=state.slots[s.id],smx=ps.smax>0?ps.smax:g.smax;cf=ps.feed>0?ps.feed:g.feed;
+    if(smx>1000) warn.push(`${s.name}: S สูงสุดเกิน 1000 (ค่า $30 ของเครื่อง)`);
+    const S=b=>b<=0?0:Math.round(Math.min(smx,g.smin)+(smx-Math.min(smx,g.smin))*b);
+    for(let pass=0;pass<g.passes;pass++){
+      L.push(`; ${s.name} รอบ ${pass+1}/${g.passes}`);
+      let firstRow=true,firstG1=true,rowCount=0;
+      for(let j=0;j<Hp;j++){
+        const y=top-(j+0.5)*res,base=j*Wp;
+        let i0=-1,i1=-1;
+        for(let i=0;i<Wp;i++) if(burn[base+i]>0){if(i0<0)i0=i;i1=i;}
+        if(i0<0) continue;
+        const lr=g.bidir?(rowCount%2===0):true,dir=lr?1:-1;
+        const startX=lr?left+i0*res:left+(i1+1)*res;
+        const segs=[];
+        if(lr){let i=i0;while(i<=i1){const sv=S(burn[base+i]);let k=i;while(k+1<=i1&&S(burn[base+k+1])===sv)k++;segs.push([left+(k+1)*res,sv]);i=k+1;}}
+        else{let i=i1;while(i>=i0){const sv=S(burn[base+i]);let k=i;while(k-1>=i0&&S(burn[base+k-1])===sv)k--;segs.push([left+k*res,sv]);i=k-1;}}
+        const endX=segs[segs.length-1][0];
+        const preX=startX-dir*g.os;
+        if(firstRow){const q=m(preX,y+5);L.push('G0 '+w(q));prev=q;}
+        let q=m(preX,y);L.push('G0 '+w(q));prev=q;
+        q=m(startX,y);L.push(`G1 ${w(q)} S0`+(firstG1?` F${cf}`:''));firstG1=false;mv(q);
+        segs.forEach(sg=>{q=m(sg[0],y);L.push(`G1 ${w(q)} S${sg[1]}`);mv(q);});
+        q=m(endX+dir*g.os,y);L.push(`G1 ${w(q)} S0`);mv(q);
+        firstRow=false;rowCount++;st.rows++;
+      }
+    }
+  });
+  st.edges=appendEdgePass(L,st);
+  L.push('M5 S0');
+  if(!st.slots) warn.push('ไม่มีช่องที่มีภาพและเปิดใช้ ให้เลือกภาพในขั้นที่ 2 ก่อน');
+  else warn.push(...boundsWarn(st.mn,st.mx));
+  skipped.forEach(j=>warn.push(`ข้ามช่องของจิ๊ก ${j} เพราะยังกรอกรู calibrate ไม่ถึง 2 รู`));
+  used.forEach(j=>{if(Ts[j].n<2) warn.push(`จิ๊ก ${j} กรอกรู calibrate ไม่ครบ (น้อยกว่า 2 รู) ตำแหน่งอาจคลาด`);});
+  if(g.smax>1000) warn.push('S สูงสุดเกิน 1000 (ค่า $30 ของเครื่อง)');
+  st.lines=L.length;
+  const sec=st.tsec*1.15+st.rows*0.05;
+  return {text:L.join('\n')+'\n',warn,st,sec};
+}
+function download(name,text){
+  const b=new Blob([text],{type:'text/plain'}),a=document.createElement('a');
+  a.href=URL.createObjectURL(b);a.download=name;document.body.appendChild(a);a.click();
+  setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},500);
+}
+function showGen(r,name,extra){
+  const lines=r.text.split('\n');
+  $('#gentxt').value=lines.slice(0,30).join('\n')+(lines.length>30?'\n...':'');
+  let html='';
+  if(extra) html+=extra;
+  if(r.warn&&r.warn.length) html+=r.warn.map(x=>`<div class="warn">⚠ ${x}</div>`).join('');
+  $('#geninfo').innerHTML=html;
+  download(name,r.text);
+}
+
+/* ---------- เชื่อมต่อเครื่อง (Web Serial + GRBL streaming) ---------- */
+const Ser={ptr:false,port:null,reader:null,writer:null,on:false,state:'—',mpos:null,wpos:null,wco:null,poll:null,logs:[],coordsOk:false};
+const JB={active:false,lines:[],idx:0,pending:[],acked:0,total:0,t0:0,name:'',err:0,paused:false};
+const RX=120; // ขนาดบัฟเฟอร์รับของ GRBL 127 ไบต์ เว้นไว้เล็กน้อย
+const enc=new TextEncoder();
+function slog(t){
+  Ser.logs.push(t);if(Ser.logs.length>80)Ser.logs.shift();
+  const el=$('#slog');if(el){el.textContent=Ser.logs.join('\n');el.scrollTop=el.scrollHeight;}
+}
+async function swrite(s){
+  if(!Ser.writer) return false;
+  try{await Ser.writer.write(typeof s==='string'?enc.encode(s):s);return true;}
+  catch(e){slog('เขียนพอร์ตไม่ได้: '+e.message);return false;}
+}
+async function serConnect(){
+  if(Ser.on){await serDisconnect();return;}
+  if(!('serial' in navigator)){alert('เบราว์เซอร์นี้ไม่รองรับ Web Serial ให้เปิดไฟล์นี้ด้วย Chrome หรือ Edge');return;}
+  try{
+    Ser.port=await navigator.serial.requestPort();
+    await Ser.port.open({baudRate:115200,bufferSize:4096});
+  }catch(e){slog('เชื่อมต่อไม่สำเร็จ: '+e.message+' (ถ้า LaserGRBL เปิดอยู่ ให้ปิดก่อน)');return;}
+  Ser.writer=Ser.port.writable.getWriter();
+  Ser.reader=Ser.port.readable.getReader();
+  Ser.on=true;Ser.coordsOk=false;Ser.state='เชื่อมต่อแล้ว';updSerUI();
+  slog('เชื่อมต่อพอร์ตแล้ว');
+  readLoop();
+  Ser.poll=setInterval(()=>{if(Ser.on) swrite('?');},250);
+}
+async function readLoop(){
+  const dec=new TextDecoder();let buf='';
+  try{
+    while(Ser.on){
+      const r=await Ser.reader.read();
+      if(r.done) break;
+      buf+=dec.decode(r.value,{stream:true});
+      let i;
+      while((i=buf.search(/[\r\n]/))>=0){
+        const line=buf.slice(0,i).trim();buf=buf.slice(i+1);
+        if(line) handleLine(line);
+      }
+    }
+  }catch(e){slog('การเชื่อมต่อหลุด: '+e.message);}
+  if(Ser.on) await serDisconnect(true);
+}
+async function serDisconnect(lost){
+  if(!lost&&Ser.writer){try{await swrite('M5\n');}catch(e){}}
+  setPtrState(false);
+  Ser.on=false;clearInterval(Ser.poll);
+  if(JB.active){JB.active=false;jobEnd(lost?'งานถูกยกเลิก (การเชื่อมต่อหลุด) ตรวจเครื่องทันที':'งานถูกยกเลิก');}
+  try{await Ser.reader.cancel();}catch(e){}
+  try{Ser.reader.releaseLock();}catch(e){}
+  try{Ser.writer.releaseLock();}catch(e){}
+  try{await Ser.port.close();}catch(e){}
+  Ser.port=Ser.reader=Ser.writer=null;Ser.state='—';Ser.mpos=Ser.wpos=Ser.wco=null;
+  slog('ตัดการเชื่อมต่อแล้ว');updSerUI();
+}
+function parseStatus(l){
+  const f=l.replace(/^<|>$/g,'').split('|');
+  Ser.state=f[0];
+  let gotM=false;
+  f.slice(1).forEach(x=>{
+    const k=x.indexOf(':');if(k<0) return;
+    const key=x.slice(0,k),arr=x.slice(k+1).split(',').map(Number);
+    if(key==='MPos'){Ser.mpos=arr;gotM=true;}
+    else if(key==='WPos') Ser.wpos=arr;
+    else if(key==='WCO') Ser.wco=arr;
+  });
+  if(!gotM&&Ser.wpos&&Ser.wco) Ser.mpos=Ser.wpos.map((v,i)=>v+Ser.wco[i]);
+  updSerUI();
+}
+function handleLine(l){
+  if(l[0]==='<'){parseStatus(l);return;}
+  if(l==='ok'){onAck(false);return;}
+  if(/^error/i.test(l)){slog(l);onAck(true,l);return;}
+  slog(l);
+  if(/^ALARM/i.test(l)) setPtrState(false);
+  if(/^ALARM/i.test(l)&&JB.active){JB.active=false;jobEnd('หยุดเพราะ '+l+' (ตรวจเครื่อง แล้ว Unlock หรือ Home ใหม่)');}
+}
+const prepLines=arr=>arr.map(l=>l.replace(/;.*$/,'').replace(/\([^)]*\)/g,'').trim()).filter(Boolean);
+function jobStart(lines,name,opts){
+  if(!Ser.on){alert('ยังไม่ได้เชื่อมต่อเครื่อง');return false;}
+  if(JB.active){alert('มีงานกำลังรันอยู่');return false;}
+  if(!/^Idle/i.test(Ser.state)&&!(opts&&opts.home&&/^Alarm/i.test(Ser.state))){alert('เครื่องยังไม่พร้อม (สถานะ: '+Ser.state+') ถ้าเป็น Alarm ให้กด Unlock หรือ Home ก่อน');return false;}
+  if(!(opts&&opts.ptr)) setPtrState(false);
+  JB.lines=prepLines(lines);JB.idx=0;JB.pending=[];JB.acked=0;JB.total=JB.lines.length;
+  JB.t0=Date.now();JB.name=name;JB.active=true;JB.paused=false;JB.err=0;
+  slog('เริ่ม: '+name+' ('+JB.total+' บรรทัด)');
+  pump();updJob();return true;
+}
+function pump(){
+  while(JB.active&&JB.idx<JB.lines.length){
+    const l=JB.lines[JB.idx]+'\n',used=JB.pending.reduce((a,b)=>a+b,0);
+    const sys=l[0]==='$'; // คำสั่งระบบ เช่น $H ต้องส่งเดี่ยวและรอ ok ก่อน
+    if(sys&&JB.pending.length) break;
+    if(used+l.length>RX) break;
+    JB.pending.push(l.length);JB.idx++;swrite(l);
+    if(sys) break;
+  }
+}
+function onAck(isErr,msg){
+  if(!JB.active) return;
+  JB.pending.shift();JB.acked++;
+  if(isErr){
+    JB.active=false;swrite(new Uint8Array([0x18]));
+    jobEnd('หยุดเพราะ '+msg+' ที่บรรทัด '+JB.acked+': '+JB.lines[JB.acked-1]);return;
+  }
+  if(JB.acked>=JB.total){JB.active=false;jobEnd('ส่งโค้ดครบแล้ว เครื่องกำลังเดินส่วนที่เหลือจนหยุด');return;}
+  pump();updJob();
+}
+function updJob(){
+  const pct=JB.total?JB.acked/JB.total*100:0;
+  $('#jbar').style.width=pct.toFixed(1)+'%';
+  if(JB.active){
+    const el=(Date.now()-JB.t0)/1000,eta=JB.acked>20?el/JB.acked*(JB.total-JB.acked):null;
+    $('#jtxt').textContent=`${JB.name}: บรรทัด ${JB.acked.toLocaleString()}/${JB.total.toLocaleString()} (${pct.toFixed(1)}%)`+(JB.paused?' · พักอยู่':'')+(eta!=null?` · เหลือประมาณ ${Math.floor(eta/60)} นาที ${Math.round(eta%60)} วินาที`:'');
+  }
+}
+function jobEnd(msg){slog(msg);$('#jtxt').textContent=msg;updJob();}
+const ptrS=()=>clamp(state.g.ptrS,1,50);
+function setPtrState(on){
+  Ser.ptr=!!on;
+  const cb=$('#ptrfollow');if(cb) cb.checked=Ser.ptr;
+  const lb=$('#ptrSlbl');if(lb) lb.textContent=ptrS();
+}
+function setPointer(on){
+  if(!Ser.on) return;
+  if(on){
+    if(!jobStart(['G21','M3 S'+ptrS(),'G1 F1000'],'จุดชี้ตำแหน่ง',{ptr:true})){setPtrState(false);return;}
+    setPtrState(true);
+  }else{
+    if(JB.active){alert('มีงานรันอยู่ รอให้เสร็จก่อน หรือกดหยุด');setPtrState(true);return;}
+    swrite('M5\n');setPtrState(false);
+  }
+}
+function jog(dx,dy){
+  if(!Ser.on||JB.active) return;
+  const st=parseFloat($('#jstep').value),f=parseFloat($('#jfeed').value);
+  if(!Ser.ptr){
+    let c='$J=G91 G21';if(dx)c+=' X'+(dx*st);if(dy)c+=' Y'+(dy*st);c+=' F'+f;
+    swrite(c+'\n');return;
+  }
+  // โหมดจุดชี้: เดินด้วย G1 ขณะ M3 ค้างอยู่ เลเซอร์จึงติดตลอดการเคลื่อนที่ แล้วเปิดซ้ำหลังหยุดเพื่อให้จุดชี้ค้างอยู่
+  if(Ser.mpos){
+    const nx=Ser.mpos[0]+dx*st,ny=Ser.mpos[1]+dy*st;
+    if(nx<0||ny<0||nx>state.g.maxx||ny>state.g.maxy){slog('เลื่อนไม่ได้: จะเกินพื้นที่เครื่อง');return;}
+  }
+  let m='G1 G91 G21';if(dx)m+=' X'+(dx*st);if(dy)m+=' Y'+(dy*st);m+=' F'+f;
+  swrite(m+'\n');swrite('G90\n');swrite('M5\n');swrite('M3 S'+ptrS()+'\n');
+}
+function coordHeader(){
+  if(state.g.g10&&!Ser.coordsOk){Ser.coordsOk=true;return ['G92.1','G54','G10 L2 P1 X0 Y0'];}
+  return [];
+}
+function gotoXY(x,y){
+  const maxx=state.g.maxx,maxy=state.g.maxy;
+  if(x<0||y<0||x>maxx||y>maxy){alert('ตำแหน่งนอกพื้นที่เครื่อง');return;}
+  if(Ser.ptr){
+    const f=parseFloat($('#jfeed').value);
+    jobStart([...coordHeader(),'G90','G21',`G1 X${f3(x)} Y${f3(y)} F${f}`,'M5','M3 S'+ptrS()],'ไปยังตำแหน่ง',{ptr:true});
+  }else{
+    jobStart([...coordHeader(),'G90',`G0 X${f3(x)} Y${f3(y)}`],'ไปยังตำแหน่ง');
+  }
+}
+function grabPos(id){
+  if(!Ser.mpos){alert('ยังไม่ได้รับพิกัดจากเครื่อง');return;}
+  jg(cur).cal[id]={x:+Ser.mpos[0].toFixed(3),y:+Ser.mpos[1].toFixed(3)};
+  save();buildCalTable();refreshCal();render();
+}
+function updSerUI(){
+  const on=Ser.on,st=$('#sstate');
+  if(!st) return;
+  $('#conn').textContent=on?'ตัดการเชื่อมต่อ':'เชื่อมต่อเครื่อง';
+  st.textContent=on?Ser.state:'ไม่ได้เชื่อมต่อ';
+  st.className='pill '+(on?(/^Idle/i.test(Ser.state)?'ok':(/^(Alarm|Hold|Door)/i.test(Ser.state)?'err':'warn')):'');
+  $('#spos').textContent=(on&&Ser.mpos)?`X ${Ser.mpos[0].toFixed(3)}   Y ${Ser.mpos[1].toFixed(3)}`:'X – Y –';
+  document.querySelectorAll('.needser').forEach(b=>{b.disabled=!on;});
+}
+function confirmRun(r,what){
+  const bad=(r.warn||[]).filter(x=>/เกินพื้นที่/.test(x));
+  if(bad.length){alert('ยกเลิก: '+bad.join('\n'));return false;}
+  let msg=`${what}\n\nตรวจก่อนเริ่ม:\n• ใส่แว่นกันเลเซอร์ 445 nm แล้ว\n• วางวัสดุและจิ๊กนิ่ง ตั้งโฟกัสแล้ว\n• Home แล้วและ calibrate รู 4 มุมแล้ว\n• อยู่เฝ้าเครื่องตลอด พร้อมกดหยุดฉุกเฉิน`;
+  if(r.warn&&r.warn.length) msg+='\n\nคำเตือน:\n'+r.warn.join('\n');
+  return confirm(msg);
+}
+function testOk(r){ // งานทดสอบ (จุดชี้/วาดขอบ/ตรวจศูนย์) รันได้เลยไม่ต้องยืนยัน แต่ยังกันออกนอกพื้นที่เครื่อง
+  const bad=(r.warn||[]).filter(x=>/เกินพื้นที่/.test(x));
+  if(bad.length){alert('ยกเลิก: '+bad.join('\n'));return false;}
+  return true;
+}
+function serInit(){
+  $('#conn').addEventListener('click',serConnect);
+  $('#bhome').addEventListener('click',()=>{if(!JB.active){if(Ser.ptr){swrite('M5\n');setPtrState(false);}Ser.coordsOk=false;swrite('$H\n');slog('$H');}});
+  $('#bunlock').addEventListener('click',()=>{swrite('$X\n');slog('$X');});
+  $('#ptrfollow').addEventListener('change',e=>setPointer(e.target.checked));
+  $('#bptroff').addEventListener('click',()=>{if(JB.active){alert('มีงานรันอยู่ ใช้ปุ่มหยุด');return;}swrite('M5\n');setPtrState(false);});
+  document.querySelectorAll('.corners [data-grab]').forEach(b=>b.addEventListener('click',()=>grabPos(b.dataset.grab)));
+  document.querySelectorAll('.corners [data-goto]').forEach(b=>b.addEventListener('click',()=>{
+    const h=activeHoles(jg(cur)).find(q=>q.id===b.dataset.goto);if(!h) return;const q=map(h.x,h.y,cur);gotoXY(q[0],q[1]);
+  }));
+  window.addEventListener('pagehide',()=>{if(Ser.on&&Ser.ptr) swrite('M5\n');});
+  $('#bestop').addEventListener('click',()=>{setPtrState(false);swrite(new Uint8Array([0x18]));if(JB.active){JB.active=false;jobEnd('หยุดฉุกเฉิน (Reset) ถ้าหัวขยับกลางงาน ตำแหน่งอาจเพี้ยน ให้ Home ใหม่');}slog('Reset');});
+  document.querySelectorAll('[data-jog]').forEach(b=>b.addEventListener('click',()=>{const [x,y]=b.dataset.jog.split(',').map(Number);jog(x,y);}));
+  $('#rawcmd').addEventListener('keydown',e=>{
+    if(e.key!=='Enter') return;
+    const v=e.target.value.trim();if(!v) return;
+    if(JB.active){alert('มีงานรันอยู่');return;}
+    swrite(v+'\n');slog('> '+v);e.target.value='';
+  });
+  $('#jpause').addEventListener('click',()=>{if(JB.active){swrite('!');JB.paused=true;updJob();}});
+  $('#jresume').addEventListener('click',()=>{if(JB.active){swrite('~');JB.paused=false;updJob();}});
+  $('#jstop').addEventListener('click',()=>{
+    setPtrState(false);
+    swrite('!');
+    setTimeout(()=>{swrite(new Uint8Array([0x18]));},150);
+    if(JB.active){JB.active=false;jobEnd('หยุดงานแล้ว ถ้าหัวหยุดกลางงาน ให้ Home ใหม่ก่อนทำต่อ');}
+  });
+  $('#runptr').addEventListener('click',()=>{const r=genPointer();if(!testOk(r)) return;jobStart(r.text.split('\n'),'ตรวจรู 4 มุม');});
+  $('#runframe').addEventListener('click',()=>{const r=genFrame();if(!r.n){alert('ไม่มีช่องที่เปิดใช้');return;}if(!testOk(r)) return;jobStart(r.text.split('\n'),'วาดขอบช่อง');});
+  $('#runeng').addEventListener('click',()=>{
+    const r=genEngrave();
+    if(!r.st.slots){alert(r.warn[0]||'ไม่มีช่องที่มีภาพ');return;}
+    const mins=Math.round(r.sec/60);
+    if(!confirmRun(r,`แกะภาพ ${r.st.slots} ช่อง ใช้เวลาประมาณ ${mins} นาที (S สูงสุด ${state.g.smax}, ${state.g.feed} mm/min, ${state.g.passes} รอบ)\nหัวจะวิ่งกลับ Home ($H) ก่อนแล้วจึงเริ่มแกะ`)) return;
+    // Home ก่อนแกะทุกครั้ง: $H ส่งเดี่ยว รอ ok ก่อนส่งบรรทัดถัดไป (ดู pump) แล้วตั้งพิกัดงานใหม่ตาม header
+    Ser.coordsOk=false;
+    jobStart(['M5','$H',...r.text.split('\n')],'แกะภาพ (Home ก่อน)',{home:true});
+  });
+  window.addEventListener('beforeunload',e=>{if(JB.active){e.preventDefault();e.returnValue='';}});
+  updSerUI();
+}
+
+/* ---------- ปรับศูนย์ช่อง / ตรวจด้วยจุดชี้ ---------- */
+function nudgeSlot(dx,dy){ // dx,dy = มม. ตามทิศบนเครื่อง
+  if(!sel) return;
+  const s=SLOTS.find(q=>q.id===sel),t=Ts[s.jig],det=t.a*t.d-t.b*t.c||1;
+  const ddx=(t.d*dx-t.b*dy)/det,ddy=(-t.c*dx+t.a*dy)/det;
+  const g=geo(s);state.geo[s.id]=Object.assign({},state.geo[s.id]||{},{cx:+(g.cx+ddx).toFixed(3),cy:+(g.cy+ddy).toFixed(3)});
+  save();buildGeoTable();buildSlotList();render();
+}
+function nudgeSize(dw,dh){ // เพิ่ม/ลดความกว้าง-สูงของช่อง (มม.) ขยายรอบศูนย์กลางเดิม
+  if(!sel) return;
+  const s=SLOTS.find(q=>q.id===sel),g=geo(s);
+  const w=Math.max(2,+(g.w+dw).toFixed(3)),h=Math.max(2,+(g.h+dh).toFixed(3));
+  state.geo[s.id]=Object.assign({},state.geo[s.id]||{},{w,h});
+  save();buildGeoTable();buildSlotList();render();
+}
+function resetSlotCenter(){
+  if(!sel||!state.geo[sel]) return;
+  ['cx','cy','w','h'].forEach(k=>delete state.geo[sel][k]);
+  save();buildGeoTable();buildSlotList();render();
+}
+function updAdj(){
+  const nm=$('#adjname'),info=$('#adjinfo');if(!nm) return;
+  if(!sel){nm.textContent='(ยังไม่ได้เลือกช่อง)';return;}
+  const s=SLOTS.find(q=>q.id===sel),g=geo(s),t=Ts[s.jig];
+  const ddx=g.cx-s.cx,ddy=g.cy-s.cy;
+  const mx=t.a*ddx+t.b*ddy,my=t.c*ddx+t.d*ddy;
+  nm.textContent=s.name;
+  const moved=(Math.abs(mx)>=0.0005||Math.abs(my)>=0.0005),dw=g.w-s.w,dh=g.h-s.h,sized=(Math.abs(dw)>=0.0005||Math.abs(dh)>=0.0005);
+  const sg=v=>(v>=0?'+':'')+v.toFixed(2);
+  info.textContent=`ขนาดช่อง ${g.w.toFixed(2)}×${g.h.toFixed(2)} มม. · `+((moved||sized)?[moved?`ศูนย์เลื่อน X ${sg(mx)}, Y ${sg(my)} มม. (ทิศบนเครื่อง)`:'',sized?`ขนาดต่างจากเดิม ${sg(dw)}×${sg(dh)} มม.`:''].filter(Boolean).join(' · '):'ยังเป็นค่าเดิมตามไฟล์');
+}
+function crossPts(s){ // เส้นทแยงมุมกากบาท X ของพื้นที่แกะ
+  const a=slotArea(s),k=s.shape==='rect'?1:Math.SQRT1_2,p=(sx,sy)=>[a.cx+sx*a.W/2*k,a.cy+sy*a.H/2*k];
+  return [[p(-1,1),p(1,-1)],[p(-1,-1),p(1,1)]];
+}
+function genCheck(s,loop,n,cross){
+  const g=state.g;
+  if(!jigReady(s.jig)) return {text:'',bad:true,warn:[`จิ๊ก ${s.jig} ยังไม่ได้ calibrate (ต้องบันทึกอย่างน้อย 2 จุด)`]};
+  const L=header('ตรวจศูนย์ช่อง '+s.name+(loop?' (วนรอบ x'+n+')':'')+(cross?' (กากบาท X)':''));
+  const mn=[1e9,1e9],mx=[-1e9,-1e9];
+  const mp=p=>{const q=map(p[0],p[1],s.jig);mn[0]=Math.min(mn[0],q[0]);mn[1]=Math.min(mn[1],q[1]);mx[0]=Math.max(mx[0],q[0]);mx[1]=Math.max(mx[1],q[1]);return q;};
+  const on=['G1 F'+g.frameF,'M3 S'+g.frameS];
+  if(loop){
+    const pts=outlinePts(s).map(mp);
+    L.push('; วนรอบ '+n+' รอบ',`G0 X${f3(pts[0][0])} Y${f3(pts[0][1])}`,...on);
+    for(let i=0;i<n;i++) pts.slice(1).forEach(q=>L.push(`G1 X${f3(q[0])} Y${f3(q[1])}`));
+    L.push('M5');
+  }
+  if(cross){
+    L.push('; กากบาท X');
+    crossPts(s).forEach(([p,q])=>{const a=mp(p),b=mp(q);L.push(`G0 X${f3(a[0])} Y${f3(a[1])}`,...on,`G1 X${f3(b[0])} Y${f3(b[1])}`,'M5');});
+  }
+  L.push('M5 S0');
+  return {text:L.join('\n')+'\n',warn:boundsWarn(mn,mx)};
+}
+function runCheck(loop,cross){
+  if(!sel){alert('เลือกช่องก่อน (คลิกในรายการช่อง หรือบนภาพรวม)');return;}
+  const s=SLOTS.find(q=>q.id===sel),n=clamp(parseInt($('#adjn').value)||1,1,50);
+  const r=genCheck(s,loop,n,cross);
+  if(r.bad){alert(r.warn[0]);return;}
+  if(!testOk(r)) return;
+  jobStart(r.text.split('\n'),'ตรวจศูนย์ '+s.name);
+}
+/* เช็คมุม: จุดชี้วิ่งไปหยุดที่มุมของช่อง (ขอบช่องจริง ไม่หักขอบเว้น) ทิศตามที่เห็นบนเครื่อง */
+let lastCorner=null;
+function slotCorners(s){
+  const g=geo(s),k=s.shape==='rect'?1:Math.SQRT1_2;
+  const pts=[[-1,1],[1,1],[1,-1],[-1,-1]].map(([sx,sy])=>map(g.cx+sx*g.w/2*k,g.cy+sy*g.h/2*k,s.jig));
+  const c=map(g.cx,g.cy,s.jig),out={};
+  pts.forEach(q=>{out[(q[1]>=c[1]?'T':'B')+(q[0]<=c[0]?'L':'R')]=q;});
+  return out;
+}
+function gotoPtr(x,y){
+  const maxx=state.g.maxx,maxy=state.g.maxy;
+  if(x<0||y<0||x>maxx||y>maxy){alert('ตำแหน่งนอกพื้นที่เครื่อง');return false;}
+  const f=parseFloat($('#jfeed').value)||1500;
+  const ok=jobStart([...coordHeader(),'G90','G21','G1 F'+f,'M3 S'+ptrS(),`G1 X${f3(x)} Y${f3(y)}`,'M5','M3 S'+ptrS()],'จุดชี้ไปที่มุม',{ptr:true});
+  if(ok) setPtrState(true);
+  return ok;
+}
+function gotoCorner(cid){
+  if(!sel){alert('เลือกช่องก่อน (คลิกในรายการช่อง หรือบนภาพรวม)');return;}
+  const s=SLOTS.find(q=>q.id===sel);
+  if(!jigReady(s.jig)){alert(`จิ๊ก ${s.jig} ยังไม่ได้ calibrate (ต้องบันทึกอย่างน้อย 2 จุด)`);return;}
+  const q=slotCorners(s)[cid];if(!q) return;
+  if(gotoPtr(q[0],q[1])){
+    lastCorner=cid;
+    document.querySelectorAll('#sadj .cbtn').forEach(b=>b.classList.toggle('last',b.dataset.corner===cid));
+    const nm={TL:'ซ้ายบน',TR:'ขวาบน',BL:'ซ้ายล่าง',BR:'ขวาล่าง'}[cid];
+    slog(`เช็คมุม ${nm} ของ ${s.name}: X${q[0].toFixed(2)} Y${q[1].toFixed(2)}`);
+  }
+}
+function bindAdj(){
+  const cm=$('#adjcorner');
+  cm.addEventListener('change',()=>{$('#sadj').classList.toggle('cmode',cm.checked);if(!cm.checked){lastCorner=null;document.querySelectorAll('#sadj .cbtn').forEach(b=>b.classList.remove('last'));}});
+  document.querySelectorAll('#sadj [data-corner]').forEach(b=>b.addEventListener('click',()=>gotoCorner(b.dataset.corner)));
+  document.querySelectorAll('[data-nudge]').forEach(b=>b.addEventListener('click',()=>{
+    if(!sel){alert('เลือกช่องก่อน (คลิกในรายการช่อง หรือบนภาพรวม)');return;}
+    const [x,y]=b.dataset.nudge.split(',').map(Number),st=parseFloat($('#adjstep').value)||0.1;nudgeSlot(x*st,y*st);
+    // โหมดเช็คมุม: เลื่อนศูนย์แล้วให้จุดชี้ตามไปหยุดที่มุมล่าสุดทันที (ถ้ายังไม่เคยเลือกมุม ใช้มุมตามทิศลูกศร)
+    if(cm.checked&&Ser.on&&!JB.active){
+      const cid=lastCorner||(y>0?'T':y<0?'B':'T')+(x<0?'L':x>0?'R':'L');
+      gotoCorner(cid);
+    }
+  }));
+  document.querySelectorAll('[data-size]').forEach(b=>b.addEventListener('click',()=>{
+    if(!sel){alert('เลือกช่องก่อน (คลิกในรายการช่อง หรือบนภาพรวม)');return;}
+    const [x,y]=b.dataset.size.split(',').map(Number),st=parseFloat($('#adjstep').value)||0.1;nudgeSize(x*st,y*st);
+  }));
+  $('#adjreset').addEventListener('click',resetSlotCenter);
+  $('#adjloop').addEventListener('click',()=>runCheck(true,false));
+  $('#adjx').addEventListener('click',()=>runCheck(false,true));
+  $('#adjboth').addEventListener('click',()=>runCheck(true,true));
+}
+/* ---------- ส่งออก / นำเข้าการตั้งค่า ---------- */
+const APP_ID='icsec-jig-tool';
+function imgToDataURL(im){
+  try{
+    const w=im.naturalWidth||im.width||0,h=im.naturalHeight||im.height||0;
+    const k=Math.min(1,2400/Math.max(w||1,h||1)),cw=Math.max(1,Math.round((w||600)*k)),ch=Math.max(1,Math.round((h||600)*k));
+    const c=document.createElement('canvas');c.width=cw;c.height=ch;
+    c.getContext('2d').drawImage(im,0,0,cw,ch);
+    return c.toDataURL('image/png');
+  }catch(e){return null;}
+}
+function setMsg(t,cls){const el=$('#setmsg');if(el){el.textContent=t;el.className='note '+(cls||'');}}
+function exportSettings(){
+  const out={app:APP_ID,kind:'settings',version:2,exported:new Date().toISOString(),state:JSON.parse(JSON.stringify(state))};
+  const name=`icsec-jig-settings-${stamp()}.json`;
+  download(name,JSON.stringify(out));
+  setMsg(`ส่งออกการตั้งค่าแล้ว: ${name} (ไม่รวมรูปภาพ ส่งออกรูปภาพแยกด้วยปุ่ม "ส่งออกรูปภาพ")`,'ok');
+}
+const EXT_BY_TYPE={'image/png':'png','image/jpeg':'jpg','image/jpg':'jpg','image/svg+xml':'svg','image/webp':'webp','image/gif':'gif','image/bmp':'bmp'};
+function blobExt(b){
+  if(EXT_BY_TYPE[b.type]) return EXT_BY_TYPE[b.type];
+  const m=/\.([a-z0-9]{2,4})$/i.exec(b.name||'');return m?m[1].toLowerCase():'png';
+}
+function canvasBlob(im,isSvg){ // วาดภาพลง canvas แล้วส่งออกเป็น PNG (SVG ขยายให้ด้านยาวอย่างน้อย 2048 px)
+  return new Promise(res=>{
+    let w=im.naturalWidth||im.width||0,h=im.naturalHeight||im.height||0;
+    if(!w||!h){res(null);return;}
+    if(isSvg){const k=Math.max(1,2048/Math.max(w,h));w=Math.round(w*k);h=Math.round(h*k);}
+    const c=document.createElement('canvas');c.width=w;c.height=h;
+    try{c.getContext('2d').drawImage(im,0,0,w,h);c.toBlob(b=>res(b),'image/png');}catch(e){res(null);}
+  });
+}
+async function exportImages(){
+  const ids=Object.keys(imgs);
+  if(!ids.length){setMsg('ยังไม่มีรูปภาพในช่องใดเลย','warn');return;}
+  // ต้องเปิดหน้าต่างเลือกโฟลเดอร์ทันทีที่กดปุ่ม (ก่อน await อื่น) ไม่งั้นเบราว์เซอร์ถือว่าไม่ได้มาจากการกดของผู้ใช้และปฏิเสธ
+  let root=null;
+  if(window.showDirectoryPicker){
+    try{root=await window.showDirectoryPicker({id:'icsec-images',mode:'readwrite'});}
+    catch(e){
+      if(e&&e.name==='AbortError'){setMsg('ยกเลิกการเลือกโฟลเดอร์','warn');return;}
+      setMsg('เปิดโฟลเดอร์นี้ไม่ได้ ('+(e&&e.message||e)+') ลองเลือกโฟลเดอร์อื่น เช่นสร้างโฟลเดอร์ใหม่ใน เอกสาร (Windows ไม่ให้เลือกโฟลเดอร์ระบบ เช่น Downloads หรือ C:\\ โดยตรง)','err');return;
+    }
+  }
+  const files=[];let miss=0;
+  for(const id of ids){
+    // ต้นฉบับ SVG/PNG ส่งออกไฟล์เดิมตามนามสกุลเดิม ภาพแบบอื่น (JPG/WebP/...) แปลงเป็น PNG
+    const of=imgFiles[id],ext=of?blobExt(of):'';
+    const keep=ext==='svg'||ext==='png';
+    const b=keep?of:await canvasBlob(imgs[id],false);
+    if(!b){miss++;continue;}
+    files.push({name:`${id}.${keep?ext:'png'}`,blob:b});
+  }
+  if(!files.length){setMsg('อ่านภาพไม่ได้เลย','err');return;}
+  if(root){
+    try{
+      const dir=await root.getDirectoryHandle('icsec-jig-images-'+stamp(),{create:true});
+      for(const f of files){const fh=await dir.getFileHandle(f.name,{create:true});const w=await fh.createWritable();await w.write(f.blob);await w.close();}
+      setMsg(`ส่งออกรูป ${files.length} ไฟล์ลงโฟลเดอร์ ${root.name}\\${dir.name} แล้ว (${files.map(f=>f.name).join(', ')})${miss?` · อ่านไม่ได้ ${miss}`:''}`,'ok');
+    }catch(e){
+      setMsg('เขียนไฟล์ลงโฟลเดอร์ไม่ได้ ('+(e&&e.message||e)+') ตรวจว่ากด "อนุญาต/แก้ไขไฟล์" ตอนเบราว์เซอร์ถาม หรือเลือกโฟลเดอร์อื่น','err');
+    }
+    return;
+  }
+  // เบราว์เซอร์ที่ไม่รองรับการเลือกโฟลเดอร์ (เช่น Firefox): ดาวน์โหลดเป็นไฟล์ .zip เดียวที่มีโฟลเดอร์อยู่ข้างใน แตกไฟล์แล้วนำเข้าได้
+  const folder='icsec-jig-images-'+stamp();
+  const zip=await makeZip(await Promise.all(files.map(async f=>({name:folder+'/'+f.name,data:new Uint8Array(await f.blob.arrayBuffer())}))));
+  const a=document.createElement('a');a.href=URL.createObjectURL(zip);a.download=folder+'.zip';document.body.appendChild(a);a.click();
+  setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},1000);
+  setMsg(`เบราว์เซอร์นี้เลือกโฟลเดอร์ไม่ได้ จึงดาวน์โหลดเป็น ${folder}.zip (มีโฟลเดอร์รูป ${files.length} ไฟล์ข้างใน) แตกไฟล์ก่อนนำเข้า · แนะนำใช้ Chrome หรือ Edge`,'warn');
+}
+const CRC_T=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0;}return t;})();
+function crc32(d){let c=0xFFFFFFFF;for(let i=0;i<d.length;i++)c=CRC_T[(c^d[i])&255]^(c>>>8);return (c^0xFFFFFFFF)>>>0;}
+function makeZip(entries){ // zip แบบไม่บีบอัด (store) พอสำหรับ PNG ที่บีบอัดอยู่แล้ว
+  const enc8=new TextEncoder(),parts=[],cen=[];let off=0;
+  const u16=v=>[v&255,(v>>>8)&255],u32=v=>[v&255,(v>>>8)&255,(v>>>16)&255,(v>>>24)&255];
+  entries.forEach(e=>{
+    const nm=enc8.encode(e.name),crc=crc32(e.data),sz=e.data.length;
+    const loc=new Uint8Array([...u32(0x04034b50),...u16(20),...u16(0x0800),...u16(0),...u16(0),...u16(0x21),...u32(crc),...u32(sz),...u32(sz),...u16(nm.length),...u16(0)]);
+    parts.push(loc,nm,e.data);
+    cen.push(new Uint8Array([...u32(0x02014b50),...u16(20),...u16(20),...u16(0x0800),...u16(0),...u16(0),...u16(0x21),...u32(crc),...u32(sz),...u32(sz),...u16(nm.length),...u16(0),...u16(0),...u16(0),...u16(0),...u32(0),...u32(off)]),nm);
+    off+=loc.length+nm.length+sz;
+  });
+  const csz=cen.reduce((a,b)=>a+b.length,0);
+  const end=new Uint8Array([...u32(0x06054b50),...u16(0),...u16(0),...u16(entries.length),...u16(entries.length),...u32(csz),...u32(off),...u16(0)]);
+  return new Blob([...parts,...cen,end],{type:'application/zip'});
+}
+async function importImagesFiles(fileList){
+  const files=[...fileList].filter(f=>/^image\//.test(f.type)||/\.(png|jpe?g|svg|webp|gif|bmp)$/i.test(f.name));
+  if(!files.length){setMsg('ไม่พบไฟล์ภาพในโฟลเดอร์ที่เลือก','err');return;}
+  let ni=0;const unk=[];
+  await Promise.all(files.map(f=>new Promise(res=>{
+    const id=f.name.replace(/\.[^.]+$/,'').toLowerCase();
+    if(!SLOTS.some(s=>s.id===id)){unk.push(f.name);res();return;}
+    const url=URL.createObjectURL(f),im=new Image();
+    im.onload=()=>{imgs[id]=im;imgFiles[id]=f;delete cache[id];ni++;res();};
+    im.onerror=()=>{unk.push(f.name+' (เปิดไม่ได้)');res();};
+    im.src=url;
+  })));
+  buildSlotList();if(sel&&imgs[sel]) selectSlot(sel);render();
+  setMsg(`นำเข้ารูป ${ni} ช่อง (ขนาดและตำแหน่งใช้ตามไฟล์ตั้งค่า)`+(unk.length?` · ข้าม: ${unk.join(', ')} (ชื่อไฟล์ต้องตรงรหัสช่อง เช่น k1l.png)`:''),unk.length&&!ni?'warn':'ok');
+}
+function stamp(){const d=new Date(),p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;}
+async function loadImages(map,replaceAll){
+  if(replaceAll){Object.keys(imgs).forEach(k=>delete imgs[k]);Object.keys(cache).forEach(k=>delete cache[k]);}
+  const ids=Object.keys(map||{}).filter(id=>SLOTS.some(s=>s.id===id));let ni=0;
+  await Promise.all(ids.map(id=>new Promise(res=>{const im=new Image();im.onload=()=>{imgs[id]=im;delete cache[id];ni++;res();};im.onerror=()=>res();im.src=map[id];})));
+  return ni;
+}
+function importSettings(file){
+  const fr=new FileReader();
+  fr.onerror=()=>setMsg('อ่านไฟล์ไม่ได้','err');
+  fr.onload=()=>{let d;try{d=JSON.parse(fr.result);}catch(e){setMsg('ไฟล์นี้ไม่ใช่ JSON ที่ถูกต้อง','err');return;}importData(d);};
+  fr.readAsText(file);
+}
+async function importData(d,noConfirm){
+  if(!d||d.app!==APP_ID){setMsg('ไฟล์นี้ไม่ใช่ไฟล์ของโปรแกรมนี้','err');return;}
+  if(JB.active){alert('มีงานกำลังรันอยู่ รอให้จบหรือหยุดก่อนนำเข้า');return;}
+  if(d.kind==='images'||(!d.state&&d.images)){ // ไฟล์รูปภาพ
+    if(!d.images||typeof d.images!=='object'){setMsg('ไฟล์รูปภาพไม่ถูกต้อง','err');return;}
+    if(!noConfirm&&!confirm('นำเข้ารูปภาพจากไฟล์นี้? ภาพในช่องที่มีในไฟล์จะถูกแทนที่ (ช่องอื่นไม่ถูกแตะ)')) return;
+    const ni=await loadImages(d.images,false);
+    buildSlotList();if(sel) selectSlot(sel);render();
+    setMsg(`นำเข้ารูปภาพแล้ว ${ni} ช่อง`,'ok');return;
+  }
+  if(!d.state||typeof d.state!=='object'){setMsg('ไม่พบข้อมูลการตั้งค่าในไฟล์','err');return;}
+  if(!noConfirm&&!confirm('นำเข้าการตั้งค่าจากไฟล์นี้? ค่าปัจจุบันทั้งหมดจะถูกแทนที่ (รูปภาพที่ใส่อยู่ไม่ถูกลบ)')) return;
+  state=load(d.state);
+  Object.keys(cache).forEach(k=>delete cache[k]);
+  let ni=0;
+  if(d.images&&Object.keys(d.images).length) ni=await loadImages(d.images,true); // ไฟล์เก่าที่รวมภาพ
+  save();syncUI();
+  setMsg(`นำเข้าการตั้งค่าแล้ว${ni?` (พร้อมภาพ ${ni} ช่อง)`:''} ถ้ามีการวางจิ๊กหรือ calibrate ใหม่ ให้ตรวจผังและกดตรวจรูอีกครั้ง`,'ok');
+}
+function syncUI(){
+  ['feed','smax','smin','res','passes','os','maxx','maxy','frameS','frameF','ptrS','ptrT'].forEach(k=>{const el=$('#g_'+k);if(el) el.value=state.g[k];});
+  $('#g_lm').value=state.g.lm;$('#g_bidir').checked=state.g.bidir;$('#g_merge').checked=state.g.merge;$('#g_g10').checked=state.g.g10;
+  buildSlotList();buildGeoTable();
+  if(sel&&SLOTS.some(s=>s.id===sel)) selectSlot(sel); else {sel=null;$('#ed').hidden=true;}
+  setJig(cur);
+}
+function init(){
+  buildCalTable();buildSlotList();buildGeoTable();bindGlobal();bindSlotControls();refreshCal();serInit();
+  $('#dlptr').addEventListener('click',()=>{const r=genPointer();showGen(r,'icsec-check-holes.nc','<div>สร้างโค้ดตรวจรู 4 มุมแล้ว (หัวจะหยุดที่แต่ละรู ' +state.g.ptrT+' วินาที)</div>');});
+  $('#genframe').addEventListener('click',()=>{const r=genFrame();showGen(r,'icsec-frame.nc',`<div>สร้างโค้ดวาดขอบ ${r.n||0} ช่อง</div>`);});
+  $('#gen').addEventListener('click',()=>{
+    const r=genEngrave();
+    const mins=Math.floor(r.sec/60),sec=Math.round(r.sec%60);
+    showGen(r,'icsec-engrave.nc',`<div>${r.st.slots} ช่อง · ${r.st.rows} เส้น · ${r.st.lines.toLocaleString()} บรรทัด · ใช้เวลาประมาณ ${mins} นาที ${sec} วินาที (ประมาณการ)</div>`);
+  });
+  $('#ov').addEventListener('click',e=>{
+    const cv=e.currentTarget,r=cv.getBoundingClientRect();
+    const px=(e.clientX-r.left)*cv.width/r.width,py=(e.clientY-r.top)*cv.height/r.height;
+    const id=cv._hit&&cv._hit(px,py);if(id) selectSlot(id);
+  });
+  bindAdj();
+  $('#expset').addEventListener('click',exportSettings);
+  $('#expimgs').addEventListener('click',exportImages);
+  $('#impimgs').addEventListener('click',()=>$('#impdir').click());
+  $('#impdir').addEventListener('change',e=>{const fl=e.target.files;if(fl&&fl.length) importImagesFiles(fl);e.target.value='';});
+  $('#impset').addEventListener('click',()=>$('#impfile').click());
+  $('#impfile').addEventListener('change',e=>{const f=e.target.files[0];e.target.value='';if(f) importSettings(f);});
+  render();
+  async function loadImageIntoSlot(slotId, srcUrl, fileName, autoRotateHorizontal=true, options=null){
+    const s=SLOTS.find(q=>q.id===slotId);
+    if(!s) return {ok:false, error:'ไม่พบรหัสช่องจิ๊ก '+slotId};
+    let loadUrl=srcUrl;
+    if(srcUrl && !srcUrl.startsWith('data:') && !srcUrl.startsWith('blob:')){
+      const resp=await fetch(srcUrl);
+      if(!resp.ok) throw new Error('โหลดไฟล์ภาพไม่สำเร็จ ('+resp.status+')');
+      const blob=await resp.blob();
+      loadUrl=await new Promise((resolve,reject)=>{
+        const fr=new FileReader();
+        fr.onload=()=>resolve(String(fr.result));
+        fr.onerror=()=>reject(new Error('อ่านไฟล์ภาพไม่ได้'));
+        fr.readAsDataURL(blob);
+      });
+    }
+    const rawImg=await new Promise((resolve,reject)=>{
+      const im=new Image();
+      im.onload=()=>resolve(im);
+      im.onerror=()=>reject(new Error('เปิดไฟล์ภาพไม่ได้'));
+      im.src=loadUrl;
+    });
+    const g=geo(s);
+    const slotIsHorizontal=g.w > g.h * 1.1;
+    const imgW=rawImg.naturalWidth||rawImg.width||1;
+    const imgH=rawImg.naturalHeight||rawImg.height||1;
+    const imgIsPortrait=imgH > imgW * 1.03;
+    const imgIsLandscape=imgW > imgH * 1.1;
+    const forceRotate=Boolean(options && options.forceRotateHorizontal);
+    let finalImg=rawImg;
+    let rotated=false;
+    if(autoRotateHorizontal && slotIsHorizontal && (imgIsPortrait || (forceRotate && !imgIsLandscape))){
+      const cw=rawImg.naturalHeight||rawImg.height;
+      const ch=rawImg.naturalWidth||rawImg.width;
+      const c=document.createElement('canvas');
+      c.width=cw;c.height=ch;
+      const ctx=c.getContext('2d');
+      ctx.fillStyle='#FFFFFF';
+      ctx.fillRect(0,0,cw,ch);
+      ctx.translate(cw/2,ch/2);
+      ctx.rotate(Math.PI/2);
+      ctx.drawImage(rawImg,-ch/2,-cw/2);
+      const rotUrl=c.toDataURL('image/png');
+      finalImg=await new Promise((resolve,reject)=>{
+        const im=new Image();
+        im.onload=()=>resolve(im);
+        im.onerror=()=>reject(new Error('หมุนภาพไม่สำเร็จ'));
+        im.src=rotUrl;
+      });
+      rotated=true;
+    }
+    imgs[slotId]=finalImg;
+    delete cache[slotId];
+    state.slots[slotId].on=true;
+    state.slots[slotId].rot=0;
+    if(options && options.exactFit){
+      let exactScale=100;
+      if(options.physW > 0 && options.physH > 0){
+        const targetW=rotated ? options.physH : options.physW;
+        const targetH=rotated ? options.physW : options.physH;
+        if(options.syncSlotSize){
+          state.geo[slotId]=Object.assign({},state.geo[slotId]||{},{w:targetW,h:targetH});
+          buildGeoTable();
+        }else{
+          const gNow=geo(s);
+          const iw=finalImg.naturalWidth||finalImg.width||1;
+          const ih=finalImg.naturalHeight||finalImg.height||1;
+          const kSlot=Math.min(gNow.w/iw,gNow.h/ih);
+          if(kSlot > 0) exactScale=Number(((targetW/iw)/kSlot*100).toFixed(2));
+        }
+      }
+      state.slots[slotId].scale=exactScale;
+      state.slots[slotId].margin=0;
+      state.slots[slotId].ox=0;
+      state.slots[slotId].oy=0;
+      state.slots[slotId].rot=0;
+      state.slots[slotId].mode=options.mode||'thr';
+      state.slots[slotId].thr=typeof options.thr==='number'?options.thr:128;
+      state.slots[slotId].bri=0;
+      state.slots[slotId].con=0;
+      state.slots[slotId].inv=false;
+    }
+    try{
+      const b=await canvasBlob(finalImg,false);
+      if(b){b.name=(fileName||slotId)+'.png';imgFiles[slotId]=b;}
+    }catch(e){}
+    save();
+    buildSlotList();
+    selectSlot(slotId);
+    render();
+    return {ok:true, slotId, slotName:s.name, rotated};
+  }
+  function syncSlotDimensions(sizeMap){
+    let updated=0;
+    if(sizeMap && typeof sizeMap==='object'){
+      Object.keys(sizeMap).forEach(slotId=>{
+        const s=SLOTS.find(q=>q.id===slotId);
+        const dim=sizeMap[slotId];
+        if(!s || !dim || !(dim.w > 0) || !(dim.h > 0)) return;
+        state.geo[slotId]=Object.assign({},state.geo[slotId]||{},{w:Number(dim.w.toFixed(2)),h:Number(dim.h.toFixed(2))});
+        updated++;
+      });
+    }
+    if(updated > 0){
+      save();
+      buildGeoTable();
+      buildSlotList();
+      if(sel) selectSlot(sel);
+      render();
+    }
+    return {ok:true, updated};
+  }
+  function clearSlot(slotId){
+    delete imgs[slotId];
+    delete imgFiles[slotId];
+    delete cache[slotId];
+    buildSlotList();
+    if(sel===slotId) selectSlot(slotId);
+    render();
+  }
+  function clearAllSlots(){
+    SLOTS.forEach(s=>{delete imgs[s.id];delete imgFiles[s.id];delete cache[s.id];});
+    buildSlotList();
+    render();
+  }
+  function getSlotSummary(){
+    return SLOTS.map(s=>{
+      const g=geo(s);
+      return {id:s.id,name:s.name,jig:s.jig,shape:s.shape,w:g.w,h:g.h,on:!!state.slots[s.id].on,hasImage:!!imgs[s.id]};
+    });
+  }
+  async function resetToDefaultCal(){
+    const r=await fetch('./icsec-jig-default-settings.json');
+    if(!r.ok) throw new Error('โหลดไฟล์ตั้งค่าจิ๊กเริ่มต้นไม่สำเร็จ');
+    const d=await r.json();
+    await importData(d,true);
+    return {ok:true};
+  }
+  const hasSavedBefore=!!localStorage.getItem(KEY);
+  window.__jig={makeZip,crc32,Ser,JB,pump,onAck,jobStart,canvasBlob,testOk,slotCorners,exportSettings,exportImages,importImagesFiles,imgFiles,importData,nudgeSize,genCheck,nudgeSlot,resetSlotCenter,state:()=>state,imgs,genEngrave,genFrame,genPointer,computeT,map,SLOTS,selectSlot,getProc,refreshCal,T:()=>T,Ts,setJig,loadImageIntoSlot,syncSlotDimensions,clearSlot,clearAllSlots,getSlotSummary,resetToDefaultCal};
+  if(!hasSavedBefore){
+    resetToDefaultCal().then(()=>{
+      try{if(window.parent&&window.parent!==window) window.parent.postMessage({type:'jig-ready'},'*');}catch(e){}
+    }).catch(()=>{
+      try{if(window.parent&&window.parent!==window) window.parent.postMessage({type:'jig-ready'},'*');}catch(e){}
+    });
+  }else{
+    try{if(window.parent&&window.parent!==window) window.parent.postMessage({type:'jig-ready'},'*');}catch(e){}
+  }
+}
+init();
+})();
+</script>
+</body>
+</html>

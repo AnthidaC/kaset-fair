@@ -1,0 +1,25 @@
+@import "tailwindcss";
+@source not "../.ai-engine";
+@source not "../server";
+
+@layer base {
+  body {
+    font-family: 'Prompt', 'Kanit', system-ui, -apple-system, sans-serif;
+  }
+}
+
+/* Custom subtle scrollbars for side panels */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #d6d3d1;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #a8a29e;
+}
