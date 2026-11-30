@@ -6,26 +6,19 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
 import { getConfig } from './config.js';
-import { getLocalLineArtStatus, runLocalLineArt } from './localLineArtService.js';
-import { resolveDataPath } from './runtimePaths.js';
 import { getStylePreset } from './styles.js';
 
 const execFileAsync = promisify(execFile);
-
-const AI_CACHE_DIR = resolveDataPath(['server', 'ai-cache'], ['ai-cache']);
-const MAX_CACHE_ENTRIES = 200;
 
 interface ConvertInput {
   imageDataUrl: string;
   styleId: string;
   extraHint?: string;
-  forceRegenerate?: boolean;
 }
 
 export interface ConvertResult {
   imageDataUrl: string;
   modelUsed: string;
-  cached?: boolean;
 }
 
 const inFlightGenerations = new Map<string, Promise<ConvertResult>>();
@@ -55,6 +48,9 @@ function resolvePythonExecutable(): string {
   const posixVenvPython = path.resolve(process.cwd(), '.ai-engine', 'venv', 'bin', 'python');
   if (fs.existsSync(posixVenvPython)) {
     return posixVenvPython;
+  }
+  if (fs.existsSync('/opt/hf-venv/bin/python')) {
+    return '/opt/hf-venv/bin/python';
   }
   return process.platform === 'win32' ? 'python' : 'python3';
 }
@@ -96,7 +92,7 @@ function translateApiError(status: number, rawMessage: string, provider: 'gemini
       : 'OpenAI API Key ไม่ถูกต้อง กรุณาตรวจสอบคีย์ในหน้าตั้งค่า';
   }
   if (status === 429 || lower.includes('quota') || lower.includes('rate limit') || lower.includes('resource_exhausted')) {
-    return 'โควตาการใช้งาน API เต็มชั่วคราว (429) กรุณารอสักครู่หรือตรวจสอบเครดิตในบัญชี API หรือสลับใช้โหมดออฟไลน์ชั่วคราว';
+    return 'โควตาการใช้งาน API เต็มชั่วคราว (429) กรุณารอสักครู่หรือตรวจสอบเครดิตในบัญชี API';
   }
   if (status === 404 || lower.includes('not found') || lower.includes('not supported')) {
     return `โมเดล AI ที่เลือกยังไม่รองรับการสร้างรูปภาพในบัญชีนี้ (${rawMessage}) ลองสลับรุ่นโมเดลในหน้าตั้งค่า`;
@@ -144,6 +140,7 @@ async function callHfKontext(
   hfSpace: string,
   parsed: ParsedDataUrl,
   prompt: string,
+  threshold: number,
 ): Promise<string> {
   const tmpId = `hf-kontext-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const tmpDir = os.tmpdir();
@@ -181,7 +178,7 @@ async function callHfKontext(
         '--guidance',
         '3.0',
         '--threshold',
-        '190',
+        String(threshold),
       ],
       { env, timeout: 180_000, maxBuffer: 4 * 1024 * 1024 },
     );
@@ -206,6 +203,7 @@ async function callFalKontext(
   falModel: string,
   parsed: ParsedDataUrl,
   prompt: string,
+  threshold: number,
 ): Promise<string> {
   const model = (falModel || 'fal-ai/flux-kontext/dev').replace(/^\/+/, '');
   const jpegBuf = await resizeInputToJpegBuffer(parsed);
@@ -251,7 +249,7 @@ async function callFalKontext(
     throw new Error(`ดาวน์โหลดรูปผลลัพธ์จาก fal.ai ไม่สำเร็จ (${imgRes.status})`);
   }
   const outBuf = Buffer.from(await imgRes.arrayBuffer());
-  return binarizeBufferForLaser(outBuf, 190);
+  return binarizeBufferForLaser(outBuf, threshold);
 }
 
 async function callGeminiImageEdit(
@@ -367,89 +365,21 @@ async function callOpenAiImageEdit(
   throw new Error('OpenAI ไม่ได้ส่งข้อมูลรูปภาพกลับมา');
 }
 
-function buildCacheKey(
+function buildInFlightKey(
   parsed: ParsedDataUrl,
   styleId: string,
-  promptOrHint: string,
-  providerScope: string,
+  finalPrompt: string,
+  provider: string,
 ): string {
   const hash = crypto.createHash('sha256');
   hash.update(Buffer.from(parsed.base64, 'base64'));
   hash.update('\n');
   hash.update(styleId);
   hash.update('\n');
-  hash.update(promptOrHint);
+  hash.update(finalPrompt);
   hash.update('\n');
-  hash.update(providerScope);
+  hash.update(provider);
   return hash.digest('hex');
-}
-
-async function readCachedResult(cacheKey: string): Promise<ConvertResult | null> {
-  const pngPath = path.join(AI_CACHE_DIR, `${cacheKey}.png`);
-  const metaPath = path.join(AI_CACHE_DIR, `${cacheKey}.json`);
-  try {
-    const pngBuf = await fs.promises.readFile(pngPath);
-    let metaModel = 'AI Cache';
-    try {
-      const metaRaw = await fs.promises.readFile(metaPath, 'utf8');
-      const meta = JSON.parse(metaRaw) as { modelUsed?: string };
-      if (meta.modelUsed) metaModel = meta.modelUsed;
-    } catch {
-      // Metadata optional
-    }
-    const now = new Date();
-    await fs.promises.utimes(pngPath, now, now).catch(() => {});
-    return {
-      imageDataUrl: `data:image/png;base64,${pngBuf.toString('base64')}`,
-      modelUsed: `${metaModel} (ภาพที่เซฟไว้)`,
-      cached: true,
-    };
-  } catch {
-    return null;
-  }
-}
-
-async function writeCachedResult(
-  cacheKey: string,
-  imageDataUrl: string,
-  modelUsed: string,
-  styleId: string,
-): Promise<void> {
-  try {
-    const parsedOut = parseDataUrl(imageDataUrl);
-    await fs.promises.mkdir(AI_CACHE_DIR, { recursive: true });
-    const pngPath = path.join(AI_CACHE_DIR, `${cacheKey}.png`);
-    const metaPath = path.join(AI_CACHE_DIR, `${cacheKey}.json`);
-    await fs.promises.writeFile(pngPath, Buffer.from(parsedOut.base64, 'base64'));
-    await fs.promises.writeFile(
-      metaPath,
-      JSON.stringify({ modelUsed, styleId, savedAt: new Date().toISOString() }),
-      'utf8',
-    );
-
-    const files = await fs.promises.readdir(AI_CACHE_DIR);
-    const pngFiles = files.filter((f) => f.endsWith('.png'));
-    if (pngFiles.length > MAX_CACHE_ENTRIES) {
-      const entries = await Promise.all(
-        pngFiles.map(async (name) => {
-          const full = path.join(AI_CACHE_DIR, name);
-          const st = await fs.promises.stat(full).catch(() => null);
-          return { name, mtimeMs: st?.mtimeMs ?? 0 };
-        }),
-      );
-      entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
-      const excess = entries.length - MAX_CACHE_ENTRIES;
-      for (let i = 0; i < excess; i++) {
-        const base = entries[i].name.replace(/\.png$/, '');
-        await Promise.allSettled([
-          fs.promises.unlink(path.join(AI_CACHE_DIR, `${base}.png`)),
-          fs.promises.unlink(path.join(AI_CACHE_DIR, `${base}.json`)),
-        ]);
-      }
-    }
-  } catch {
-    // Non-fatal cache write failure
-  }
 }
 
 export async function generateLineArt(input: ConvertInput): Promise<ConvertResult> {
@@ -461,75 +391,60 @@ export async function generateLineArt(input: ConvertInput): Promise<ConvertResul
   const finalPrompt = hint
     ? `${basePrompt}\n\nAdditional user request for this specific photo: ${hint}`
     : basePrompt;
+  const threshold = preset.id === 'full-sketch' ? 185 : 190;
 
-  const providerScope = cfg.provider === 'local-onnx' ? 'local-onnx' : 'cloud-ai';
-  const promptOrHint = cfg.provider === 'local-onnx' ? hint : finalPrompt;
-  const cacheKey = buildCacheKey(parsed, preset.id, promptOrHint, providerScope);
-
-  if (!input.forceRegenerate) {
-    const cached = await readCachedResult(cacheKey);
-    if (cached) {
-      return cached;
-    }
-    const existing = inFlightGenerations.get(cacheKey);
-    if (existing) {
-      return existing;
-    }
+  const inFlightKey = buildInFlightKey(parsed, preset.id, finalPrompt, cfg.provider);
+  const existing = inFlightGenerations.get(inFlightKey);
+  if (existing) {
+    return existing;
   }
 
   const runPromise: Promise<ConvertResult> = (async () => {
-    let generated: ConvertResult;
-
-    if (cfg.provider === 'local-onnx') {
-      generated = await runLocalLineArt(input.imageDataUrl, preset.id, input.extraHint);
-    } else if (cfg.provider === 'hf-kontext') {
+    if (cfg.provider === 'hf-kontext') {
       try {
-        const imageDataUrl = await callHfKontext(cfg.hfApiToken, cfg.hfSpace, parsed, finalPrompt);
-        generated = { imageDataUrl, modelUsed: `HF: ${cfg.hfSpace}` };
+        const imageDataUrl = await callHfKontext(cfg.hfApiToken, cfg.hfSpace, parsed, finalPrompt, threshold);
+        return { imageDataUrl, modelUsed: `HF: ${cfg.hfSpace}` };
       } catch (hfErr) {
         if (cfg.enableFalFallback && cfg.falApiKey.trim()) {
-          const imageDataUrl = await callFalKontext(cfg.falApiKey, cfg.falModel, parsed, finalPrompt);
-          generated = { imageDataUrl, modelUsed: `${cfg.falModel} (สำรองอัตโนมัติจาก HF)` };
-        } else {
-          throw hfErr;
+          const imageDataUrl = await callFalKontext(cfg.falApiKey, cfg.falModel, parsed, finalPrompt, threshold);
+          return { imageDataUrl, modelUsed: `${cfg.falModel} (สำรองอัตโนมัติจาก HF)` };
         }
+        throw hfErr;
       }
-    } else if (cfg.provider === 'fal-kontext') {
+    }
+
+    if (cfg.provider === 'fal-kontext') {
       if (!cfg.falApiKey.trim()) {
         throw new Error('ยังไม่ได้ตั้งค่า fal.ai API Key กรุณาไปที่ปุ่ม "ตั้งค่า AI API" มุมขวาบน');
       }
-      const imageDataUrl = await callFalKontext(cfg.falApiKey, cfg.falModel, parsed, finalPrompt);
-      generated = { imageDataUrl, modelUsed: cfg.falModel };
-    } else if (cfg.provider === 'openai') {
+      const imageDataUrl = await callFalKontext(cfg.falApiKey, cfg.falModel, parsed, finalPrompt, threshold);
+      return { imageDataUrl, modelUsed: cfg.falModel };
+    }
+
+    if (cfg.provider === 'openai') {
       if (!cfg.openaiApiKey.trim()) {
         throw new Error('ยังไม่ได้ตั้งค่า OpenAI API Key กรุณาไปที่ปุ่ม "ตั้งค่า AI" มุมขวาบน');
       }
       const rawDataUrl = await callOpenAiImageEdit(cfg.openaiApiKey.trim(), cfg.openaiModel, parsed, finalPrompt);
-      const imageDataUrl = await binarizeDataUrlForLaser(rawDataUrl, 190);
-      generated = { imageDataUrl, modelUsed: cfg.openaiModel };
-    } else {
-      if (!cfg.geminiApiKey.trim()) {
-        throw new Error(
-          'ยังไม่ได้ตั้งค่า Gemini API Key กรุณากดปุ่ม "ตั้งค่า AI" มุมขวาบนเพื่อใส่คีย์ หรือสลับไปใช้ "Hugging Face" / "AI ในเครื่อง" ได้ทันที',
-        );
-      }
-      const rawDataUrl = await callGeminiImageEdit(cfg.geminiApiKey.trim(), cfg.geminiModel, parsed, finalPrompt);
-      const imageDataUrl = await binarizeDataUrlForLaser(rawDataUrl, 190);
-      generated = { imageDataUrl, modelUsed: cfg.geminiModel };
+      const imageDataUrl = await binarizeDataUrlForLaser(rawDataUrl, threshold);
+      return { imageDataUrl, modelUsed: cfg.openaiModel };
     }
 
-    await writeCachedResult(cacheKey, generated.imageDataUrl, generated.modelUsed, preset.id);
-    return { ...generated, cached: false };
+    if (!cfg.geminiApiKey.trim()) {
+      throw new Error('ยังไม่ได้ตั้งค่า Gemini API Key กรุณากดปุ่ม "ตั้งค่า AI" มุมขวาบนเพื่อใส่คีย์ หรือสลับไปใช้ "Hugging Face" / "fal.ai"');
+    }
+
+    const rawDataUrl = await callGeminiImageEdit(cfg.geminiApiKey.trim(), cfg.geminiModel, parsed, finalPrompt);
+    const imageDataUrl = await binarizeDataUrlForLaser(rawDataUrl, threshold);
+    return { imageDataUrl, modelUsed: cfg.geminiModel };
   })();
 
-  if (!input.forceRegenerate) {
-    inFlightGenerations.set(cacheKey, runPromise);
-  }
+  inFlightGenerations.set(inFlightKey, runPromise);
   try {
     return await runPromise;
   } finally {
-    if (inFlightGenerations.get(cacheKey) === runPromise) {
-      inFlightGenerations.delete(cacheKey);
+    if (inFlightGenerations.get(inFlightKey) === runPromise) {
+      inFlightGenerations.delete(inFlightKey);
     }
   }
 }
@@ -588,16 +503,6 @@ export async function testApiConnection(): Promise<{ ok: boolean; message: strin
     return {
       ok: true,
       message: `เชื่อมต่อ fal.ai สำเร็จ พร้อมใช้งานโมเดล ${cfg.falModel}`,
-    };
-  }
-
-  if (cfg.provider === 'local-onnx') {
-    const status = await getLocalLineArtStatus();
-    return {
-      ok: true,
-      message: status.sdWorkerReady
-        ? `AI วาดการ์ตูนใหม่ในเครื่อง (${status.executionProvider} • ขาวดำล้วน 1-Bit) พร้อมใช้งานฟรี 100%`
-        : `AI ลายเส้นในเครื่อง (${status.executionProvider} • โหมดสำรองระหว่างรอ SD 1.5 โหลด) พร้อมใช้งาน (${status.availableModels.length} โมเดล)`,
     };
   }
 

@@ -5,7 +5,7 @@ import { resolveDataPath } from './runtimePaths.js';
 
 dotenv.config();
 
-export type AiProvider = 'hf-kontext' | 'fal-kontext' | 'local-onnx' | 'gemini' | 'openai';
+export type AiProvider = 'hf-kontext' | 'fal-kontext' | 'gemini' | 'openai';
 
 export type WoodShapeId =
   | 'rounded-rect'
@@ -261,13 +261,19 @@ export function getConfig(): AppConfig {
       ? 'openai'
       : process.env.AI_PROVIDER === 'gemini'
         ? 'gemini'
-        : process.env.AI_PROVIDER === 'local-onnx'
-          ? 'local-onnx'
-          : process.env.AI_PROVIDER === 'fal-kontext'
-            ? 'fal-kontext'
-            : 'hf-kontext';
+        : process.env.AI_PROVIDER === 'fal-kontext'
+          ? 'fal-kontext'
+          : 'hf-kontext';
+  const rawProvider = file.provider as string | undefined;
+  const normalizedProvider: AiProvider =
+    rawProvider === 'hf-kontext' ||
+    rawProvider === 'fal-kontext' ||
+    rawProvider === 'gemini' ||
+    rawProvider === 'openai'
+      ? rawProvider
+      : providerEnv;
   return {
-    provider: file.provider ?? providerEnv,
+    provider: normalizedProvider,
     hfApiToken: file.hfApiToken ?? process.env.HF_TOKEN ?? '',
     hfSpace: file.hfSpace ?? process.env.HF_SPACE ?? 'black-forest-labs/FLUX.1-Kontext-Dev',
     falApiKey: file.falApiKey ?? process.env.FAL_KEY ?? '',
@@ -522,7 +528,6 @@ export function saveSettings(update: SettingsUpdatePayload): PublicSettings {
     provider:
       update.provider === 'hf-kontext' ||
       update.provider === 'fal-kontext' ||
-      update.provider === 'local-onnx' ||
       update.provider === 'openai' ||
       update.provider === 'gemini'
         ? update.provider

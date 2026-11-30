@@ -11,8 +11,6 @@ server/local-config.json
 server/back-logo-config.json
 server/orders.json
 server/order-designs
-server/ai-cache
-server/models/lineart/*.onnx
 promo-banners
 product-photos
 *.log

@@ -178,11 +178,10 @@ appRouter.post('/api/settings/test', async (_req, res) => {
 
 appRouter.post('/api/ai/convert', async (req, res) => {
   try {
-    const { imageDataUrl, styleId, extraHint, forceRegenerate } = req.body as {
+    const { imageDataUrl, styleId, extraHint } = req.body as {
       imageDataUrl?: string;
       styleId?: string;
       extraHint?: string;
-      forceRegenerate?: boolean;
     };
 
     if (!imageDataUrl) {
@@ -194,7 +193,6 @@ appRouter.post('/api/ai/convert', async (req, res) => {
       imageDataUrl,
       styleId: styleId || 'cute-doodle',
       extraHint,
-      forceRegenerate: Boolean(forceRegenerate),
     });
     res.json(result);
   } catch (error) {
@@ -526,7 +524,7 @@ appRouter.post('/api/jig/drive-fetch', async (req, res) => {
 appRouter.get('/api/public/catalog', (_req, res) => {
   const cfg = getConfig();
   const hasActiveKey =
-    cfg.provider === 'hf-kontext' || cfg.provider === 'local-onnx'
+    cfg.provider === 'hf-kontext'
       ? true
       : cfg.provider === 'fal-kontext'
         ? Boolean(cfg.falApiKey.trim())

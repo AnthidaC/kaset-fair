@@ -13,7 +13,7 @@ COPY server ./server
 
 RUN npm run build
 
-# Stage 2: Production runtime (Node.js + ONNX/Sharp + Python HF Kontext runner)
+# Stage 2: Production runtime (Node.js + Sharp + Python HF Kontext runner)
 FROM node:22-bookworm-slim AS runtime
 
 WORKDIR /app
@@ -46,8 +46,7 @@ ENV NODE_ENV=production \
     URL_BASE= \
     PUBLIC_BASE_URL= \
     DATA_DIR=/app/data \
-    PYTHON_BIN=/opt/hf-venv/bin/python \
-    DISABLE_SD_AUTOSPAWN=true
+    PYTHON_BIN=/opt/hf-venv/bin/python
 
 EXPOSE 3000
 

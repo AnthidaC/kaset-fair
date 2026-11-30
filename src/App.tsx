@@ -57,8 +57,8 @@ const FALLBACK_STYLES: StylePresetInfo[] = [
   {
     id: 'cute-doodle',
     name: 'จิบิแก้มป่องน่ารัก',
-    badge: 'ขายดี • ผ่านการเทส',
-    description: 'หน้ากลมตาโตน่ารัก ขีดแก้ม ผมดำคม เก็บทรงผม/แว่นตา/สัตว์เลี้ยงครบ ยิงเลเซอร์สวยชัดมาก',
+    badge: 'ขายดี • คน/สัตว์/วิว',
+    description: 'หน้ากลมตาโตน่ารัก ขีดแก้ม ผมดำคม เก็บเอกลักษณ์ครบ ถ้าเป็นรูปวิว/สิ่งของจะวาดเป็นการ์ตูนน่ารักให้เอง',
     defaultPrompt: '',
     activePrompt: '',
   },
@@ -66,7 +66,7 @@ const FALLBACK_STYLES: StylePresetInfo[] = [
     id: 'korean-outline',
     name: 'มินิมอลเกาหลีเส้นขาว',
     badge: 'ผมขาวคลีน • เลเซอร์ไว',
-    description: 'สไตล์เกาหลีเส้นขอบล้วน ไม่ถมดำผม ตาจุดจิ๋ว ไร้รูจมูก ยิงเลเซอร์ไวและคลีนบนเนื้อไม้',
+    description: 'เส้นขอบล้วนไม่ถมดำ ตาจุดจิ๋ว ไร้รูจมูก ทั้งคน สัตว์เลี้ยง และรูปวิว ยิงเลเซอร์ไวและคลีนบนไม้',
     defaultPrompt: '',
     activePrompt: '',
   },
@@ -74,15 +74,23 @@ const FALLBACK_STYLES: StylePresetInfo[] = [
     id: 'chibi-sticker',
     name: 'สติกเกอร์ไลน์เส้นหนา',
     badge: 'เส้นหนา • ชัดแม้ 3 ซม.',
-    description: 'หน้ากลมแก้มป่อง เส้นหนาอวบ เห็นชัดแม้บนพวงกุญแจจิ๋ว 3 ซม.',
+    description: 'หน้ากลมแก้มป่อง เส้นหนาอวบ เห็นชัดแม้บนพวงกุญแจจิ๋ว 3 ซม. ใช้ได้ทั้งคน สัตว์ และวิว',
     defaultPrompt: '',
     activePrompt: '',
   },
   {
     id: 'minimal-sketch',
-    name: 'มินิมอลพอร์ตเทรต',
-    badge: 'เรียบหรู • รูปคู่/รับปริญญา',
-    description: 'คงสัดส่วนหน้าจริงขึ้นอีกระดับ เหมาะกับรูปคู่ ครอบครัว รับปริญญา สัตว์เลี้ยง และโลโก้',
+    name: 'มินิมอลพอร์ตเทรต & วิว',
+    badge: 'เรียบหรู • รูปคู่/วิว/รับปริญญา',
+    description: 'คงสัดส่วนสมจริงขึ้น ลายเส้นสะอาดเรียบหรู เหมาะกับรูปคู่ ครอบครัว วิวทิวทัศน์ รับปริญญา และโลโก้',
+    defaultPrompt: '',
+    activePrompt: '',
+  },
+  {
+    id: 'full-sketch',
+    name: 'สเก็ตช์เต็มภาพ (ปรับแสงเงา)',
+    badge: 'ครบทั้งภาพ • มีมิติแสงเงา',
+    description: 'เก็บองค์ประกอบเต็มทั้งภาพ (คน + ฉากหลัง/วิว) ปรับแสงเงาให้สมดุลเป็นลายเส้นปากกาสำหรับเลเซอร์ไม้',
     defaultPrompt: '',
     activePrompt: '',
   },
@@ -508,13 +516,11 @@ function AdminStudioApp() {
           imageDataUrl: sourcePhotoUrl,
           styleId,
           extraHint,
-          forceRegenerate,
         }),
       });
       const data = (await res.json()) as {
         imageDataUrl?: string;
         modelUsed?: string;
-        cached?: boolean;
         error?: string;
       };
       if (!res.ok || !data.imageDataUrl) {
@@ -527,11 +533,7 @@ function AdminStudioApp() {
       }));
       setActiveAiStyleKey(cacheKey);
       await addOrReplaceProcessedImageLayer(resultUrl, 'artwork', 'threshold', layerLabel, true);
-      showToast(
-        data.cached
-          ? 'โหลดภาพที่เคยเซฟไว้ให้แล้ว (ฟรี ไม่เสียเครดิตเพิ่ม)'
-          : 'แปลงภาพเป็นลายเส้นการ์ตูนสำเร็จ!',
-      );
+      showToast('แปลงภาพเป็นลายเส้นการ์ตูนสำเร็จ!');
     } catch (err) {
       setAiError(err instanceof Error ? err.message : 'เกิดข้อผิดพลาดในการเรียก AI');
     } finally {

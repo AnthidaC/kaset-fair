@@ -75,7 +75,12 @@ export type Layer = ImageLayer | TextLayer | StickerLayer;
 
 export type ViewMode = 'wood' | 'laser';
 
-export type StyleId = 'cute-doodle' | 'korean-outline' | 'chibi-sticker' | 'minimal-sketch';
+export type StyleId =
+  | 'cute-doodle'
+  | 'korean-outline'
+  | 'chibi-sticker'
+  | 'minimal-sketch'
+  | 'full-sketch';
 
 export interface StylePresetInfo {
   id: StyleId;
@@ -100,7 +105,7 @@ export interface BlankCatalogItem {
   priceOverride: number | null;
 }
 
-export type AiProviderId = 'hf-kontext' | 'fal-kontext' | 'local-onnx' | 'gemini' | 'openai';
+export type AiProviderId = 'hf-kontext' | 'fal-kontext' | 'gemini' | 'openai';
 
 export interface PublicSettings {
   provider: AiProviderId;

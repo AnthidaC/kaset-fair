@@ -3,7 +3,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Cpu,
   ExternalLink,
   KeyRound,
   RotateCcw,
@@ -88,6 +87,14 @@ export function SettingsModal({
   }, [open, settings, styles]);
 
   async function saveToServer(): Promise<PublicSettings> {
+    const filteredCustomPrompts: Record<string, string> = {};
+    for (const s of styles) {
+      const val = (customPrompts[s.id] ?? '').trim();
+      if (val && val !== s.defaultPrompt.trim()) {
+        filteredCustomPrompts[s.id] = val;
+      }
+    }
+
     const res = await fetch(withUrlBase('/api/settings'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -104,7 +111,7 @@ export function SettingsModal({
         geminiModel: geminiModel.trim(),
         openaiApiKey: openaiApiKey.trim() || undefined,
         openaiModel: openaiModel.trim(),
-        customPrompts,
+        customPrompts: filteredCustomPrompts,
       }),
     });
     const data = (await res.json()) as { settings?: PublicSettings; error?: string };
@@ -172,10 +179,10 @@ export function SettingsModal({
         </div>
 
         <div className="flex-1 space-y-5 overflow-y-auto p-5 text-sm">
-          {/* Provider Switch (5 Providers) */}
+          {/* Provider Switch (4 Cloud Providers) */}
           <div>
             <label className="mb-1.5 block text-xs font-semibold text-stone-700">เลือกผู้ให้บริการ AI</label>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <button
                 type="button"
                 onClick={() => setProvider('hf-kontext')}
@@ -210,22 +217,6 @@ export function SettingsModal({
                 <div className="mt-0.5 text-[11px] font-normal text-stone-600">
                   ไม่จำกัดรูป/วัน • ~฿0.85/รูป
                 </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setProvider('local-onnx')}
-                className={`rounded-xl border px-3 py-2.5 text-left text-xs transition ${
-                  provider === 'local-onnx'
-                    ? 'border-emerald-600 bg-emerald-50 font-semibold text-emerald-950 ring-1 ring-emerald-400'
-                    : 'border-stone-200 hover:bg-stone-50'
-                }`}
-              >
-                <div className="flex items-center gap-1.5">
-                  <Cpu className="h-3.5 w-3.5 text-emerald-700" />
-                  <span>AI ในเครื่อง (Local)</span>
-                </div>
-                <div className="mt-0.5 text-[11px] font-normal text-stone-500">ฟรี 100% ออฟไลน์</div>
               </button>
 
               <button
@@ -460,23 +451,6 @@ export function SettingsModal({
                   ))}
                 </select>
               </div>
-            </div>
-          ) : provider === 'local-onnx' ? (
-            <div className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs text-emerald-950">
-              <div className="flex items-center gap-1.5 font-bold">
-                <Cpu className="h-4 w-4 text-emerald-700" />
-                SD 1.5 + ControlNet + ColoringBook Cartoon Redraw (ขาวดำล้วน 1-Bit)
-              </div>
-              <ul className="list-disc space-y-1 pl-4 text-[11px] leading-relaxed text-emerald-900">
-                <li>
-                  <strong>วาดใหม่เป็นการ์ตูนน่ารัก + ฟรี 100%:</strong> ตัดฉากหลังอัตโนมัติ (RMBG-1.4) แล้วให้ SD 1.5
-                  วาดใหม่เป็นลายเส้นการ์ตูนขาว-ดำล้วน (#000000/#FFFFFF) คมชัดสำหรับยิงเลเซอร์ไม้บน RTX 3050 ของเครื่องนี้
-                </li>
-                <li>
-                  <strong>เครื่องสตาฟฟ์ที่ช้า / แท็บเล็ต / ลูกค้าทางไกล ใช้ได้สบาย:</strong> เพียงเปิดลิงก์ LAN หรือ
-                  Cloudflare Tunnel ของเครื่องนี้ ภาพจะถูกส่งมาให้คอมหลักวาดแล้วส่งกลับไปที่หน้าจอปลายทางทันที
-                </li>
-              </ul>
             </div>
           ) : provider === 'gemini' ? (
             <div className="space-y-3 rounded-xl border border-stone-200 bg-stone-50/70 p-3.5">

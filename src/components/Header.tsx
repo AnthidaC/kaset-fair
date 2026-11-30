@@ -26,7 +26,7 @@ export function Header({
   settings,
 }: HeaderProps) {
   const aiReady = settings
-    ? settings.provider === 'hf-kontext' || settings.provider === 'local-onnx'
+    ? settings.provider === 'hf-kontext'
       ? true
       : settings.provider === 'fal-kontext'
         ? settings.hasFalKey

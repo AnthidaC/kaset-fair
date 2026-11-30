@@ -14,6 +14,7 @@ import {
   QrCode,
   Receipt,
   RefreshCw,
+  RotateCcw,
   ShoppingBag,
   Sliders,
   Smartphone,
@@ -161,26 +162,32 @@ const FALLBACK_CATALOG: PublicCatalogResponse = {
     {
       id: 'cute-doodle',
       name: 'จิบิแก้มป่องน่ารัก',
-      badge: 'ขายดี • ผ่านการเทส',
-      description: 'หน้ากลมตาโตน่ารัก ขีดแก้ม ผมดำคม เก็บทรงผม/แว่นตา/สัตว์เลี้ยงครบ ยิงเลเซอร์สวยชัดมาก',
+      badge: 'ขายดี • คน/สัตว์/วิว',
+      description: 'หน้ากลมตาโตน่ารัก ขีดแก้ม ผมดำคม เก็บเอกลักษณ์ครบ ถ้าเป็นรูปวิว/สิ่งของจะวาดเป็นการ์ตูนน่ารักให้เอง',
     },
     {
       id: 'korean-outline',
       name: 'มินิมอลเกาหลีเส้นขาว',
       badge: 'ผมขาวคลีน • เลเซอร์ไว',
-      description: 'สไตล์เกาหลีเส้นขอบล้วน ไม่ถมดำผม ตาจุดจิ๋ว ไร้รูจมูก ยิงเลเซอร์ไวและคลีนบนเนื้อไม้',
+      description: 'เส้นขอบล้วนไม่ถมดำ ตาจุดจิ๋ว ไร้รูจมูก ทั้งคน สัตว์เลี้ยง และรูปวิว ยิงเลเซอร์ไวและคลีนบนไม้',
     },
     {
       id: 'chibi-sticker',
       name: 'สติกเกอร์ไลน์เส้นหนา',
       badge: 'เส้นหนา • ชัดแม้ 3 ซม.',
-      description: 'หน้ากลมแก้มป่อง เส้นหนาอวบ เห็นชัดแม้บนพวงกุญแจจิ๋ว 3 ซม.',
+      description: 'หน้ากลมแก้มป่อง เส้นหนาอวบ เห็นชัดแม้บนพวงกุญแจจิ๋ว 3 ซม. ใช้ได้ทั้งคน สัตว์ และวิว',
     },
     {
       id: 'minimal-sketch',
-      name: 'มินิมอลพอร์ตเทรต',
-      badge: 'เรียบหรู • รูปคู่/รับปริญญา',
-      description: 'คงสัดส่วนหน้าจริงขึ้นอีกระดับ เหมาะกับรูปคู่ ครอบครัว รับปริญญา สัตว์เลี้ยง และโลโก้',
+      name: 'มินิมอลพอร์ตเทรต & วิว',
+      badge: 'เรียบหรู • รูปคู่/วิว/รับปริญญา',
+      description: 'คงสัดส่วนสมจริงขึ้น ลายเส้นสะอาดเรียบหรู เหมาะกับรูปคู่ ครอบครัว วิวทิวทัศน์ รับปริญญา และโลโก้',
+    },
+    {
+      id: 'full-sketch',
+      name: 'สเก็ตช์เต็มภาพ (ปรับแสงเงา)',
+      badge: 'ครบทั้งภาพ • มีมิติแสงเงา',
+      description: 'เก็บองค์ประกอบเต็มทั้งภาพ (คน + ฉากหลัง/วิว) ปรับแสงเงาให้สมดุลเป็นลายเส้นปากกาสำหรับเลเซอร์ไม้',
     },
   ],
 };
@@ -222,6 +229,7 @@ export function CustomerPortal() {
     Record<string, { dataUrl: string; modelUsed?: string }>
   >({});
   const [activeAiStyleKey, setActiveAiStyleKey] = useState<string | null>(null);
+  const [rerolledStyleKeys, setRerolledStyleKeys] = useState<Record<string, number>>({});
   const [showSignaturePad, setShowSignaturePad] = useState(false);
   const [textInput, setTextInput] = useState('');
   const [selectedFont, setSelectedFont] = useState('Mali');
@@ -636,28 +644,34 @@ export function CustomerPortal() {
       setSourcePhotoUrl(resized);
       setGeneratedStyleCache({});
       setActiveAiStyleKey(null);
+      setRerolledStyleKeys({});
       setAiError(null);
       await addOrReplaceImageLayer(resized, 'artwork', 'sketch', 'รูปภาพของฉัน', true);
     }
   }
 
-  async function handleRunCustomerAi(styleId: string) {
+  const MAX_CUSTOMER_REROLLS_PER_STYLE = 1;
+
+  async function handleRunCustomerAi(styleId: string, forceRegenerate = false) {
     if (!sourcePhotoUrl) {
       setAiError('กรุณาอัปโหลดรูปภาพก่อนกดแปลงลายเส้น');
       return;
     }
     if (!catalog.aiAvailable) {
       setAiError(
-        'ยังไม่ได้ตั้งค่า Gemini / OpenAI API Key ที่ฝั่งร้าน (Admin → ปุ่ม "ตั้งค่า AI API" มุมขวาบน) — สามารถใช้โหมดสเก็ตช์ออฟไลน์ด้านล่างได้ทันทีครับ',
+        'ยังไม่ได้ตั้งค่า AI API Key ที่ฝั่งร้าน (Admin → ปุ่ม "ตั้งค่า AI API" มุมขวาบน) — สามารถใช้โหมดสเก็ตช์ออฟไลน์ด้านล่างได้ทันทีครับ',
       );
       return;
     }
     const cacheKey = `${styleId}::${aiHint.trim()}`;
     const cached = generatedStyleCache[cacheKey];
-    if (cached) {
+    if (!forceRegenerate && cached) {
       setAiError(null);
       await addOrReplaceImageLayer(cached.dataUrl, 'artwork', 'threshold', `การ์ตูน (${styleId})`, true);
       setActiveAiStyleKey(cacheKey);
+      return;
+    }
+    if (forceRegenerate && (rerolledStyleKeys[cacheKey] ?? 0) >= MAX_CUSTOMER_REROLLS_PER_STYLE) {
       return;
     }
     setAiLoadingStyle(styleId);
@@ -681,6 +695,12 @@ export function CustomerPortal() {
         ...prev,
         [cacheKey]: { dataUrl: resultUrl, modelUsed: data.modelUsed },
       }));
+      if (forceRegenerate) {
+        setRerolledStyleKeys((prev) => ({
+          ...prev,
+          [cacheKey]: (prev[cacheKey] ?? 0) + 1,
+        }));
+      }
       setActiveAiStyleKey(cacheKey);
       await addOrReplaceImageLayer(resultUrl, 'artwork', 'threshold', `การ์ตูน (${styleId})`, true);
     } catch (err) {
@@ -1060,6 +1080,7 @@ export function CustomerPortal() {
       setSourcePhotoUrl(data.imageDataUrl);
       setGeneratedStyleCache({});
       setActiveAiStyleKey(null);
+      setRerolledStyleKeys({});
       setAiError(null);
       addOrReplaceImageLayer(data.imageDataUrl, 'artwork', 'sketch', 'รูปจากมือถือ', true);
     }
@@ -1698,40 +1719,69 @@ export function CustomerPortal() {
                           const styleCacheKey = `${s.id}::${aiHint.trim()}`;
                           const isCached = Boolean(generatedStyleCache[styleCacheKey]);
                           const isActive = activeAiStyleKey === styleCacheKey && isCached;
+                          const isLoading = aiLoadingStyle === s.id;
+                          const rerollsRemaining = Math.max(
+                            0,
+                            MAX_CUSTOMER_REROLLS_PER_STYLE - (rerolledStyleKeys[styleCacheKey] ?? 0),
+                          );
                           return (
-                            <button
+                            <div
                               key={s.id}
-                              type="button"
-                              disabled={Boolean(aiLoadingStyle)}
-                              onClick={() => handleRunCustomerAi(s.id)}
-                              className={`flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left transition disabled:opacity-50 ${
+                              className={`overflow-hidden rounded-xl border transition ${
                                 isActive
                                   ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-300'
                                   : isCached
-                                    ? 'border-emerald-200 bg-emerald-50/25 hover:border-emerald-400 hover:bg-emerald-50/50'
-                                    : 'border-stone-200 bg-white hover:border-amber-500 hover:bg-amber-50/40'
+                                    ? 'border-emerald-200 bg-emerald-50/25'
+                                    : 'border-stone-200 bg-white'
                               }`}
                             >
-                              <div className="min-w-0 pr-2">
-                                <div className="font-bold text-stone-900">{s.name}</div>
-                                <div className="text-[11px] text-stone-500">{s.description}</div>
-                              </div>
-                              {aiLoadingStyle === s.id ? (
-                                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-700" />
-                              ) : isActive ? (
-                                <span className="shrink-0 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white">
-                                  ✓ กำลังใช้แบบนี้อยู่
-                                </span>
-                              ) : isCached ? (
-                                <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
-                                  ✓ เจนแล้ว • กดสลับฟรี
-                                </span>
-                              ) : (
-                                <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
-                                  {s.badge}
-                                </span>
+                              <button
+                                type="button"
+                                disabled={Boolean(aiLoadingStyle)}
+                                onClick={() => handleRunCustomerAi(s.id)}
+                                className="flex w-full items-center justify-between px-3 py-2 text-left transition hover:bg-amber-50/40 disabled:opacity-50"
+                              >
+                                <div className="min-w-0 pr-2">
+                                  <div className="font-bold text-stone-900">{s.name}</div>
+                                  <div className="text-[11px] text-stone-500">{s.description}</div>
+                                </div>
+                                {isLoading ? (
+                                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-700" />
+                                ) : isActive ? (
+                                  <span className="shrink-0 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white">
+                                    ✓ กำลังใช้แบบนี้อยู่
+                                  </span>
+                                ) : isCached ? (
+                                  <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                                    ✓ เจนแล้ว • กดสลับฟรี
+                                  </span>
+                                ) : (
+                                  <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                                    {s.badge}
+                                  </span>
+                                )}
+                              </button>
+                              {isCached && !isLoading && (
+                                <div className="flex items-center justify-between border-t border-emerald-100 bg-white/75 px-3 py-1.5">
+                                  <span className="text-[10px] text-emerald-700">
+                                    {rerollsRemaining > 0
+                                      ? 'ยังไม่ถูกใจ? ลองวาดใหม่ได้ 1 ครั้ง'
+                                      : 'เซฟภาพล่าสุดของรูปนี้ไว้แล้ว'}
+                                  </span>
+                                  {rerollsRemaining > 0 && (
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(aiLoadingStyle)}
+                                      onClick={() => handleRunCustomerAi(s.id, true)}
+                                      className="inline-flex items-center gap-1 rounded-md border border-stone-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-stone-700 hover:border-amber-500 hover:text-amber-800 disabled:opacity-50"
+                                    >
+                                      <RotateCcw className="h-2.5 w-2.5" />
+                                      วาดใหม่ (เหลือ {rerollsRemaining} ครั้ง)
+                                    </button>
+                                  )}
+                                </div>
                               )}
-                            </button>
+                            </div>
                           );
                         })}
                       </div>
