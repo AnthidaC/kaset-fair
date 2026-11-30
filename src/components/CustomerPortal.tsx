@@ -8,6 +8,7 @@ import {
   Flame,
   ImagePlus,
   Loader2,
+  Maximize2,
   Minus,
   PenTool,
   Plus,
@@ -26,6 +27,7 @@ import {
   Upload,
   Wallet,
   Wifi,
+  X,
 } from 'lucide-react';
 import { FONT_OPTIONS } from '../data/fonts';
 import { LASER_STICKERS, type LaserSticker } from '../data/stickers';
@@ -245,6 +247,14 @@ export function CustomerPortal() {
   const [shippingAddress, setShippingAddress] = useState('');
   const [paymentSlipDataUrl, setPaymentSlipDataUrl] = useState<string>('');
   const [promptPayQrDataUrl, setPromptPayQrDataUrl] = useState<string>('');
+  const [expandedQrModal, setExpandedQrModal] = useState<{
+    title: string;
+    subtitle?: string;
+    qrDataUrl: string;
+    amount?: number;
+    accountName?: string;
+    promptPayId?: string;
+  } | null>(null);
   const [cartItems, setCartItems] = useState<CartDesignItem[]>([]);
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -953,13 +963,22 @@ export function CustomerPortal() {
       return;
     }
     QRCode.toDataURL(payload, {
-      width: 260,
+      width: 480,
       margin: 1,
       color: { dark: '#111111', light: '#FFFFFF' },
     })
       .then((url) => setPromptPayQrDataUrl(url))
       .catch(() => setPromptPayQrDataUrl(''));
   }, [step, paymentStatus, grandTotal, catalog.promptPayCustomQrDataUrl, catalog.promptPayId]);
+
+  useEffect(() => {
+    if (!expandedQrModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExpandedQrModal(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [expandedQrModal]);
 
   async function handleSubmitOrder(e: React.FormEvent) {
     e.preventDefault();
@@ -2539,16 +2558,31 @@ export function CustomerPortal() {
                     </div>
                     <div className="flex flex-col items-center gap-3 rounded-xl border border-emerald-100 bg-emerald-50/40 p-3 sm:flex-row">
                       {promptPayQrDataUrl ? (
-                        <div className="shrink-0 rounded-2xl border border-stone-200 bg-white p-2 text-center">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedQrModal({
+                              title: 'สแกนจ่ายผ่าน PromptPay',
+                              subtitle: 'เปิดแอปธนาคารแล้วสแกน QR นี้เพื่อโอนเงิน',
+                              qrDataUrl: promptPayQrDataUrl,
+                              amount: grandTotal,
+                              accountName: catalog.promptPayName || undefined,
+                              promptPayId: catalog.promptPayId || undefined,
+                            })
+                          }
+                          className="group relative shrink-0 rounded-2xl border border-stone-200 bg-white p-2 text-center transition hover:border-emerald-400 hover:shadow-sm"
+                          title="คลิกเพื่อขยาย QR เต็มจอ"
+                        >
                           <img
                             src={promptPayQrDataUrl}
                             alt="PromptPay QR"
                             className="h-36 w-36 rounded-lg object-contain"
                           />
-                          <div className="mt-1 text-[10px] font-bold text-emerald-800">
-                            สแกนจ่าย ฿{grandTotal.toLocaleString()}
-                          </div>
-                        </div>
+                          <span className="mt-1.5 inline-flex items-center justify-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-bold text-emerald-900 group-hover:bg-emerald-200">
+                            <Maximize2 className="h-3 w-3" />
+                            ขยาย QR (฿{grandTotal.toLocaleString()})
+                          </span>
+                        </button>
                       ) : (
                         <div className="flex h-32 w-32 shrink-0 items-center justify-center rounded-2xl border border-dashed border-stone-300 bg-stone-50 p-3 text-center text-[11px] text-stone-500">
                           สอบถาม QR พร้อมเพย์จากพนักงานที่บูธ
@@ -2572,6 +2606,25 @@ export function CustomerPortal() {
                         <p className="text-[11px] text-stone-500">
                           หลังโอนสำเร็จ บันทึกภาพสลิปไว้แล้วแนบในขั้นที่ 2 ด้านล่าง
                         </p>
+                        {promptPayQrDataUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedQrModal({
+                                title: 'สแกนจ่ายผ่าน PromptPay',
+                                subtitle: 'เปิดแอปธนาคารแล้วสแกน QR นี้เพื่อโอนเงิน',
+                                qrDataUrl: promptPayQrDataUrl,
+                                amount: grandTotal,
+                                accountName: catalog.promptPayName || undefined,
+                                promptPayId: catalog.promptPayId || undefined,
+                              })
+                            }
+                            className="mt-1 inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-900 hover:bg-emerald-100"
+                          >
+                            <Maximize2 className="h-3 w-3" />
+                            ขยาย QR เต็มจอ
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -2592,11 +2645,24 @@ export function CustomerPortal() {
                           {slipQrLoading ? (
                             <Loader2 className="h-5 w-5 animate-spin text-sky-700" />
                           ) : slipQrSession?.qrDataUrl ? (
-                            <img
-                              src={slipQrSession.qrDataUrl}
-                              alt="QR สแกนส่งสลิปจากมือถือ"
-                              className="h-full w-full object-contain"
-                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedQrModal({
+                                  title: 'สแกนแนบสลิปโอนเงินจากมือถือ',
+                                  subtitle: 'เปิดกล้องมือถือสแกน QR นี้เพื่ออัปโหลดภาพสลิปเข้าหน้าจอทันที',
+                                  qrDataUrl: slipQrSession.qrDataUrl,
+                                })
+                              }
+                              className="h-full w-full cursor-zoom-in"
+                              title="คลิกเพื่อขยาย QR"
+                            >
+                              <img
+                                src={slipQrSession.qrDataUrl}
+                                alt="QR สแกนส่งสลิปจากมือถือ"
+                                className="h-full w-full object-contain"
+                              />
+                            </button>
                           ) : (
                             <QrCode className="h-7 w-7 text-stone-400" />
                           )}
@@ -2834,6 +2900,75 @@ export function CustomerPortal() {
           addOrReplaceImageLayer(dataUrl, 'signature', 'threshold', 'ลายเซ็นสด', false);
         }}
       />
+
+      {/* Expanded QR Modal */}
+      {expandedQrModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/80 p-4 backdrop-blur-xs"
+          onClick={() => setExpandedQrModal(null)}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-3xl bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-stone-200 px-5 py-3.5">
+              <div>
+                <h3 className="text-base font-extrabold text-stone-900">{expandedQrModal.title}</h3>
+                {expandedQrModal.subtitle && (
+                  <p className="text-xs text-stone-500">{expandedQrModal.subtitle}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setExpandedQrModal(null)}
+                className="rounded-xl p-1.5 text-stone-500 hover:bg-stone-100"
+                title="ปิดหน้าต่าง"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex flex-col items-center bg-stone-50 px-6 py-6 text-center">
+              {typeof expandedQrModal.amount === 'number' && (
+                <div className="mb-3 rounded-full bg-emerald-100 px-4 py-1 text-sm font-black text-emerald-900">
+                  ยอดชำระ ฿{expandedQrModal.amount.toLocaleString()}
+                </div>
+              )}
+              <div className="rounded-3xl border border-stone-200 bg-white p-4 shadow-sm">
+                <img
+                  src={expandedQrModal.qrDataUrl}
+                  alt={expandedQrModal.title}
+                  className="h-72 w-72 rounded-xl object-contain sm:h-80 sm:w-80"
+                />
+              </div>
+              {(expandedQrModal.accountName || expandedQrModal.promptPayId) && (
+                <div className="mt-4 space-y-0.5 text-xs text-stone-700">
+                  {expandedQrModal.accountName && (
+                    <div>
+                      ชื่อบัญชี: <strong className="text-stone-950">{expandedQrModal.accountName}</strong>
+                    </div>
+                  )}
+                  {expandedQrModal.promptPayId && (
+                    <div className="font-mono">
+                      พร้อมเพย์:{' '}
+                      <strong className="text-stone-950">
+                        {formatPromptPayIdDisplay(expandedQrModal.promptPayId)}
+                      </strong>
+                    </div>
+                  )}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setExpandedQrModal(null)}
+                className="mt-5 w-full rounded-2xl bg-stone-900 py-2.5 text-xs font-bold text-white hover:bg-stone-800"
+              >
+                ปิดหน้าต่าง QR
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

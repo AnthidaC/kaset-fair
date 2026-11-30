@@ -1234,8 +1234,29 @@ export async function updateOrder(
     patch.unitPrice !== undefined ? Math.max(0, Number(patch.unitPrice) || 0) : current.unitPrice;
   const unitCost =
     patch.unitCost !== undefined ? Math.max(0, Number(patch.unitCost) || 0) : current.unitCost;
-  const shippingFee = current.deliveryMethod === 'shipping' ? current.shippingFee || 0 : 0;
-  const totalPrice = Number((quantity * unitPrice + shippingFee).toFixed(2));
+  const nextCustomerName =
+    patch.customerName !== undefined ? patch.customerName.trim() || current.customerName : current.customerName;
+  const nextDeliveryMethod: DeliveryMethod =
+    patch.deliveryMethod !== undefined
+      ? patch.deliveryMethod === 'shipping'
+        ? 'shipping'
+        : 'pickup'
+      : current.deliveryMethod === 'shipping'
+        ? 'shipping'
+        : 'pickup';
+  const nextShippingFee =
+    nextDeliveryMethod === 'shipping'
+      ? patch.shippingFee !== undefined
+        ? Math.max(0, Number(patch.shippingFee) || 0)
+        : current.shippingFee || 0
+      : 0;
+  const nextShippingAddress =
+    nextDeliveryMethod === 'shipping'
+      ? patch.shippingAddress !== undefined
+        ? patch.shippingAddress.trim()
+        : current.shippingAddress || ''
+      : '';
+  const totalPrice = Number((quantity * unitPrice + nextShippingFee).toFixed(2));
   const totalCost = Number((quantity * unitCost).toFixed(2));
 
   const nextHasNfc = patch.hasNfc !== undefined ? patch.hasNfc : current.hasNfc;
@@ -1253,9 +1274,28 @@ export async function updateOrder(
     nextNfcLink = sanitized.nfcLinkSummary;
   }
 
+  let nextHasPaymentSlip = Boolean(current.hasPaymentSlip);
+  if (patch.paymentSlipDataUrl) {
+    const parsedSlip = parseDataUrl(patch.paymentSlipDataUrl);
+    if (!parsedSlip) {
+      throw new Error('รูปแบบไฟล์สลิปโอนเงินไม่ถูกต้อง');
+    }
+    const dir = safeOrderDir(id);
+    const customDir = path.join(dir, '02_custom');
+    fs.mkdirSync(customDir, { recursive: true });
+    for (const ext of ['png', 'jpg', 'webp']) {
+      const oldRootSlip = path.join(dir, `payment-slip.${ext}`);
+      if (fs.existsSync(oldRootSlip)) fs.unlinkSync(oldRootSlip);
+    }
+    const filePrefix = `${current.queueNo}_${sanitizeCustomerFilePart(nextCustomerName)}`;
+    fs.writeFileSync(path.join(dir, `payment-slip.${parsedSlip.ext}`), parsedSlip.buffer);
+    fs.writeFileSync(path.join(customDir, `${filePrefix}_payment_slip.${parsedSlip.ext}`), parsedSlip.buffer);
+    nextHasPaymentSlip = true;
+  }
+
   const updated: OrderItem = {
     ...current,
-    customerName: patch.customerName !== undefined ? patch.customerName.trim() || current.customerName : current.customerName,
+    customerName: nextCustomerName,
     contact: patch.contact !== undefined ? patch.contact.trim() : current.contact,
     woodShape: patch.woodShape !== undefined ? patch.woodShape.trim() : current.woodShape,
     styleType: patch.styleType !== undefined ? patch.styleType.trim() : current.styleType,
@@ -1272,6 +1312,10 @@ export async function updateOrder(
     paymentStatus: patch.paymentStatus ?? current.paymentStatus,
     status: patch.status ?? current.status,
     notes: patch.notes !== undefined ? patch.notes.trim() : current.notes,
+    deliveryMethod: nextDeliveryMethod,
+    shippingFee: nextShippingFee,
+    shippingAddress: nextShippingAddress,
+    hasPaymentSlip: nextHasPaymentSlip,
     updatedAt: new Date().toISOString(),
   };
 

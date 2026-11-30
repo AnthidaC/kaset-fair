@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   Check,
   CheckCircle2,
@@ -11,13 +12,16 @@ import {
   Crosshair,
   Download,
   ExternalLink,
+  Eye,
   FileCode2,
   FileSpreadsheet,
   Layers,
   Loader2,
+  Maximize2,
   Pencil,
   PenTool,
   Plus,
+  QrCode,
   Receipt,
   RefreshCw,
   Search,
@@ -26,8 +30,11 @@ import {
   Tag,
   Trash2,
   Truck,
+  Upload,
   Wifi,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { GOOGLE_APPS_SCRIPT_CODE } from '../data/appsScriptTemplate';
 import type {
@@ -40,6 +47,7 @@ import type {
   PaymentStatus,
   PublicSettings,
 } from '../types';
+import { fileToDataUrl, resizeImageForUpload } from '../utils/imageProcessing';
 import {
   NFC_LABEL_PRESETS,
   NTAG213_MAX_BYTES,
@@ -48,6 +56,7 @@ import {
   formatNfcLinksSummary,
   normalizeOrderNfcLinks,
 } from '../utils/nfcHelpers';
+import { buildPromptPayPayload, formatPromptPayIdDisplay } from '../utils/promptPay';
 import { withUrlBase } from '../utils/urlBase';
 
 interface OrderTrackerProps {
@@ -205,10 +214,15 @@ export function OrderTracker({
   const [contact, setContact] = useState('');
   const [orderItems, setOrderItems] = useState<NewOrderItemDraft[]>(() => [createBlankOrderItem(settings)]);
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>('transfer');
+  const [paymentSlipDataUrl, setPaymentSlipDataUrl] = useState<string>('');
+  const [promptPayQrDataUrl, setPromptPayQrDataUrl] = useState<string>('');
+  const [showQrModal, setShowQrModal] = useState(false);
   const [deliveryMethod, setDeliveryMethod] = useState<DeliveryMethod>('pickup');
   const [shippingAddress, setShippingAddress] = useState('');
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const formSlipInputRef = useRef<HTMLInputElement | null>(null);
+  const detailSlipInputRef = useRef<HTMLInputElement | null>(null);
 
   // Filter / Search / Sync state
   const [searchQuery, setSearchQuery] = useState('');
@@ -217,11 +231,19 @@ export function OrderTracker({
   const [syncingAll, setSyncingAll] = useState(false);
   const [refreshingList, setRefreshingList] = useState(false);
   const [showSheetModal, setShowSheetModal] = useState(false);
+  const [viewingOrderId, setViewingOrderId] = useState<string | null>(null);
   const [viewingSlipOrder, setViewingSlipOrder] = useState<OrderItem | null>(null);
+  const [slipZoomed, setSlipZoomed] = useState(false);
+  const [detailSlipUploading, setDetailSlipUploading] = useState(false);
   const [updatingSlipPayment, setUpdatingSlipPayment] = useState(false);
   const [editingNfcOrderId, setEditingNfcOrderId] = useState<string | null>(null);
   const [editingNfcLinks, setEditingNfcLinks] = useState<NfcLinkItem[]>([]);
   const [savingNfcEdit, setSavingNfcEdit] = useState(false);
+
+  const viewingOrder = useMemo(
+    () => (viewingOrderId ? orders.find((o) => o.id === viewingOrderId) ?? null : null),
+    [orders, viewingOrderId],
+  );
 
   // Inline order details editor state
   const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
@@ -400,6 +422,7 @@ export function OrderTracker({
           unitPrice: item.unitPrice,
           unitCost: item.unitCost,
           paymentStatus,
+          paymentSlipDataUrl: idx === 0 && paymentStatus === 'transfer' && paymentSlipDataUrl ? paymentSlipDataUrl : undefined,
           deliveryMethod,
           shippingFee: idx === 0 ? shippingFeeVal : 0,
           shippingAddress: resolvedAddr,
@@ -482,6 +505,7 @@ export function OrderTracker({
       setCustomerName('');
       setContact('');
       setOrderItems([createBlankOrderItem(settings)]);
+      setPaymentSlipDataUrl('');
       setDeliveryMethod('pickup');
       setShippingAddress('');
       setNotes('');
@@ -513,6 +537,7 @@ export function OrderTracker({
     patch: {
       status?: OrderStatus;
       paymentStatus?: PaymentStatus;
+      paymentSlipDataUrl?: string;
       nfcLinks?: NfcLinkItem[];
       customerName?: string;
       contact?: string;
@@ -539,10 +564,34 @@ export function OrderTracker({
         orders.map((o) => (o.id === id ? data.order! : o)),
         data.summary,
       );
+      if (viewingSlipOrder?.id === id) {
+        setViewingSlipOrder(data.order);
+      }
       return true;
     } catch (err) {
       onShowToast(err instanceof Error ? err.message : 'อัปเดตไม่สำเร็จ');
       return false;
+    }
+  }
+
+  async function handleUploadSlipForOrder(orderId: string, file: File) {
+    setDetailSlipUploading(true);
+    try {
+      const raw = await fileToDataUrl(file);
+      let payloadUrl = raw;
+      try {
+        payloadUrl = await resizeImageForUpload(raw, 1440);
+      } catch {
+        // use raw data url if resize fails
+      }
+      const ok = await handleUpdateOrder(orderId, { paymentSlipDataUrl: payloadUrl });
+      if (ok) {
+        onShowToast('แนบรูปสลิปโอนเงินเข้าออเดอร์แล้ว');
+      }
+    } catch {
+      onShowToast('ไม่สามารถอ่านไฟล์รูปสลิปนี้ได้');
+    } finally {
+      setDetailSlipUploading(false);
     }
   }
 
@@ -772,6 +821,40 @@ export function OrderTracker({
   const grandTotal = itemsSubtotal + shippingFeeVal;
   const grandProfit = itemsSubtotal - itemsCost;
   const firstDraftItem = orderItems[0];
+
+  useEffect(() => {
+    if (paymentStatus !== 'transfer') return;
+    if (settings?.promptPayCustomQrDataUrl) {
+      setPromptPayQrDataUrl(settings.promptPayCustomQrDataUrl);
+      return;
+    }
+    const payload = buildPromptPayPayload(settings?.promptPayId || '', grandTotal);
+    if (!payload) {
+      setPromptPayQrDataUrl('');
+      return;
+    }
+    QRCode.toDataURL(payload, {
+      width: 480,
+      margin: 1,
+      color: { dark: '#111111', light: '#FFFFFF' },
+    })
+      .then((url) => setPromptPayQrDataUrl(url))
+      .catch(() => setPromptPayQrDataUrl(''));
+  }, [paymentStatus, grandTotal, settings?.promptPayCustomQrDataUrl, settings?.promptPayId]);
+
+  useEffect(() => {
+    if (!viewingOrderId && !viewingSlipOrder && !showQrModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (showQrModal) setShowQrModal(false);
+      else if (viewingSlipOrder) {
+        setViewingSlipOrder(null);
+        setSlipZoomed(false);
+      } else if (viewingOrderId) setViewingOrderId(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [viewingOrderId, viewingSlipOrder, showQrModal]);
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden lg:flex-row">
@@ -1182,6 +1265,104 @@ export function OrderTracker({
                 </button>
               ))}
             </div>
+
+            {paymentStatus === 'transfer' && (
+              <div className="mt-2 space-y-2 rounded-xl border border-emerald-200 bg-emerald-50/40 p-2.5">
+                {promptPayQrDataUrl && (
+                  <div className="flex items-center gap-2.5 rounded-lg border border-emerald-200 bg-white p-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowQrModal(true)}
+                      className="shrink-0 cursor-zoom-in rounded-lg border border-stone-200 bg-white p-1 hover:border-emerald-400"
+                      title="คลิกเพื่อขยาย QR รับเงินให้ลูกค้าสแกน"
+                    >
+                      <img
+                        src={promptPayQrDataUrl}
+                        alt="PromptPay QR"
+                        className="h-16 w-16 object-contain"
+                      />
+                    </button>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1 text-[11px] font-bold text-emerald-900">
+                        <QrCode className="h-3.5 w-3.5" />
+                        QR พร้อมเพย์ ฿{grandTotal.toLocaleString()}
+                      </div>
+                      {settings?.promptPayName && (
+                        <div className="truncate text-[10px] text-stone-600">{settings.promptPayName}</div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setShowQrModal(true)}
+                        className="mt-1 inline-flex items-center gap-1 rounded-md bg-emerald-700 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-emerald-800"
+                      >
+                        <Maximize2 className="h-3 w-3" />
+                        ขยาย QR ให้ลูกค้าสแกน
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1 text-[11px] font-semibold text-stone-700">
+                    <Receipt className="h-3.5 w-3.5 text-sky-700" />
+                    แนบภาพสลิปโอนเงิน (ถ้ามี)
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {paymentSlipDataUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setPaymentSlipDataUrl('')}
+                        className="text-[10px] font-semibold text-rose-600 hover:underline"
+                      >
+                        ลบรูป
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => formSlipInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-sky-300 bg-white px-2 py-1 text-[11px] font-semibold text-sky-900 hover:bg-sky-50"
+                    >
+                      <Upload className="h-3 w-3" />
+                      {paymentSlipDataUrl ? 'เปลี่ยนสลิป' : 'เลือกรูปสลิป'}
+                    </button>
+                  </div>
+                  <input
+                    ref={formSlipInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      try {
+                        const raw = await fileToDataUrl(file);
+                        try {
+                          const resized = await resizeImageForUpload(raw, 1440);
+                          setPaymentSlipDataUrl(resized);
+                        } catch {
+                          setPaymentSlipDataUrl(raw);
+                        }
+                      } catch {
+                        onShowToast('ไม่สามารถอ่านไฟล์รูปสลิปนี้ได้');
+                      }
+                    }}
+                  />
+                </div>
+                {paymentSlipDataUrl && (
+                  <div className="flex items-center gap-2 rounded-lg border border-sky-200 bg-white p-1.5">
+                    <img
+                      src={paymentSlipDataUrl}
+                      alt="พรีวิวสลิป"
+                      className="h-12 w-12 rounded border border-stone-200 object-cover"
+                    />
+                    <span className="text-[11px] font-medium text-emerald-800">
+                      แนบรูปสลิปพร้อมบันทึกเข้าออเดอร์แล้ว ✓
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div>
@@ -1417,18 +1598,30 @@ export function OrderTracker({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex min-w-0 items-center gap-3">
-                      {/* Queue Number + Optional Thumbnail */}
-                      <div className="flex flex-col items-center justify-center rounded-xl bg-amber-50 px-3 py-2 text-amber-900 ring-1 ring-amber-200">
+                      {/* Queue Number + Optional Thumbnail (click for full details) */}
+                      <button
+                        type="button"
+                        onClick={() => setViewingOrderId(order.id)}
+                        className="flex flex-col items-center justify-center rounded-xl bg-amber-50 px-3 py-2 text-amber-900 ring-1 ring-amber-200 transition hover:bg-amber-100"
+                        title="คลิกดูรายละเอียดออเดอร์เต็ม"
+                      >
                         <span className="font-mono text-sm font-bold">{order.queueNo}</span>
                         <span className="text-[10px] text-amber-700">{order.quantity} ชิ้น</span>
-                      </div>
+                      </button>
 
                       {order.thumbnailDataUrl && (
-                        <img
-                          src={order.thumbnailDataUrl}
-                          alt={order.queueNo}
-                          className="h-12 w-12 shrink-0 rounded-lg border border-stone-200 bg-stone-50 object-contain"
-                        />
+                        <button
+                          type="button"
+                          onClick={() => setViewingOrderId(order.id)}
+                          className="shrink-0 overflow-hidden rounded-lg border border-stone-200 bg-stone-50 hover:border-amber-400"
+                          title="คลิกดูรายละเอียดและพรีวิวเต็ม"
+                        >
+                          <img
+                            src={order.thumbnailDataUrl}
+                            alt={order.queueNo}
+                            className="h-12 w-12 object-contain"
+                          />
+                        </button>
                       )}
 
                       <div className="min-w-0">
@@ -1675,15 +1868,27 @@ export function OrderTracker({
 
                   {/* Right Controls: Design files, Price, Payment, Status Stepper, Delete */}
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setViewingOrderId(order.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 hover:bg-stone-50"
+                      title="ดูรายละเอียดทั้งหมดของออเดอร์ รูปแบบงาน ที่อยู่ และภาพสลิปโอนเงิน"
+                    >
+                      <Eye className="h-3.5 w-3.5 text-amber-700" />
+                      รายละเอียด
+                    </button>
                     {order.hasPaymentSlip && (
                       <button
                         type="button"
-                        onClick={() => setViewingSlipOrder(order)}
+                        onClick={() => {
+                          setSlipZoomed(false);
+                          setViewingSlipOrder(order);
+                        }}
                         className="flex items-center gap-1.5 rounded-lg border border-sky-300 bg-sky-50 py-0.5 pl-1 pr-2.5 text-[11px] font-bold text-sky-900 hover:bg-sky-100"
                         title="คลิกดูรูปสลิปโอนเงินและยืนยันยอด"
                       >
                         <img
-                          src={withUrlBase(`/api/orders/${encodeURIComponent(order.id)}/slip`)}
+                          src={withUrlBase(`/api/orders/${encodeURIComponent(order.id)}/slip?v=${encodeURIComponent(order.updatedAt)}`)}
                           alt="สลิป"
                           className="h-7 w-7 rounded border border-sky-200 bg-white object-cover"
                         />
@@ -2067,6 +2272,461 @@ export function OrderTracker({
         </div>
       </main>
 
+      {/* Full Order Details Modal */}
+      {viewingOrder && (() => {
+        const stMeta = STATUS_META[viewingOrder.status];
+        const pmMeta = PAYMENT_META[viewingOrder.paymentStatus];
+        const nfcList = normalizeOrderNfcLinks(viewingOrder);
+        const totalNfcBytes = estimateTotalNtag213Bytes(nfcList);
+        const designsList = viewingOrder.designs ?? [];
+        const hasDesignAssets = Boolean(
+          viewingOrder.hasDesignFile || viewingOrder.hasSvgFile || designsList.length > 0,
+        );
+        const detailSiblings = getOrderGroupSiblings(viewingOrder);
+        const slipOwnerOrder = viewingOrder.hasPaymentSlip
+          ? viewingOrder
+          : (detailSiblings.find((s) => s.hasPaymentSlip) ?? null);
+        const slipUrl = slipOwnerOrder
+          ? withUrlBase(
+              `/api/orders/${encodeURIComponent(slipOwnerOrder.id)}/slip?v=${encodeURIComponent(slipOwnerOrder.updatedAt)}`,
+            )
+          : '';
+        const mockupUrl = withUrlBase(
+          `/api/orders/${encodeURIComponent(viewingOrder.id)}/mockup?v=${encodeURIComponent(viewingOrder.updatedAt)}`,
+        );
+        const laserBwUrl = withUrlBase(
+          `/api/orders/${encodeURIComponent(viewingOrder.id)}/laser-bw?v=${encodeURIComponent(viewingOrder.updatedAt)}`,
+        );
+        const itemsRevenue = Number((viewingOrder.quantity * viewingOrder.unitPrice).toFixed(2));
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/75 p-4 backdrop-blur-xs"
+            onClick={() => setViewingOrderId(null)}
+          >
+            <div
+              className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Modal Header */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 bg-stone-50 px-5 py-3.5">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="rounded-xl bg-amber-700 px-3 py-1 font-mono text-sm font-black text-white">
+                    {viewingOrder.queueNo}
+                  </span>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-extrabold text-stone-900">
+                        {viewingOrder.customerName}
+                      </h3>
+                      {viewingOrder.source === 'customer' && (
+                        <span className="inline-flex items-center gap-1 rounded-md bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-900">
+                          <Store className="h-3 w-3" />
+                          สั่งจากหน้าลูกค้า
+                        </span>
+                      )}
+                      {viewingOrder.orderGroup && (
+                        <span className="rounded-md bg-violet-100 px-2 py-0.5 text-[10px] font-bold text-violet-900">
+                          ชุด {viewingOrder.orderGroup}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-stone-500">
+                      สร้างเมื่อ {new Date(viewingOrder.createdAt).toLocaleString('th-TH', { hour12: false })}
+                      {' • '}
+                      อัปเดตล่าสุด {new Date(viewingOrder.updatedAt).toLocaleString('th-TH', { hour12: false })}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <span className={`rounded-lg border px-2.5 py-1 text-xs font-bold ${pmMeta.badge}`}>
+                    {pmMeta.label}
+                  </span>
+                  <span className={`rounded-lg border px-2.5 py-1 text-xs font-bold ${stMeta.badge}`}>
+                    {stMeta.label}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setViewingOrderId(null)}
+                    className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-200"
+                    title="ปิด"
+                  >
+                    <X className="h-5 w-5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Modal Body */}
+              <div className="flex-1 space-y-5 overflow-y-auto p-5 text-xs">
+                <div className="grid gap-5 lg:grid-cols-2">
+                  {/* Left Column: Customer, Product, NFC & Pricing */}
+                  <div className="space-y-4">
+                    <section className="space-y-2 rounded-xl border border-stone-200 bg-stone-50/70 p-3.5">
+                      <h4 className="font-bold text-stone-900">ข้อมูลลูกค้า & การจัดส่ง</h4>
+                      <div className="grid grid-cols-2 gap-2 text-[11px]">
+                        <div>
+                          <span className="text-stone-500">ชื่อลูกค้า:</span>{' '}
+                          <strong className="text-stone-900">{viewingOrder.customerName}</strong>
+                        </div>
+                        <div>
+                          <span className="text-stone-500">ติดต่อ:</span>{' '}
+                          <strong className="text-stone-900">{viewingOrder.contact || '-'}</strong>
+                        </div>
+                        <div>
+                          <span className="text-stone-500">วิธีรับสินค้า:</span>{' '}
+                          <strong className="text-stone-900">
+                            {viewingOrder.deliveryMethod === 'shipping' ? 'ส่งกลับบ้าน' : 'รับที่บูธหน้าร้าน'}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="text-stone-500">ค่าส่ง:</span>{' '}
+                          <strong className="text-stone-900">
+                            ฿{(viewingOrder.shippingFee || 0).toLocaleString()}
+                          </strong>
+                        </div>
+                      </div>
+                      {viewingOrder.deliveryMethod === 'shipping' && (
+                        <div className="rounded-lg border border-sky-200 bg-white p-2.5 text-[11px] text-sky-950">
+                          <strong>ที่อยู่จัดส่ง:</strong> {viewingOrder.shippingAddress || 'ยังไม่ระบุที่อยู่'}
+                        </div>
+                      )}
+                      {viewingOrder.notes && (
+                        <div className="rounded-lg border border-amber-200 bg-amber-50/60 p-2.5 text-[11px] text-amber-950">
+                          <strong>หมายเหตุ:</strong> {viewingOrder.notes}
+                        </div>
+                      )}
+                    </section>
+
+                    <section className="space-y-2 rounded-xl border border-stone-200 bg-white p-3.5">
+                      <h4 className="font-bold text-stone-900">รายละเอียดชิ้นงาน & ชิป NFC</h4>
+                      <div className="grid grid-cols-2 gap-2 text-[11px]">
+                        <div>
+                          <span className="text-stone-500">ทรงไม้:</span>{' '}
+                          <strong className="text-stone-900">{viewingOrder.woodShape}</strong>
+                        </div>
+                        <div>
+                          <span className="text-stone-500">สไตล์งาน:</span>{' '}
+                          <strong className="text-stone-900">{viewingOrder.styleType}</strong>
+                        </div>
+                        <div>
+                          <span className="text-stone-500">ข้อความสลัก:</span>{' '}
+                          <strong className="text-stone-900">{viewingOrder.engravedText || '-'}</strong>
+                        </div>
+                        <div>
+                          <span className="text-stone-500">จำนวน:</span>{' '}
+                          <strong className="text-stone-900">{viewingOrder.quantity} ชิ้น</strong>
+                        </div>
+                      </div>
+
+                      <div className="border-t border-stone-100 pt-2">
+                        <div className="mb-1 flex items-center justify-between">
+                          <span className="inline-flex items-center gap-1 font-semibold text-sky-900">
+                            <Wifi className="h-3.5 w-3.5 text-sky-600" />
+                            {viewingOrder.hasNfc
+                              ? `ฝังชิป NFC (${nfcList.length} ลิงก์ • ${totalNfcBytes}/${NTAG213_MAX_BYTES} B)`
+                              : 'ไม่มีชิป NFC'}
+                          </span>
+                          {viewingOrder.hasNfc && nfcList.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard.writeText(nfcList.map((l) => l.url).join('\n'));
+                                onShowToast(`คัดลอกลิงก์ NFC คิว ${viewingOrder.queueNo} แล้ว`);
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-bold text-sky-900 hover:bg-sky-100"
+                            >
+                              <ClipboardCopy className="h-3 w-3" />
+                              คัดลอกทั้งหมด
+                            </button>
+                          )}
+                        </div>
+                        {viewingOrder.hasNfc && nfcList.length > 0 && (
+                          <div className="space-y-1">
+                            {nfcList.map((lnk, idx) => (
+                              <div
+                                key={idx}
+                                className="flex items-center justify-between gap-2 rounded-lg bg-sky-50/70 px-2.5 py-1.5 text-[11px]"
+                              >
+                                <div className="min-w-0 flex-1 truncate text-sky-950">
+                                  {lnk.label && <strong className="mr-1">{lnk.label}:</strong>}
+                                  <span className="font-mono">{lnk.url}</span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard.writeText(lnk.url);
+                                    onShowToast(`คัดลอกลิงก์ ${lnk.label || idx + 1} แล้ว`);
+                                  }}
+                                  className="shrink-0 text-sky-700 hover:text-sky-950"
+                                >
+                                  <ClipboardCopy className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </section>
+
+                    <section className="space-y-2.5 rounded-xl border border-stone-200 bg-stone-50/70 p-3.5">
+                      <h4 className="font-bold text-stone-900">สรุปยอดเงิน & สถานะการชำระเงิน</h4>
+                      <div className="space-y-1 text-[11px]">
+                        <div className="flex justify-between">
+                          <span className="text-stone-600">
+                            ค่าสินค้า ({viewingOrder.quantity} × ฿{viewingOrder.unitPrice.toLocaleString()}):
+                          </span>
+                          <span className="font-semibold text-stone-900">฿{itemsRevenue.toLocaleString()}</span>
+                        </div>
+                        {(viewingOrder.shippingFee || 0) > 0 && (
+                          <div className="flex justify-between">
+                            <span className="text-stone-600">ค่าจัดส่ง:</span>
+                            <span className="font-semibold text-stone-900">
+                              ฿{(viewingOrder.shippingFee || 0).toLocaleString()}
+                            </span>
+                          </div>
+                        )}
+                        <div className="flex justify-between border-t border-stone-200 pt-1 text-sm font-black text-amber-800">
+                          <span>ยอดรวมทั้งสิ้น:</span>
+                          <span>฿{viewingOrder.totalPrice.toLocaleString()}</span>
+                        </div>
+                        <div className="flex justify-between text-[11px] text-stone-500">
+                          <span>ต้นทุนรวม (฿{viewingOrder.totalCost.toLocaleString()}):</span>
+                          <span className="font-bold text-emerald-700">
+                            กำไร +฿{viewingOrder.profit.toLocaleString()}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5 border-t border-stone-200 pt-2">
+                        {(['transfer', 'cash', 'unpaid'] as PaymentStatus[]).map((pm) => (
+                          <button
+                            key={pm}
+                            type="button"
+                            onClick={() => handleUpdateOrder(viewingOrder.id, { paymentStatus: pm })}
+                            className={`flex-1 rounded-lg border py-1.5 text-[11px] font-semibold transition ${
+                              viewingOrder.paymentStatus === pm
+                                ? PAYMENT_META[pm].badge
+                                : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
+                            }`}
+                          >
+                            {PAYMENT_META[pm].label}
+                          </button>
+                        ))}
+                      </div>
+                    </section>
+                  </div>
+
+                  {/* Right Column: Payment Slip + Design Previews + Drive */}
+                  <div className="space-y-4">
+                    {/* Payment Slip Section */}
+                    <section className="space-y-2.5 rounded-xl border border-sky-200 bg-sky-50/40 p-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="flex items-center gap-1.5 font-bold text-sky-950">
+                          <Receipt className="h-4 w-4 text-sky-700" />
+                          ภาพหลักฐานการจ่ายเงิน (สลิปโอน)
+                        </h4>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={detailSlipUploading}
+                            onClick={() => detailSlipInputRef.current?.click()}
+                            className="inline-flex items-center gap-1 rounded-lg border border-sky-300 bg-white px-2.5 py-1 text-[11px] font-bold text-sky-900 hover:bg-sky-50 disabled:opacity-50"
+                          >
+                            {detailSlipUploading ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Upload className="h-3 w-3" />
+                            )}
+                            {viewingOrder.hasPaymentSlip ? 'เปลี่ยนรูปสลิป' : 'แนบรูปสลิป'}
+                          </button>
+                          <input
+                            ref={detailSlipInputRef}
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = '';
+                              if (file) handleUploadSlipForOrder(viewingOrder.id, file);
+                            }}
+                          />
+                        </div>
+                      </div>
+
+                      {slipOwnerOrder ? (
+                        <div className="space-y-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSlipZoomed(false);
+                              setViewingSlipOrder(slipOwnerOrder);
+                            }}
+                            className="group relative block w-full overflow-hidden rounded-xl border border-sky-200 bg-white p-2 text-center"
+                            title="คลิกเพื่อขยายดูสลิปเต็มจอและตรวจยอด"
+                          >
+                            <img
+                              src={slipUrl}
+                              alt="สลิปโอนเงิน"
+                              className="mx-auto max-h-60 rounded-lg object-contain"
+                            />
+                            <span className="mt-1.5 inline-flex items-center gap-1 rounded-full bg-sky-100 px-2.5 py-0.5 text-[10px] font-bold text-sky-900 group-hover:bg-sky-200">
+                              <Maximize2 className="h-3 w-3" />
+                              ขยายดูสลิปเต็ม / ยืนยันยอดโอน
+                            </span>
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="rounded-xl border border-dashed border-sky-200 bg-white/80 py-6 text-center text-[11px] text-stone-500">
+                          ยังไม่มีภาพสลิปโอนเงินแนบในออเดอร์นี้ (กดปุ่ม &ldquo;แนบรูปสลิป&rdquo; ด้านบนเพื่อเพิ่มได้)
+                        </div>
+                      )}
+                    </section>
+
+                    {/* Design Preview Images */}
+                    <section className="space-y-2.5 rounded-xl border border-stone-200 bg-white p-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="font-bold text-stone-900">ภาพแบบงาน & ไฟล์เลเซอร์</h4>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {viewingOrder.driveFolderUrl && (
+                            <a
+                              href={viewingOrder.driveFolderUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2 py-1 text-[10px] font-bold text-emerald-900 hover:bg-emerald-100"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              Drive
+                            </a>
+                          )}
+                          {viewingOrder.hasSvgFile && (
+                            <a
+                              href={withUrlBase(`/api/orders/${encodeURIComponent(viewingOrder.id)}/svg`)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-[10px] font-bold text-amber-900 hover:bg-amber-100"
+                            >
+                              <FileCode2 className="h-3 w-3" />
+                              โหลด SVG
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const target = viewingOrder;
+                              setViewingOrderId(null);
+                              onOpenOrderInStudio(
+                                target.id,
+                                hasDesignAssets ? undefined : { createNew: true },
+                              );
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-2 py-1 text-[10px] font-semibold text-stone-700 hover:bg-stone-50"
+                          >
+                            <PenTool className="h-3 w-3" />
+                            {hasDesignAssets ? 'แก้ในสตูดิโอ' : 'ออกแบบ'}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        {(viewingOrder.hasDesignFile || viewingOrder.thumbnailDataUrl) && (
+                          <div className="rounded-xl border border-stone-200 bg-stone-50 p-2 text-center">
+                            <div className="mb-1 text-[10px] font-semibold text-stone-500">พรีวิวไม้จริง</div>
+                            <img
+                              src={viewingOrder.hasDesignFile ? mockupUrl : viewingOrder.thumbnailDataUrl}
+                              onError={(e) => {
+                                if (viewingOrder.thumbnailDataUrl && e.currentTarget.src !== viewingOrder.thumbnailDataUrl) {
+                                  e.currentTarget.src = viewingOrder.thumbnailDataUrl;
+                                }
+                              }}
+                              alt="Mockup"
+                              className="mx-auto h-36 w-full rounded-lg bg-white object-contain"
+                            />
+                          </div>
+                        )}
+                        {(viewingOrder.hasDesignFile || viewingOrder.hasSvgFile) && (
+                          <div className="rounded-xl border border-stone-200 bg-stone-50 p-2 text-center">
+                            <div className="mb-1 text-[10px] font-semibold text-stone-500">ไฟล์ลายเส้นยิงเลเซอร์ (ขาว-ดำ)</div>
+                            <img
+                              src={laserBwUrl}
+                              onError={(e) => {
+                                e.currentTarget.style.display = 'none';
+                              }}
+                              alt="Laser B&W"
+                              className="mx-auto h-36 w-full rounded-lg bg-white object-contain"
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {!hasDesignAssets && !viewingOrder.thumbnailDataUrl && (
+                        <div className="rounded-xl border border-dashed border-stone-200 bg-stone-50 py-5 text-center text-[11px] text-stone-500">
+                          ออเดอร์นี้ยังไม่มีภาพแบบออกแบบ
+                        </div>
+                      )}
+
+                      {designsList.length > 1 && (
+                        <div className="space-y-1.5 border-t border-stone-100 pt-2">
+                          <div className="text-[11px] font-bold text-stone-700">
+                            แบบแยกย่อย ({designsList.length} แบบ)
+                          </div>
+                          {designsList.map((d) => (
+                            <div
+                              key={d.id}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-stone-200 bg-stone-50 p-2"
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                {d.thumbnailDataUrl && (
+                                  <img
+                                    src={d.thumbnailDataUrl}
+                                    alt={d.label}
+                                    className="h-9 w-9 rounded border border-stone-200 bg-white object-contain"
+                                  />
+                                )}
+                                <div className="min-w-0">
+                                  <div className="truncate text-[11px] font-bold text-stone-900">
+                                    {d.label} (×{d.copies})
+                                  </div>
+                                  <div className="truncate text-[10px] text-stone-500">
+                                    {d.woodShape} {d.engravedText ? `• "${d.engravedText}"` : ''}
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const targetId = viewingOrder.id;
+                                    setViewingOrderId(null);
+                                    onOpenOrderInStudio(targetId, { designId: d.id });
+                                  }}
+                                  className="rounded border border-stone-300 bg-white px-2 py-0.5 text-[10px] font-semibold"
+                                >
+                                  แก้แบบ
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const ord = viewingOrder;
+                                    setViewingOrderId(null);
+                                    onSendOrderToJig(ord, { designId: d.id });
+                                  }}
+                                  className="rounded border border-violet-300 bg-violet-50 px-2 py-0.5 text-[10px] font-bold text-violet-900"
+                                >
+                                  ลงจิ๊ก
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Payment Slip Verification Modal */}
       {viewingSlipOrder && (() => {
         const currentIdx = slipOrders.findIndex((o) => o.id === viewingSlipOrder.id);
@@ -2074,16 +2734,23 @@ export function OrderTracker({
         const nextSlip = currentIdx >= 0 && currentIdx < slipOrders.length - 1 ? slipOrders[currentIdx + 1] : null;
         const siblings = getOrderGroupSiblings(viewingSlipOrder);
         const groupGrandTotal = siblings.reduce((sum, s) => sum + s.totalPrice, 0);
-        const slipUrl = withUrlBase(`/api/orders/${encodeURIComponent(viewingSlipOrder.id)}/slip`);
+        const slipUrl = withUrlBase(
+          `/api/orders/${encodeURIComponent(viewingSlipOrder.id)}/slip?v=${encodeURIComponent(viewingSlipOrder.updatedAt)}`,
+        );
         const isConfirmedTransfer = viewingSlipOrder.paymentStatus === 'transfer';
 
         return (
           <div
             className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/75 p-4 backdrop-blur-xs"
-            onClick={() => setViewingSlipOrder(null)}
+            onClick={() => {
+              setViewingSlipOrder(null);
+              setSlipZoomed(false);
+            }}
           >
             <div
-              className="flex max-h-[92vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+              className={`flex max-h-[92vh] w-full flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ${
+                slipZoomed ? 'max-w-3xl' : 'max-w-lg'
+              }`}
               onClick={(e) => e.stopPropagation()}
             >
               {/* Header + Prev/Next */}
@@ -2102,6 +2769,15 @@ export function OrderTracker({
                   </div>
                 </div>
                 <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setSlipZoomed((z) => !z)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+                    title={slipZoomed ? 'ย่อขนาดรูปสลิป' : 'ขยายรูปสลิปให้ใหญ่ขึ้น'}
+                  >
+                    {slipZoomed ? <ZoomOut className="h-3.5 w-3.5" /> : <ZoomIn className="h-3.5 w-3.5" />}
+                    {slipZoomed ? 'ย่อ' : 'ขยาย'}
+                  </button>
                   {slipOrders.length > 1 && (
                     <>
                       <button
@@ -2126,7 +2802,10 @@ export function OrderTracker({
                   )}
                   <button
                     type="button"
-                    onClick={() => setViewingSlipOrder(null)}
+                    onClick={() => {
+                      setViewingSlipOrder(null);
+                      setSlipZoomed(false);
+                    }}
                     className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100"
                   >
                     <X className="h-4 w-4" />
@@ -2172,7 +2851,11 @@ export function OrderTracker({
                 <img
                   src={slipUrl}
                   alt="สลิปโอนเงิน"
-                  className="mx-auto max-h-[55vh] rounded-xl border border-stone-200 bg-white object-contain shadow-xs"
+                  onClick={() => setSlipZoomed((z) => !z)}
+                  title="คลิกเพื่อสลับย่อ/ขยายรูปสลิป"
+                  className={`mx-auto rounded-xl border border-stone-200 bg-white object-contain shadow-xs ${
+                    slipZoomed ? 'max-h-none w-full cursor-zoom-out' : 'max-h-[55vh] cursor-zoom-in'
+                  }`}
                 />
               </div>
 
@@ -2220,6 +2903,69 @@ export function OrderTracker({
           </div>
         );
       })()}
+
+      {/* Expanded PromptPay QR Modal (OrderTracker) */}
+      {showQrModal && promptPayQrDataUrl && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/80 p-4 backdrop-blur-xs"
+          onClick={() => setShowQrModal(false)}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-3xl bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-stone-200 px-5 py-3.5">
+              <div>
+                <h3 className="text-base font-extrabold text-stone-900">สแกนจ่ายผ่าน PromptPay</h3>
+                <p className="text-xs text-stone-500">ให้ลูกค้าสแกน QR นี้เพื่อโอนเงิน</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowQrModal(false)}
+                className="rounded-xl p-1.5 text-stone-500 hover:bg-stone-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="flex flex-col items-center bg-stone-50 px-6 py-6 text-center">
+              <div className="mb-3 rounded-full bg-emerald-100 px-4 py-1 text-sm font-black text-emerald-900">
+                ยอดชำระ ฿{grandTotal.toLocaleString()}
+              </div>
+              <div className="rounded-3xl border border-stone-200 bg-white p-4 shadow-sm">
+                <img
+                  src={promptPayQrDataUrl}
+                  alt="PromptPay QR"
+                  className="h-72 w-72 rounded-xl object-contain sm:h-80 sm:w-80"
+                />
+              </div>
+              {(settings?.promptPayName || settings?.promptPayId) && (
+                <div className="mt-4 space-y-0.5 text-xs text-stone-700">
+                  {settings?.promptPayName && (
+                    <div>
+                      ชื่อบัญชี: <strong className="text-stone-950">{settings.promptPayName}</strong>
+                    </div>
+                  )}
+                  {settings?.promptPayId && (
+                    <div className="font-mono">
+                      พร้อมเพย์:{' '}
+                      <strong className="text-stone-950">
+                        {formatPromptPayIdDisplay(settings.promptPayId)}
+                      </strong>
+                    </div>
+                  )}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowQrModal(false)}
+                className="mt-5 w-full rounded-2xl bg-stone-900 py-2.5 text-xs font-bold text-white hover:bg-stone-800"
+              >
+                ปิดหน้าต่าง QR
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Google Sheets Easy Link Modal */}
       {showSheetModal && (
