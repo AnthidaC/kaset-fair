@@ -177,8 +177,8 @@ export function ShopSettingsPage({
     }
   };
 
-  const handleExportSettingsJson = () => {
-    const portable = {
+  const handleExportSettingsJson = async () => {
+    let portable: Record<string, unknown> = {
       exportedAt: new Date().toISOString(),
       shopName: form.shopName,
       shopTagline: form.shopTagline,
@@ -186,6 +186,8 @@ export function ShopSettingsPage({
       lineId: form.lineId,
       lineAddUrl: form.lineAddUrl,
       publicBaseUrl: form.publicBaseUrl,
+      sheetWebhookUrl: form.sheetWebhookUrl,
+      sheetViewUrl: form.sheetViewUrl,
       driveRootFolderId: form.driveRootFolderId,
       driveRootFolderName: form.driveRootFolderName,
       keychainLabel: form.keychainLabel,
@@ -211,6 +213,14 @@ export function ShopSettingsPage({
       defaultUnitCost: form.defaultUnitCost,
       blankCatalog: form.blankCatalog,
     };
+    try {
+      const res = await fetch(withUrlBase('/api/settings/export'));
+      if (res.ok) {
+        portable = (await res.json()) as Record<string, unknown>;
+      }
+    } catch {
+      // fallback to local form snapshot if server export fails
+    }
     const blob = new Blob([JSON.stringify(portable, null, 2)], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -220,7 +230,7 @@ export function ShopSettingsPage({
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    onShowToast('ส่งออกไฟล์สำรองตั้งค่าร้าน (.json) เรียบร้อยแล้ว');
+    onShowToast('ส่งออกไฟล์สำรองตั้งค่าร้าน, API & Google Sheet (.json) เรียบร้อยแล้ว');
   };
 
   const handleImportSettingsJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -231,9 +241,24 @@ export function ShopSettingsPage({
     try {
       const text = await file.text();
       const parsed = JSON.parse(text) as Record<string, unknown>;
-      // Strip secret/preview keys just in case a full file is imported
-      delete parsed.geminiApiKey;
-      delete parsed.openaiApiKey;
+      delete parsed.clearGeminiKey;
+      delete parsed.clearOpenAiKey;
+      delete parsed.clearHfToken;
+      delete parsed.clearFalKey;
+      const preserveIfBlankKeys = [
+        'geminiApiKey',
+        'openaiApiKey',
+        'hfApiToken',
+        'falApiKey',
+        'sheetWebhookUrl',
+        'sheetViewUrl',
+      ];
+      for (const key of preserveIfBlankKeys) {
+        const val = parsed[key];
+        if (typeof val === 'string' && !val.trim()) {
+          delete parsed[key];
+        }
+      }
       const res = await fetch(withUrlBase('/api/settings'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -329,7 +354,7 @@ export function ShopSettingsPage({
             type="button"
             onClick={handleExportSettingsJson}
             className="flex items-center gap-1 rounded-xl border border-stone-200 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50"
-            title="สำรองการตั้งค่าร้านทั้งหมดเป็นไฟล์ JSON เพื่อนำไปเปิดเครื่องอื่นได้ทันที"
+            title="สำรองการตั้งค่าร้าน + API & Google Sheet ทั้งหมดเป็นไฟล์ JSON เพื่อนำไปเปิดเครื่องอื่นได้ทันที"
           >
             <Download className="h-3.5 w-3.5 text-stone-600" />
             Export .json

@@ -486,6 +486,33 @@ export function extractDriveFolderId(raw: string): string {
   return trimmed.replace(/[^a-zA-Z0-9_-]/g, '');
 }
 
+export function getApiSettingsSnapshot(): SettingsUpdatePayload {
+  const cfg = getConfig();
+  return {
+    provider: cfg.provider,
+    hfApiToken: cfg.hfApiToken,
+    hfSpace: cfg.hfSpace,
+    falApiKey: cfg.falApiKey,
+    falModel: cfg.falModel,
+    enableFalFallback: cfg.enableFalFallback,
+    geminiApiKey: cfg.geminiApiKey,
+    geminiModel: cfg.geminiModel,
+    openaiApiKey: cfg.openaiApiKey,
+    openaiModel: cfg.openaiModel,
+    customPrompts: cfg.customPrompts,
+    sheetWebhookUrl: cfg.sheetWebhookUrl,
+    sheetViewUrl: cfg.sheetViewUrl,
+  };
+}
+
+export function getFullSettingsExport(): SettingsUpdatePayload & { exportedAt: string } {
+  return {
+    exportedAt: new Date().toISOString(),
+    ...getPortableSettingsSnapshot(),
+    ...getApiSettingsSnapshot(),
+  };
+}
+
 export function getPortableSettingsSnapshot(): SettingsUpdatePayload {
   const cfg = getConfig();
   return {

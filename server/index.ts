@@ -3,7 +3,14 @@ import cors from 'cors';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
-import { decrementStockOnOrder, getConfig, getPublicSettings, saveSettings, type SettingsUpdatePayload } from './config.js';
+import {
+  decrementStockOnOrder,
+  getConfig,
+  getFullSettingsExport,
+  getPublicSettings,
+  saveSettings,
+  type SettingsUpdatePayload,
+} from './config.js';
 import { getBackLogoConfig, saveBackLogoConfig, type BackLogoConfig } from './backLogoService.js';
 import { STYLE_PRESETS } from './styles.js';
 import { generateLineArt, testApiConnection } from './aiService.js';
@@ -124,6 +131,10 @@ appRouter.get('/api/styles', (_req, res) => {
 
 appRouter.get('/api/settings', (_req, res) => {
   res.json({ settings: getPublicSettings() });
+});
+
+appRouter.get('/api/settings/export', (_req, res) => {
+  res.json(getFullSettingsExport());
 });
 
 appRouter.post('/api/settings', async (req, res) => {

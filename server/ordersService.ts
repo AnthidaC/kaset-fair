@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  getApiSettingsSnapshot,
   getConfig,
   getPortableSettingsSnapshot,
   saveSettings,
@@ -1370,11 +1371,12 @@ export async function syncSettingsToGoogleSheet(): Promise<{ ok: boolean; messag
   const res = await postToGoogleSheet(cfg.sheetWebhookUrl, {
     action: 'saveSettings',
     settings: getPortableSettingsSnapshot(),
+    apiConfig: getApiSettingsSnapshot(),
   });
   if (!res.ok) {
     return { ok: false, message: res.message || 'ซิงค์การตั้งค่าขึ้น Google Sheets ไม่สำเร็จ' };
   }
-  return { ok: true, message: res.message || 'ซิงค์การตั้งค่าร้านขึ้นชีต "Settings" แล้ว' };
+  return { ok: true, message: res.message || 'ซิงค์การตั้งค่าร้านและ API ขึ้นชีต "Settings" แล้ว' };
 }
 
 export async function pullSettingsFromGoogleSheet() {
@@ -1386,17 +1388,37 @@ export async function pullSettingsFromGoogleSheet() {
   if (!res.ok || !res.data?.settings || typeof res.data.settings !== 'object') {
     throw new Error(res.message || 'ไม่พบข้อมูลตั้งค่าในชีต "Settings" (กรุณาอัปเดต Apps Script เวอร์ชันล่าสุดและกดซิงค์ก่อน)');
   }
-  const payload = res.data.settings as SettingsUpdatePayload;
-  // Security belt-and-suspenders: never overwrite local API keys from remote sheet
-  delete payload.geminiApiKey;
-  delete payload.openaiApiKey;
+  const remoteApiConfig =
+    res.data.apiConfig && typeof res.data.apiConfig === 'object'
+      ? (res.data.apiConfig as SettingsUpdatePayload)
+      : {};
+  const payload: SettingsUpdatePayload = {
+    ...(res.data.settings as SettingsUpdatePayload),
+    ...remoteApiConfig,
+  };
   delete payload.clearGeminiKey;
   delete payload.clearOpenAiKey;
+  delete payload.clearHfToken;
+  delete payload.clearFalKey;
+  const preserveIfBlankKeys = [
+    'geminiApiKey',
+    'openaiApiKey',
+    'hfApiToken',
+    'falApiKey',
+    'sheetWebhookUrl',
+    'sheetViewUrl',
+  ] as const;
+  for (const key of preserveIfBlankKeys) {
+    const val = payload[key];
+    if (typeof val === 'string' && !val.trim()) {
+      delete payload[key];
+    }
+  }
   const updated = saveSettings(payload);
   return {
     ok: true,
     settings: updated,
-    message: 'ดึงค่าตั้งค่าร้าน ราคา และสต็อกจาก Google Sheets เรียบร้อย',
+    message: 'ดึงค่าตั้งค่าร้าน, API, ราคา และสต็อกจาก Google Sheets เรียบร้อย',
   };
 }
 

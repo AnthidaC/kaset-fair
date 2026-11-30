@@ -115,7 +115,7 @@ function saveDriveAssets(order) {
   return { driveFolderUrl, rawFolderUrl, mockupUrl, svgUrl };
 }
 
-function saveSettingsToSheet(settingsObj) {
+function saveSettingsToSheet(settingsObj, apiConfigObj) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let sheet = ss.getSheetByName(SETTINGS_SHEET_NAME);
   if (!sheet) {
@@ -125,7 +125,12 @@ function saveSettingsToSheet(settingsObj) {
     ['updatedAt', new Date().toISOString()],
     ['settingsJson', JSON.stringify(settingsObj || {})]
   ]);
-  return { ok: true, message: 'บันทึกการตั้งค่าร้านลงชีต "Settings" แล้ว' };
+  if (apiConfigObj && typeof apiConfigObj === 'object') {
+    sheet.getRange('A3:B3').setValues([
+      ['apiConfigJson', JSON.stringify(apiConfigObj)]
+    ]);
+  }
+  return { ok: true, message: 'บันทึกการตั้งค่าร้านและ API ลงชีต "Settings" แล้ว' };
 }
 
 function loadSettingsFromSheet() {
@@ -138,7 +143,16 @@ function loadSettingsFromSheet() {
   if (!raw) {
     return { ok: false, error: 'ยังไม่มีข้อมูลการตั้งค่าในชีต "Settings"' };
   }
-  return { ok: true, settings: JSON.parse(raw) };
+  const rawApi = String(sheet.getRange('B3').getValue() || '').trim();
+  let apiConfig = {};
+  if (rawApi) {
+    try {
+      apiConfig = JSON.parse(rawApi);
+    } catch (err) {
+      apiConfig = {};
+    }
+  }
+  return { ok: true, settings: JSON.parse(raw), apiConfig: apiConfig };
 }
 
 function toRow(o, existingRow) {
@@ -250,7 +264,7 @@ function doPost(e) {
     const data = JSON.parse(e.postData.contents);
 
     if (data.action === 'saveSettings') {
-      return ContentService.createTextOutput(JSON.stringify(saveSettingsToSheet(data.settings)))
+      return ContentService.createTextOutput(JSON.stringify(saveSettingsToSheet(data.settings, data.apiConfig)))
         .setMimeType(ContentService.MimeType.JSON);
     }
     if (data.action === 'loadSettings') {
