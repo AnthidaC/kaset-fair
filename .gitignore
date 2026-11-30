@@ -3,7 +3,7 @@ dist
 .env
 .env.*
 !.env.example
-data/
+/data/
 server/local-config.json
 server/back-logo-config.json
 server/orders.json
