@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import sharp from 'sharp';
 import {
   getApiSettingsSnapshot,
   getConfig,
@@ -2333,20 +2334,92 @@ export async function syncAllOrdersToSheet(): Promise<{
   };
 }
 
+const SHEET_CELL_MAX_CHARS = 45_000;
+
+export async function prepareSettingsForSheetCell(
+  settings: SettingsUpdatePayload,
+): Promise<{ settings: SettingsUpdatePayload; qrOmitted: boolean }> {
+  const out: SettingsUpdatePayload = { ...settings };
+  if (JSON.stringify(out).length <= SHEET_CELL_MAX_CHARS) {
+    return { settings: out, qrOmitted: false };
+  }
+
+  const rawQr = out.promptPayCustomQrDataUrl;
+  if (typeof rawQr === 'string' && rawQr.startsWith('data:image/')) {
+    const parsed = parseDataUrl(rawQr);
+    if (parsed) {
+      const candidates: string[] = [];
+      try {
+        const jpg420 = await sharp(parsed.buffer)
+          .resize(420, 420, { fit: 'inside', withoutEnlargement: true })
+          .flatten({ background: '#ffffff' })
+          .jpeg({ quality: 78, mozjpeg: true })
+          .toBuffer();
+        candidates.push(`data:image/jpeg;base64,${jpg420.toString('base64')}`);
+      } catch {
+        // ignore
+      }
+      try {
+        const png420 = await sharp(parsed.buffer)
+          .resize(420, 420, { fit: 'inside', withoutEnlargement: true })
+          .png({ compressionLevel: 9, palette: true, colors: 16 })
+          .toBuffer();
+        candidates.push(`data:image/png;base64,${png420.toString('base64')}`);
+      } catch {
+        // ignore
+      }
+
+      candidates.sort((a, b) => a.length - b.length);
+      for (const cand of candidates) {
+        const probe = { ...out, promptPayCustomQrDataUrl: cand };
+        if (JSON.stringify(probe).length <= SHEET_CELL_MAX_CHARS) {
+          return { settings: probe, qrOmitted: false };
+        }
+      }
+
+      try {
+        const jpg300 = await sharp(parsed.buffer)
+          .resize(300, 300, { fit: 'inside', withoutEnlargement: true })
+          .flatten({ background: '#ffffff' })
+          .jpeg({ quality: 68, mozjpeg: true })
+          .toBuffer();
+        const cand300 = `data:image/jpeg;base64,${jpg300.toString('base64')}`;
+        const probe300 = { ...out, promptPayCustomQrDataUrl: cand300 };
+        if (JSON.stringify(probe300).length <= SHEET_CELL_MAX_CHARS) {
+          return { settings: probe300, qrOmitted: false };
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // Fallback: omit oversized custom QR so Google Sheets 50,000-char cell limit is never exceeded
+  out.promptPayCustomQrDataUrl = '';
+  return { settings: out, qrOmitted: true };
+}
+
 export async function syncSettingsToGoogleSheet(): Promise<{ ok: boolean; message: string }> {
   const cfg = getConfig();
   if (!cfg.sheetWebhookUrl) {
     return { ok: false, message: 'ยังไม่ได้ตั้งค่า Google Apps Script Web App URL' };
   }
+  const { settings, qrOmitted } = await prepareSettingsForSheetCell(getPortableSettingsSnapshot());
   const res = await postToGoogleSheet(cfg.sheetWebhookUrl, {
     action: 'saveSettings',
-    settings: getPortableSettingsSnapshot(),
+    settings,
     apiConfig: getApiSettingsSnapshot(),
   });
   if (!res.ok) {
     return { ok: false, message: res.message || 'ซิงค์การตั้งค่าขึ้น Google Sheets ไม่สำเร็จ' };
   }
-  return { ok: true, message: res.message || 'ซิงค์การตั้งค่าร้านและ API ขึ้นชีต "Settings" แล้ว' };
+  const baseMsg = res.message || 'ซิงค์การตั้งค่าร้านและ API ขึ้นชีต "Settings" แล้ว';
+  return {
+    ok: true,
+    message: qrOmitted
+      ? `${baseMsg} (ยกเว้นรูป QR PromptPay ขนาดใหญ่เกินลิมิตเซลล์ — ยังเก็บไว้ในเครื่องตามปกติ)`
+      : baseMsg,
+  };
 }
 
 export async function pullSettingsFromGoogleSheet() {
@@ -2377,6 +2450,7 @@ export async function pullSettingsFromGoogleSheet() {
     'falApiKey',
     'sheetWebhookUrl',
     'sheetViewUrl',
+    'promptPayCustomQrDataUrl',
   ] as const;
   for (const key of preserveIfBlankKeys) {
     const val = payload[key];

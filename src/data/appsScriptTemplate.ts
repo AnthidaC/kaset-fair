@@ -226,6 +226,12 @@ function upsertOrder(sheet, order) {
   return assets;
 }
 
+function authDrive() {
+  const f = DriveApp.getRootFolder().createFile('_auth_test.txt', 'ok');
+  f.setTrashed(true);
+  Logger.log('AUTH DRIVE OK!');
+}
+
 function testDriveConnection(data) {
   const resolved = resolveRootFolder(data || {});
   if (resolved.error || !resolved.folder) {
