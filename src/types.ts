@@ -261,7 +261,41 @@ export interface OrderItem {
   driveMockupUrl?: string;
   driveSvgUrl?: string;
   sheetSynced: boolean;
+  syncPending?: boolean;
   syncError?: string;
+  filesCleanedAt?: string;
+}
+
+export interface StorageStatusResponse {
+  dataDir: string;
+  disk: {
+    totalBytes: number;
+    freeBytes: number;
+    availableBytes: number;
+    usedBytes: number;
+    usedPercent: number;
+  } | null;
+  ordersJsonBytes: number;
+  orderDesignsBytes: number;
+  orderCount: number;
+  cleanableOrderCount: number;
+  cleanableBytes: number;
+  cleanableSyncedOrderCount: number;
+  cleanableSyncedBytes: number;
+  syncQueue: {
+    pendingCount: number;
+    activeOrderId: string | null;
+    isRunning: boolean;
+  };
+  warningLevel: 'ok' | 'warn' | 'critical';
+  autoPruneEnabled?: boolean;
+  lastAutoPrune?: {
+    at: string;
+    reason: 'low-disk' | 'critical-disk' | 'enospc';
+    cleanedOrders: number;
+    freedBytes: number;
+    tier: 'synced-only' | 'all-completed';
+  } | null;
 }
 
 export interface OrderSummary {

@@ -36,13 +36,23 @@ function resolveRootFolder(order) {
   const folderId = String((order && order.driveRootFolderId) || '').trim();
   if (folderId) {
     try {
-      return DriveApp.getFolderById(folderId);
+      return { folder: DriveApp.getFolderById(folderId), error: '' };
     } catch (err) {
-      // Fallback if ID is invalid or not shared with script owner
+      return {
+        folder: null,
+        error: 'เปิดโฟลเดอร์ Google Drive ID "' + folderId + '" ไม่ได้ (' + String(err) + ') — ตรวจสอบว่าแชร์สิทธิ์ Editor ให้บัญชีเจ้าของสคริปต์แล้ว'
+      };
     }
   }
-  const rootName = String((order && order.driveRootFolderName) || DRIVE_FOLDER_NAME).trim() || DRIVE_FOLDER_NAME;
-  return getOrCreateChildFolder(DriveApp, rootName);
+  try {
+    const rootName = String((order && order.driveRootFolderName) || DRIVE_FOLDER_NAME).trim() || DRIVE_FOLDER_NAME;
+    return { folder: getOrCreateChildFolder(DriveApp, rootName), error: '' };
+  } catch (err) {
+    return {
+      folder: null,
+      error: 'เข้าถึง Google Drive ไม่ได้ (' + String(err) + ') — กรุณาเปิด Apps Script แล้วกด Run เพื่ออนุญาตสิทธิ์ Google Drive'
+    };
+  }
 }
 
 function upsertFile(folder, fileName, blob) {
@@ -58,15 +68,20 @@ function saveDriveAssets(order) {
   let rawFolderUrl = '';
   let mockupUrl = '';
   let svgUrl = '';
+  let driveError = '';
 
   const hasCustom = Array.isArray(order.customFiles) && order.customFiles.length > 0;
   const hasRaw = Array.isArray(order.rawFiles) && order.rawFiles.length > 0;
   if (!hasCustom && !hasRaw && !order.mockupBase64 && !order.svgContent) {
-    return { driveFolderUrl, rawFolderUrl, mockupUrl, svgUrl };
+    return { driveFolderUrl, rawFolderUrl, mockupUrl, svgUrl, driveError };
   }
 
   try {
-    const rootFolder = resolveRootFolder(order);
+    const resolved = resolveRootFolder(order);
+    if (resolved.error || !resolved.folder) {
+      return { driveFolderUrl, rawFolderUrl, mockupUrl, svgUrl, driveError: resolved.error || 'ไม่พบโฟลเดอร์ Drive' };
+    }
+    const rootFolder = resolved.folder;
     const orderFolderName =
       String(order.orderFolderName || ((order.queueNo || 'Q') + '_' + (order.customerName || 'customer'))).trim();
     const orderFolder = getOrCreateChildFolder(rootFolder, orderFolderName);
@@ -110,9 +125,9 @@ function saveDriveAssets(order) {
       }
     }
   } catch (err) {
-    // ข้ามหากยังไม่ได้อนุญาตสิทธิ์ DriveApp
+    driveError = String(err);
   }
-  return { driveFolderUrl, rawFolderUrl, mockupUrl, svgUrl };
+  return { driveFolderUrl, rawFolderUrl, mockupUrl, svgUrl, driveError };
 }
 
 function saveSettingsToSheet(settingsObj, apiConfigObj) {
@@ -192,22 +207,54 @@ function toRow(o, existingRow) {
 
 function upsertOrder(sheet, order) {
   const values = sheet.getDataRange().getValues();
-  const rowWithMeta = toRow(order, null);
-  const assets = rowWithMeta.pop();
+  let existingRowIdx = -1;
+  let existingRow = null;
   for (let i = 1; i < values.length; i++) {
     if (String(values[i][0]) === String(order.queueNo)) {
-      const merged = toRow(order, values[i]);
-      const mergedAssets = merged.pop();
-      sheet.getRange(i + 1, 1, 1, HEADERS.length).setValues([merged]);
-      return mergedAssets;
+      existingRowIdx = i;
+      existingRow = values[i];
+      break;
     }
   }
-  sheet.appendRow(rowWithMeta);
+  const rowWithMeta = toRow(order, existingRow);
+  const assets = rowWithMeta.pop();
+  if (existingRowIdx !== -1) {
+    sheet.getRange(existingRowIdx + 1, 1, 1, HEADERS.length).setValues([rowWithMeta]);
+  } else {
+    sheet.appendRow(rowWithMeta);
+  }
   return assets;
 }
 
+function testDriveConnection(data) {
+  const resolved = resolveRootFolder(data || {});
+  if (resolved.error || !resolved.folder) {
+    return { ok: false, error: resolved.error || 'ไม่สามารถเปิดโฟลเดอร์ Google Drive ได้' };
+  }
+  const folder = resolved.folder;
+  try {
+    const probe = folder.createFile('_woodlaser_drive_test.txt', 'ok ' + new Date().toISOString(), MimeType.PLAIN_TEXT);
+    probe.setTrashed(true);
+    return {
+      ok: true,
+      folderName: folder.getName(),
+      folderUrl: folder.getUrl(),
+      message: 'ทดสอบอัปโหลดไฟล์เข้าโฟลเดอร์ "' + folder.getName() + '" สำเร็จ!'
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'ไม่มีสิทธิ์สร้างไฟล์ในโฟลเดอร์ "' + folder.getName() + '" (' + String(err) + ')'
+    };
+  }
+}
+
 function listDriveOrderFolders(data) {
-  const root = resolveRootFolder(data);
+  const resolved = resolveRootFolder(data);
+  if (resolved.error || !resolved.folder) {
+    return { ok: false, error: resolved.error || 'ไม่สามารถเปิดโฟลเดอร์ Google Drive ได้' };
+  }
+  const root = resolved.folder;
   const subIter = root.getFolders();
   const folders = [];
   while (subIter.hasNext() && folders.length < 40) {
@@ -259,6 +306,95 @@ function getDriveFilePayload(fileId) {
   };
 }
 
+function extractDriveFolderIdFromUrl(url) {
+  const trimmed = String(url || '').trim();
+  if (!trimmed) return '';
+  const m1 = trimmed.match(/\/folders\/([a-zA-Z0-9_-]+)/);
+  if (m1 && m1[1]) return m1[1];
+  const m2 = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  if (m2 && m2[1]) return m2[1];
+  if (/^[a-zA-Z0-9_-]{10,}$/.test(trimmed)) return trimmed;
+  return '';
+}
+
+function getOrderAssetFromDrive(data) {
+  let orderFolder = null;
+  const folderId = extractDriveFolderIdFromUrl(data && data.driveFolderUrl);
+  if (folderId) {
+    try {
+      orderFolder = DriveApp.getFolderById(folderId);
+    } catch (err) {
+      orderFolder = null;
+    }
+  }
+  if (!orderFolder) {
+    const resolved = resolveRootFolder(data || {});
+    if (resolved.error || !resolved.folder) {
+      return { ok: false, error: resolved.error || 'ไม่สามารถเปิดโฟลเดอร์ Google Drive ได้' };
+    }
+    const folderName = String((data && data.orderFolderName) || '').trim();
+    if (!folderName) {
+      return { ok: false, error: 'ไม่ระบุชื่อโฟลเดอร์ออเดอร์บน Google Drive' };
+    }
+    const subIter = resolved.folder.getFoldersByName(folderName);
+    if (!subIter.hasNext()) {
+      return { ok: false, error: 'ไม่พบโฟลเดอร์ "' + folderName + '" บน Google Drive' };
+    }
+    orderFolder = subIter.next();
+  }
+
+  const assetKind = String((data && data.assetKind) || '').trim();
+  const designIndex = Number(data && data.designIndex) || 0;
+  const searchFolders = [];
+  const customIter = orderFolder.getFoldersByName('02_custom');
+  if (customIter.hasNext()) searchFolders.push(customIter.next());
+  searchFolders.push(orderFolder);
+
+  const suffixMatches = function(name) {
+    if (assetKind === 'design') return name.slice(-12) === '_design.json';
+    if (assetKind === 'svg') return name.slice(-21) === '_custom_lightburn.svg';
+    if (assetKind === 'mockup') return name.slice(-19) === '_custom_preview.png';
+    if (assetKind === 'laser-bw') return name.slice(-20) === '_custom_laser_bw.png';
+    if (assetKind === 'slip') return name.indexOf('_payment_slip.') !== -1;
+    return false;
+  };
+
+  const candidates = [];
+  for (let i = 0; i < searchFolders.length; i++) {
+    const fIter = searchFolders[i].getFiles();
+    while (fIter.hasNext()) {
+      const f = fIter.next();
+      if (suffixMatches(f.getName())) {
+        candidates.push(f);
+      }
+    }
+    if (candidates.length > 0) break;
+  }
+
+  if (candidates.length === 0) {
+    return { ok: false, error: 'ไม่พบไฟล์ประเภท "' + assetKind + '" ในโฟลเดอร์ Drive ของออเดอร์นี้' };
+  }
+
+  let chosen = candidates[0];
+  if (designIndex > 0) {
+    const tag = '_d' + (designIndex < 10 ? '0' + designIndex : String(designIndex)) + '_';
+    for (let j = 0; j < candidates.length; j++) {
+      if (candidates[j].getName().indexOf(tag) !== -1) {
+        chosen = candidates[j];
+        break;
+      }
+    }
+  }
+
+  const blob = chosen.getBlob();
+  return {
+    ok: true,
+    fileName: chosen.getName(),
+    mimeType: blob.getContentType() || 'application/octet-stream',
+    base64: Utilities.base64Encode(blob.getBytes())
+  };
+}
+
 function doPost(e) {
   try {
     const data = JSON.parse(e.postData.contents);
@@ -275,15 +411,23 @@ function doPost(e) {
       return ContentService.createTextOutput(JSON.stringify(listDriveOrderFolders(data)))
         .setMimeType(ContentService.MimeType.JSON);
     }
+    if (data.action === 'testDrive') {
+      return ContentService.createTextOutput(JSON.stringify(testDriveConnection(data)))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
     if (data.action === 'getDriveFile') {
       return ContentService.createTextOutput(JSON.stringify(getDriveFilePayload(data.fileId)))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+    if (data.action === 'getOrderAsset') {
+      return ContentService.createTextOutput(JSON.stringify(getOrderAssetFromDrive(data)))
         .setMimeType(ContentService.MimeType.JSON);
     }
 
     const sheet = getOrCreateSheet();
 
     if (data.action === 'ping') {
-      return ContentService.createTextOutput(JSON.stringify({ ok: true, message: 'pong' }))
+      return ContentService.createTextOutput(JSON.stringify({ ok: true, message: 'pong', scriptVersion: 3 }))
         .setMimeType(ContentService.MimeType.JSON);
     }
 
@@ -294,7 +438,8 @@ function doPost(e) {
         driveFolderUrl: assets.driveFolderUrl || '',
         rawFolderUrl: assets.rawFolderUrl || '',
         mockupUrl: assets.mockupUrl || '',
-        svgUrl: assets.svgUrl || ''
+        svgUrl: assets.svgUrl || '',
+        driveError: assets.driveError || ''
       })).setMimeType(ContentService.MimeType.JSON);
     } else if (data.action === 'syncAll' && Array.isArray(data.orders)) {
       const results = {};

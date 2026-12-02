@@ -1,9 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
+  AlertTriangle,
   Check,
+  CheckCircle2,
   Cloud,
   Download,
+  ExternalLink,
+  FileSpreadsheet,
   FolderTree,
   Globe,
   HardDrive,
@@ -36,6 +40,7 @@ interface ShopSettingsPageProps {
   onSettingsSaved: (next: PublicSettings) => void;
   onShowToast: (msg: string) => void;
   onOpenAiModal: () => void;
+  onOpenSheetSetup?: () => void;
 }
 
 const SHAPE_HINTS: Record<string, string> = {
@@ -54,12 +59,19 @@ export function ShopSettingsPage({
   onSettingsSaved,
   onShowToast,
   onOpenAiModal,
+  onOpenSheetSetup,
 }: ShopSettingsPageProps) {
   const [form, setForm] = useState<PublicSettings | null>(settings);
   const [lanUrls, setLanUrls] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [cloudBusy, setCloudBusy] = useState<'push' | 'pull' | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [testingDrive, setTestingDrive] = useState(false);
+  const [driveTestFeedback, setDriveTestFeedback] = useState<{
+    ok: boolean;
+    message: string;
+    folderUrl?: string;
+  } | null>(null);
   const [promptPayPreviewQr, setPromptPayPreviewQr] = useState<string>('');
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const promptPayQrInputRef = useRef<HTMLInputElement | null>(null);
@@ -174,6 +186,48 @@ export function ShopSettingsPage({
       onShowToast(error instanceof Error ? error.message : 'เกิดข้อผิดพลาดในการบันทึก');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestDriveUpload = async () => {
+    if (!form) return;
+    setTestingDrive(true);
+    setDriveTestFeedback(null);
+    try {
+      const res = await fetch(withUrlBase('/api/orders/test-drive'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          webhookUrl: form.sheetWebhookUrl,
+          driveRootFolderId: form.driveRootFolderId,
+          driveRootFolderName: form.driveRootFolderName,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+        folderUrl?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setDriveTestFeedback({
+          ok: false,
+          message: data.message || data.error || 'ทดสอบอัปโหลดขึ้น Google Drive ไม่สำเร็จ',
+        });
+        return;
+      }
+      setDriveTestFeedback({
+        ok: true,
+        message: data.message || 'ทดสอบอัปโหลดขึ้น Google Drive สำเร็จ!',
+        folderUrl: data.folderUrl,
+      });
+    } catch (err) {
+      setDriveTestFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'เชื่อมต่อ Google Drive ไม่สำเร็จ',
+      });
+    } finally {
+      setTestingDrive(false);
     }
   };
 
@@ -776,10 +830,86 @@ export function ShopSettingsPage({
           {/* Google Drive Shared Folder Structure for Multi-Staff */}
           {form.saveFilesToDrive && (
             <div className="mt-3 rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4">
-              <div className="flex items-center gap-2 text-xs font-bold text-emerald-950">
-                <FolderTree className="h-4 w-4 text-emerald-700" />
-                ตั้งค่าโฟลเดอร์ Google Drive กลาง (สำหรับ Staff หลายคนเปิดดูและเช็ครูปพร้อมกัน)
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-emerald-950">
+                  <FolderTree className="h-4 w-4 text-emerald-700" />
+                  ตั้งค่าโฟลเดอร์ Google Drive กลาง (สำหรับ Staff หลายคนเปิดดูและเช็ครูปพร้อมกัน)
+                </div>
+
+                {form.sheetWebhookUrl ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      เชื่อม Apps Script แล้ว
+                    </span>
+                    <button
+                      type="button"
+                      disabled={testingDrive}
+                      onClick={handleTestDriveUpload}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-900 hover:bg-emerald-50 disabled:opacity-50"
+                    >
+                      {testingDrive ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="h-3.5 w-3.5" />
+                      )}
+                      {testingDrive ? 'กำลังทดสอบ Drive...' : 'ทดสอบอัปโหลดขึ้น Drive'}
+                    </button>
+                  </div>
+                ) : (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-900">
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    ยังไม่เชื่อม Apps Script
+                  </span>
+                )}
               </div>
+
+              {!form.sheetWebhookUrl && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                    <div className="leading-relaxed">
+                      <div className="font-bold">รูปจะยังไม่ Auto ลง Google Drive จนกว่าจะใส่ลิงก์ Apps Script</div>
+                      <div className="text-[11px] text-amber-900/90">
+                        ระบบอัปโหลดเข้า Drive ผ่าน Google Apps Script (`sheetWebhookUrl`) ตอนนี้ไฟล์ทั้งหมดยังถูกบันทึกไว้ในเครื่อง Server เท่านั้น
+                      </div>
+                    </div>
+                  </div>
+                  {onOpenSheetSetup && (
+                    <button
+                      type="button"
+                      onClick={onOpenSheetSetup}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-700 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-amber-800"
+                    >
+                      <FileSpreadsheet className="h-3.5 w-3.5" />
+                      ตั้งค่าลิงก์ Google Sheets / Apps Script
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {driveTestFeedback && (
+                <div
+                  className={`mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
+                    driveTestFeedback.ok
+                      ? 'border-emerald-300 bg-emerald-100/70 text-emerald-950'
+                      : 'border-rose-300 bg-rose-50 text-rose-900'
+                  }`}
+                >
+                  <span>{driveTestFeedback.message}</span>
+                  {driveTestFeedback.folderUrl && (
+                    <a
+                      href={driveTestFeedback.folderUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-400 bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-900 hover:bg-emerald-50"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      เปิดโฟลเดอร์ Drive
+                    </a>
+                  )}
+                </div>
+              )}
 
               <div className="mt-3 grid gap-3 md:grid-cols-2">
                 <div>

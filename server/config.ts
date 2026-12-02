@@ -1,7 +1,6 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import dotenv from 'dotenv';
 import { resolveDataPath } from './runtimePaths.js';
+import { atomicWriteFileSync, readJsonWithBackupFallback } from './safeStorage.js';
 
 dotenv.config();
 
@@ -244,14 +243,13 @@ function maskKey(key: string): string {
   return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
 }
 
+function isPlainObject(val: unknown): val is Partial<AppConfig> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
 function readLocalFile(): Partial<AppConfig> {
-  try {
-    if (!fs.existsSync(CONFIG_PATH)) return {};
-    const raw = fs.readFileSync(CONFIG_PATH, 'utf8');
-    return JSON.parse(raw) as Partial<AppConfig>;
-  } catch {
-    return {};
-  }
+  const { value } = readJsonWithBackupFallback<Partial<AppConfig>>(CONFIG_PATH, isPlainObject, {});
+  return value;
 }
 
 export function getConfig(): AppConfig {
@@ -658,8 +656,7 @@ export function saveSettings(update: SettingsUpdatePayload): PublicSettings {
         : current.blankCatalog,
   };
 
-  fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
+  atomicWriteFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
   return getPublicSettings();
 }
 
@@ -692,6 +689,5 @@ export function decrementStockOnOrder(shapeId?: string, quantity = 1, hasNfc = f
     nfcStock: nextNfcStock,
     blankCatalog: nextCatalog,
   };
-  fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
+  atomicWriteFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
 }

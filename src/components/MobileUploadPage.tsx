@@ -1,5 +1,25 @@
 import { useEffect, useRef, useState } from 'react';
-import { Camera, CheckCircle2, Eraser, ImagePlus, Loader2, PenTool, Receipt, RotateCcw, Send, Sparkles } from 'lucide-react';
+import {
+  Camera,
+  CheckCircle2,
+  Eraser,
+  Globe,
+  ImagePlus,
+  Loader2,
+  PenTool,
+  Receipt,
+  RotateCcw,
+  Send,
+  Sparkles,
+} from 'lucide-react';
+import {
+  CUSTOMER_COPY,
+  CUSTOMER_LANG_META,
+  CUSTOMER_LANG_ORDER,
+  CUSTOMER_LANG_STORAGE_KEY,
+  detectInitialLang,
+  type CustomerLang,
+} from '../i18n/customerI18n';
 import { fileToDataUrl, resizeImageForUpload } from '../utils/imageProcessing';
 import { withUrlBase } from '../utils/urlBase';
 
@@ -8,6 +28,9 @@ interface MobileUploadPageProps {
 }
 
 export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
+  const [lang, setLang] = useState<CustomerLang>(() => detectInitialLang(true).lang);
+  const copy = CUSTOMER_COPY[lang].mobileUpload;
+
   const [checking, setChecking] = useState(true);
   const [sessionValid, setSessionValid] = useState(true);
   const [purpose, setPurpose] = useState<'design' | 'slip'>('design');
@@ -22,6 +45,20 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
   const drawCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawingRef = useRef(false);
   const [hasDrawn, setHasDrawn] = useState(false);
+
+  const selectLanguage = (nextLang: CustomerLang) => {
+    setLang(nextLang);
+    try {
+      window.localStorage.setItem(CUSTOMER_LANG_STORAGE_KEY, nextLang);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    document.title = CUSTOMER_COPY[lang].mobileUpload.pageTitle;
+  }, [lang]);
 
   useEffect(() => {
     let active = true;
@@ -64,7 +101,7 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
       const resized = await resizeImageForUpload(raw, purpose === 'slip' ? 1440 : 1024);
       setPreviewDataUrl(resized);
     } catch {
-      setError('ไม่สามารถอ่านไฟล์รูปภาพนี้ได้ กรุณาลองรูปอื่น');
+      setError(copy.errReadFile);
     } finally {
       e.target.value = '';
     }
@@ -80,10 +117,10 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
         body: JSON.stringify({ imageDataUrl, kind }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data?.error || 'ส่งรูปไม่สำเร็จ');
+      if (!res.ok) throw new Error(data?.error || copy.errSendFailed);
       setSentSuccess(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'ส่งรูปไม่สำเร็จ กรุณาลองอีกครั้ง');
+      setError(err instanceof Error ? err.message : copy.errSendFailed);
     } finally {
       setSending(false);
     }
@@ -192,44 +229,62 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
     await sendImagePayload(canvas.toDataURL('image/png'), 'signature-draw');
   };
 
+  const renderLangPills = () => (
+    <div className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-white/15 p-0.5 backdrop-blur-xs">
+      <Globe className="ml-1.5 h-3 w-3 text-white/80" />
+      {CUSTOMER_LANG_ORDER.map((code) => (
+        <button
+          key={code}
+          type="button"
+          onClick={() => selectLanguage(code)}
+          className={`rounded-full px-2 py-0.5 text-[10px] font-bold transition ${
+            lang === code ? 'bg-white text-stone-900 shadow-2xs' : 'text-white/85 hover:bg-white/15'
+          }`}
+        >
+          {CUSTOMER_LANG_META[code].shortLabel}
+        </button>
+      ))}
+    </div>
+  );
+
   return (
     <div className="min-h-screen bg-stone-50 px-4 py-6 text-stone-900">
       <div className="mx-auto max-w-md space-y-4">
         {purpose === 'slip' ? (
           <header className="rounded-2xl bg-gradient-to-br from-emerald-700 to-stone-900 p-5 text-white shadow-md">
-            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-200">
-              <Receipt className="h-4 w-4" />
-              ส่งสลิปโอนเงินขึ้นจอหน้าร้านทันที
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-200">
+                <Receipt className="h-4 w-4 shrink-0" />
+                <span>{copy.slipBadge}</span>
+              </div>
+              {renderLangPills()}
             </div>
-            <h1 className="mt-1 text-xl font-extrabold">แนบสลิปโอนเงิน</h1>
-            <p className="mt-1 text-xs text-stone-200">
-              เลือกรูปสลิปจากอัลบั้มหรือถ่ายรูปสลิปด้านล่าง แล้วกดส่ง สลิปจะแนบเข้าหน้าชำระเงินอัตโนมัติทันที
-            </p>
+            <h1 className="mt-1.5 text-xl font-extrabold">{copy.slipTitle}</h1>
+            <p className="mt-1 text-xs text-stone-200">{copy.slipSubtitle}</p>
           </header>
         ) : (
           <header className="rounded-2xl bg-gradient-to-br from-amber-800 to-stone-900 p-5 text-white shadow-md">
-            <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
-              <Sparkles className="h-4 w-4" />
-              ส่งรูปจากมือถือขึ้นจอหน้าร้านทันที
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+                <Sparkles className="h-4 w-4 shrink-0" />
+                <span>{copy.designBadge}</span>
+              </div>
+              {renderLangPills()}
             </div>
-            <h1 className="mt-1 text-xl font-extrabold">WoodCraft Mobile Drop</h1>
-            <p className="mt-1 text-xs text-stone-300">
-              เลือกรูปจากมือถือหรือเซ็นชื่อด้านล่าง แล้วกดส่ง ภาพจะเด้งเข้ากรอบพวงกุญแจบนหน้าจอทันที
-            </p>
+            <h1 className="mt-1.5 text-xl font-extrabold">{copy.designTitle}</h1>
+            <p className="mt-1 text-xs text-stone-300">{copy.designSubtitle}</p>
           </header>
         )}
 
         {checking ? (
           <div className="flex flex-col items-center justify-center rounded-2xl border border-stone-200 bg-white p-10 text-sm text-stone-500">
             <Loader2 className="mb-2 h-6 w-6 animate-spin text-amber-700" />
-            กำลังตรวจสอบคิวสแกน...
+            {copy.checkingSession}
           </div>
         ) : !sessionValid ? (
           <div className="rounded-2xl border border-rose-200 bg-white p-6 text-center shadow-xs">
-            <p className="text-base font-bold text-rose-700">QR Code นี้หมดอายุหรือไม่พบเซสชัน</p>
-            <p className="mt-2 text-xs text-stone-600">
-              กรุณากดปุ่ม "สร้าง QR ใหม่" ที่หน้าจอหน้าร้าน แล้วสแกนใหม่อีกครั้ง
-            </p>
+            <p className="text-base font-bold text-rose-700">{copy.expiredTitle}</p>
+            <p className="mt-2 text-xs text-stone-600">{copy.expiredDesc}</p>
           </div>
         ) : sentSuccess ? (
           <div className="space-y-4 rounded-2xl border border-emerald-200 bg-white p-6 text-center shadow-sm">
@@ -238,12 +293,10 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
             </div>
             <div>
               <h2 className="text-lg font-extrabold text-emerald-900">
-                {purpose === 'slip' ? 'ส่งสลิปขึ้นจอหน้าร้านเรียบร้อย!' : 'ส่งรูปขึ้นจอหน้าร้านเรียบร้อย!'}
+                {purpose === 'slip' ? copy.slipSentTitle : copy.designSentTitle}
               </h2>
               <p className="mt-1 text-xs text-stone-600">
-                {purpose === 'slip'
-                  ? 'สลิปแนบเข้าหน้าชำระเงินแล้ว กดปุ่มยืนยันส่งแบบสั่งทำที่หน้าจอหน้าร้านได้เลย'
-                  : 'สามารถปรับขนาดหรือให้ AI วาดเป็นการ์ตูนต่อที่หน้าจอได้เลย'}
+                {purpose === 'slip' ? copy.slipSentDesc : copy.designSentDesc}
               </p>
             </div>
             <button
@@ -255,7 +308,7 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
               className="flex w-full items-center justify-center gap-2 rounded-xl border border-stone-300 bg-stone-50 py-3 text-sm font-bold text-stone-800 hover:bg-stone-100"
             >
               <RotateCcw className="h-4 w-4" />
-              {purpose === 'slip' ? 'ต้องการเปลี่ยน / ส่งสลิปใหม่' : 'ต้องการเปลี่ยน / ส่งรูปใหม่'}
+              {purpose === 'slip' ? copy.resendSlipBtn : copy.resendDesignBtn}
             </button>
           </div>
         ) : (
@@ -273,7 +326,7 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
                     mode === 'photo' ? 'bg-white text-amber-800 shadow-xs' : 'text-stone-500'
                   }`}
                 >
-                  รูปถ่าย/สัตว์
+                  {copy.tabPhoto}
                 </button>
                 <button
                   type="button"
@@ -285,7 +338,7 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
                     mode === 'signature-photo' ? 'bg-white text-amber-800 shadow-xs' : 'text-stone-500'
                   }`}
                 >
-                  รูปลายเซ็น
+                  {copy.tabSigPhoto}
                 </button>
                 <button
                   type="button"
@@ -297,7 +350,7 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
                     mode === 'draw' ? 'bg-white text-amber-800 shadow-xs' : 'text-stone-500'
                   }`}
                 >
-                  เซ็นนิ้วสด
+                  {copy.tabDraw}
                 </button>
               </div>
             )}
@@ -315,7 +368,7 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
                     }`}
                   >
                     <ImagePlus className={`h-6 w-6 ${purpose === 'slip' ? 'text-emerald-700' : 'text-amber-700'}`} />
-                    {purpose === 'slip' ? 'เลือกสลิปจากอัลบั้ม' : 'เลือกจากอัลบั้ม'}
+                    {purpose === 'slip' ? copy.pickSlipAlbum : copy.pickAlbum}
                   </button>
                   <button
                     type="button"
@@ -323,7 +376,7 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
                     className="flex flex-col items-center justify-center gap-1.5 rounded-2xl border-2 border-dashed border-stone-300 bg-stone-50 py-5 text-xs font-bold text-stone-800 active:scale-[0.99]"
                   >
                     <Camera className="h-6 w-6 text-stone-600" />
-                    {purpose === 'slip' ? 'ถ่ายรูปสลิป' : 'ถ่ายรูปตอนนี้'}
+                    {purpose === 'slip' ? copy.takeSlipPhoto : copy.takePhoto}
                   </button>
                 </div>
 
@@ -359,7 +412,7 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
                       }`}
                     >
                       {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-                      {purpose === 'slip' ? 'ส่งสลิปนี้ขึ้นจอหน้าร้านเลย!' : 'ส่งรูปนี้ขึ้นจอหน้าร้านเลย!'}
+                      {purpose === 'slip' ? copy.sendSlipNow : copy.sendPhotoNow}
                     </button>
                   </div>
                 )}
@@ -369,7 +422,7 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
                 <div className="flex items-center justify-between text-xs text-stone-600">
                   <span className="flex items-center gap-1 font-semibold">
                     <PenTool className="h-3.5 w-3.5 text-amber-700" />
-                    ใช้นิ้วเซ็นชื่อในกรอบขาว
+                    {copy.drawHint}
                   </span>
                   <button
                     type="button"
@@ -377,7 +430,7 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
                     className="flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1 text-[11px] font-semibold hover:bg-stone-100"
                   >
                     <Eraser className="h-3 w-3" />
-                    ล้างกระดาน
+                    {copy.clearCanvas}
                   </button>
                 </div>
                 <canvas
@@ -398,7 +451,7 @@ export function MobileUploadPage({ sessionId }: MobileUploadPageProps) {
                   className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-700 py-3.5 text-sm font-bold text-white shadow-sm hover:bg-amber-800 disabled:opacity-50"
                 >
                   {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-                  ส่งลายเซ็นขึ้นจอหน้าร้าน
+                  {copy.sendSignature}
                 </button>
               </div>
             )}

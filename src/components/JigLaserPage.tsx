@@ -282,7 +282,7 @@ export function JigLaserPage({
           if (mockResp.ok) srcUrl = `${mockEndpoint}?t=${Date.now()}`;
         }
         if (!srcUrl && (variant?.thumbnailDataUrl || order.thumbnailDataUrl)) {
-          srcUrl = variant?.thumbnailDataUrl || order.thumbnailDataUrl || '';
+          srcUrl = withUrlBase(variant?.thumbnailDataUrl || order.thumbnailDataUrl || '');
           usedFallbackThumb = true;
         }
         if (!srcUrl) {
@@ -875,7 +875,11 @@ export function JigLaserPage({
                     const placedSlot = placedOrders[order.id];
                     const selectedSlot = orderSlotChoice[order.id] || 'auto';
                     const hasArt = Boolean(
-                      order.hasSvgFile || order.hasDesignFile || order.thumbnailDataUrl || orderDesigns.length > 0,
+                      order.hasSvgFile ||
+                        order.hasDesignFile ||
+                        order.thumbnailDataUrl ||
+                        orderDesigns.length > 0 ||
+                        (order.filesCleanedAt && (order.driveFolderUrl || order.sheetSynced)),
                     );
 
                     return (
@@ -888,7 +892,7 @@ export function JigLaserPage({
                         <div className="flex items-start gap-2.5">
                           {order.thumbnailDataUrl ? (
                             <img
-                              src={order.thumbnailDataUrl}
+                              src={withUrlBase(order.thumbnailDataUrl)}
                               alt={order.queueNo}
                               className="h-11 w-11 shrink-0 rounded-lg border border-stone-200 bg-stone-50 object-contain"
                             />

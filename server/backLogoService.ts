@@ -1,7 +1,6 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { getConfig, type BlankCatalogItem, type WoodShapeId } from './config.js';
 import { resolveDataPath } from './runtimePaths.js';
+import { atomicWriteFileSync, readJsonWithBackupFallback } from './safeStorage.js';
 
 export interface BackLogoProcessOptions {
   threshold: number;
@@ -422,14 +421,17 @@ function normalizeLayout(
   return layout;
 }
 
+function isPlainObject(val: unknown): val is Partial<BackLogoConfig> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
 function readRawFile(): Partial<BackLogoConfig> {
-  try {
-    if (!fs.existsSync(BACK_LOGO_CONFIG_PATH)) return {};
-    const raw = fs.readFileSync(BACK_LOGO_CONFIG_PATH, 'utf8');
-    return JSON.parse(raw) as Partial<BackLogoConfig>;
-  } catch {
-    return {};
-  }
+  const { value } = readJsonWithBackupFallback<Partial<BackLogoConfig>>(
+    BACK_LOGO_CONFIG_PATH,
+    isPlainObject,
+    {},
+  );
+  return value;
 }
 
 function normalizeBackLogoConfig(raw: Partial<BackLogoConfig>, current?: BackLogoConfig): BackLogoConfig {
@@ -537,7 +539,6 @@ export function saveBackLogoConfig(payload: Partial<BackLogoConfig>): BackLogoCo
     },
     current,
   );
-  fs.mkdirSync(path.dirname(BACK_LOGO_CONFIG_PATH), { recursive: true });
-  fs.writeFileSync(BACK_LOGO_CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
+  atomicWriteFileSync(BACK_LOGO_CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
   return next;
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlignCenterHorizontal, AlignCenterVertical, Grid, Trash2, ZoomIn, ZoomOut } from 'lucide-react';
 import type { Layer, ViewMode, WoodConfig } from '../types';
+import { CUSTOMER_COPY, type CustomerLang } from '../i18n/customerI18n';
 import { measureLayerBoundsMm, renderKeychainCanvas } from '../utils/canvasRenderer';
 
 interface KeychainCanvasProps {
@@ -10,6 +11,7 @@ interface KeychainCanvasProps {
   viewMode: ViewMode;
   imageCache: Map<string, HTMLImageElement>;
   renderTick: number;
+  lang?: CustomerLang;
   onSelectLayer: (id: string | null) => void;
   onUpdateLayer: (id: string, patch: Partial<Layer>) => void;
   onDeleteLayer: (id: string) => void;
@@ -35,10 +37,12 @@ export function KeychainCanvas({
   viewMode,
   imageCache,
   renderTick,
+  lang = 'th',
   onSelectLayer,
   onUpdateLayer,
   onDeleteLayer,
 }: KeychainCanvasProps) {
+  const copy = CUSTOMER_COPY[lang].canvas;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [zoom, setZoom] = useState(1);
   const [showSafeGuide, setShowSafeGuide] = useState(true);
@@ -238,41 +242,41 @@ export function KeychainCanvas({
   const selected = layers.find((l) => l.id === selectedLayerId);
 
   return (
-    <main className="relative flex flex-1 flex-col overflow-hidden bg-stone-100">
+    <main className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-stone-100">
       {/* Top Floating Canvas Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 bg-white/80 px-4 py-2 backdrop-blur-xs">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-stone-200 bg-white/80 px-4 py-2 backdrop-blur-xs">
         <div className="flex items-center gap-2 text-xs text-stone-600">
           <span className="rounded-lg bg-stone-200/80 px-2.5 py-1 font-semibold text-stone-800">
-            แผ่นไม้: {wood.widthMm} × {wood.heightMm} mm
+            {copy.woodLabel} {wood.widthMm} × {wood.heightMm} mm
           </span>
           {selected && (
             <div className="flex items-center gap-1 border-l border-stone-300 pl-2">
               <button
                 type="button"
-                title="จัดกึ่งกลางแนวนอน"
+                title={copy.centerXTitle}
                 onClick={() => onUpdateLayer(selected.id, { xMm: wood.widthMm / 2 })}
                 className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-stone-700 hover:bg-stone-200/70"
               >
                 <AlignCenterVertical className="h-3.5 w-3.5" />
-                กึ่งกลาง X
+                {copy.centerX}
               </button>
               <button
                 type="button"
-                title="จัดกึ่งกลางแนวตั้ง"
+                title={copy.centerYTitle}
                 onClick={() => onUpdateLayer(selected.id, { yMm: wood.heightMm / 2 })}
                 className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-stone-700 hover:bg-stone-200/70"
               >
                 <AlignCenterHorizontal className="h-3.5 w-3.5" />
-                กึ่งกลาง Y
+                {copy.centerY}
               </button>
               <button
                 type="button"
-                title="ลบเลเยอร์ที่เลือก"
+                title={copy.deleteTitle}
                 onClick={() => onDeleteLayer(selected.id)}
                 className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-50"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                ลบ
+                {copy.deleteBtn}
               </button>
             </div>
           )}
@@ -287,14 +291,14 @@ export function KeychainCanvas({
             }`}
           >
             <Grid className="h-3.5 w-3.5" />
-            เส้นขอบปลอดภัย
+            {copy.safeGuide}
           </button>
           <div className="flex items-center rounded-lg border border-stone-200 bg-white">
             <button
               type="button"
               onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.15).toFixed(2))))}
               className="p-1.5 text-stone-600 hover:text-stone-900"
-              title="ย่อ"
+              title={copy.zoomOutTitle}
             >
               <ZoomOut className="h-3.5 w-3.5" />
             </button>
@@ -303,7 +307,7 @@ export function KeychainCanvas({
               type="button"
               onClick={() => setZoom((z) => Math.min(1.8, Number((z + 0.15).toFixed(2))))}
               className="p-1.5 text-stone-600 hover:text-stone-900"
-              title="ขยาย"
+              title={copy.zoomInTitle}
             >
               <ZoomIn className="h-3.5 w-3.5" />
             </button>
@@ -312,7 +316,7 @@ export function KeychainCanvas({
       </div>
 
       {/* Main Interactive Canvas */}
-      <div className="flex flex-1 items-center justify-center overflow-auto p-4">
+      <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-2.5">
         <canvas
           ref={canvasRef}
           width={canvasWidth}
@@ -325,8 +329,8 @@ export function KeychainCanvas({
         />
       </div>
 
-      <div className="border-t border-stone-200 bg-white/80 px-4 py-1.5 text-center text-[11px] text-stone-500">
-        คลิกลากเพื่อย้ายตำแหน่ง • ลากจุดมุมขวาล่างเพื่อย่อ/ขยาย • ลากจุดด้านบนเพื่อหมุน • วางรูปจากคลิปบอร์ดได้ด้วย{' '}
+      <div className="shrink-0 border-t border-stone-200 bg-white/80 px-4 py-1.5 text-center text-[11px] text-stone-500">
+        {copy.hintText}{' '}
         <kbd className="rounded bg-stone-200 px-1 font-mono text-[10px]">Ctrl+V</kbd>
       </div>
     </main>

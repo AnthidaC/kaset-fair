@@ -170,6 +170,7 @@ function AdminStudioApp() {
   const [showSettings, setShowSettings] = useState(false);
   const [showCustomerPreview, setShowCustomerPreview] = useState(false);
   const [showSignaturePad, setShowSignaturePad] = useState(false);
+  const [openSheetModalNonce, setOpenSheetModalNonce] = useState(0);
 
   const [savedDesigns, setSavedDesigns] = useState<SavedDesignSnapshot[]>(() => {
     try {
@@ -1063,7 +1064,8 @@ function AdminStudioApp() {
       const existingDesigns =
         targetOrder.designs && targetOrder.designs.length > 0
           ? targetOrder.designs
-          : targetOrder.hasDesignFile
+          : targetOrder.hasDesignFile ||
+              Boolean(targetOrder.filesCleanedAt && (targetOrder.driveFolderUrl || targetOrder.sheetSynced))
             ? [
                 {
                   id: 'd-primary',
@@ -1328,6 +1330,10 @@ function AdminStudioApp() {
           onSettingsSaved={(nextSettings) => setSettings(nextSettings)}
           onShowToast={showToast}
           onOpenAiModal={() => setShowSettings(true)}
+          onOpenSheetSetup={() => {
+            setActivePage('orders');
+            setOpenSheetModalNonce((n) => n + 1);
+          }}
         />
       ) : activePage === 'banners' ? (
         <BannerStudio onShowToast={showToast} settings={settings} />
@@ -1337,6 +1343,7 @@ function AdminStudioApp() {
           summary={orderSummary}
           settings={settings}
           draft={orderDraft}
+          openSheetModalNonce={openSheetModalNonce}
           onClearDraft={() => setOrderDraft(null)}
           onOrdersChanged={(nextOrders, nextSummary) => {
             knownOrderIdsRef.current = new Set(nextOrders.map((o) => o.id));

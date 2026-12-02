@@ -8,7 +8,15 @@ import {
   type SettingsUpdatePayload,
 } from './config.js';
 import { tracePngToLightBurnSvg, type ExportSvgParams } from './exportService.js';
-import { resolveDataPath } from './runtimePaths.js';
+import { getDataDir, resolveDataPath } from './runtimePaths.js';
+import {
+  atomicWriteFileSync,
+  computeDirectorySizeBytes,
+  createWriteQueue,
+  getDiskSpaceInfo,
+  readJsonWithBackupFallback,
+  type DiskSpaceInfo,
+} from './safeStorage.js';
 
 export type OrderStatus = 'pending' | 'lasering' | 'nfc' | 'done' | 'cancelled';
 export type PaymentStatus = 'unpaid' | 'transfer' | 'cash';
@@ -72,7 +80,9 @@ export interface OrderItem {
   driveMockupUrl?: string;
   driveSvgUrl?: string;
   sheetSynced: boolean;
+  syncPending?: boolean;
   syncError?: string;
+  filesCleanedAt?: string;
 }
 
 export interface SaveOrderDesignInput {
@@ -135,6 +145,48 @@ export interface CreateOrderInput {
   rawImages?: RawOrderImageInput[];
 }
 
+export interface AutoPruneEvent {
+  at: string;
+  reason: 'low-disk' | 'critical-disk' | 'enospc';
+  cleanedOrders: number;
+  freedBytes: number;
+  tier: 'synced-only' | 'all-completed';
+}
+
+export interface StorageStatusResponse {
+  dataDir: string;
+  disk: DiskSpaceInfo | null;
+  ordersJsonBytes: number;
+  orderDesignsBytes: number;
+  orderCount: number;
+  cleanableOrderCount: number;
+  cleanableBytes: number;
+  cleanableSyncedOrderCount: number;
+  cleanableSyncedBytes: number;
+  syncQueue: {
+    pendingCount: number;
+    activeOrderId: string | null;
+    isRunning: boolean;
+  };
+  warningLevel: 'ok' | 'warn' | 'critical';
+  autoPruneEnabled: boolean;
+  lastAutoPrune: AutoPruneEvent | null;
+}
+
+export interface CleanupOrderFilesOptions {
+  onlySynced?: boolean;
+  minAgeDays?: number;
+}
+
+export interface CleanupOrderFilesResult {
+  ok: boolean;
+  cleanedOrders: number;
+  freedBytes: number;
+  orders: OrderItem[];
+  summary: OrderSummary;
+  storage: StorageStatusResponse;
+}
+
 const ORDERS_PATH = resolveDataPath(['server', 'orders.json'], ['orders.json']);
 const ORDER_DESIGNS_DIR = resolveDataPath(['server', 'order-designs'], ['order-designs']);
 
@@ -152,20 +204,146 @@ const PAYMENT_LABELS: Record<PaymentStatus, string> = {
   cash: 'เงินสดแล้ว',
 };
 
-function readOrdersFile(): OrderItem[] {
+const ordersWriteQueue = createWriteQueue();
+let ordersCache: OrderItem[] | null = null;
+let lastAutoPruneEvent: AutoPruneEvent | null = null;
+let autoPruneInFlight: Promise<AutoPruneEvent | null> | null = null;
+let watchdogStarted = false;
+
+export function isEnospcError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === 'ENOSPC') return true;
+  const msg = (err as Error).message || '';
+  return msg.includes('ENOSPC') || msg.toLowerCase().includes('no space left on device');
+}
+
+export function formatStorageAwareError(err: unknown, fallback: string): string {
+  if (isEnospcError(err)) {
+    return 'พื้นที่จัดเก็บข้อมูลบนเซิร์ฟเวอร์เต็มชั่วคราว กรุณาแจ้งเจ้าหน้าที่ที่บูธเพื่อเคลียร์พื้นที่';
+  }
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
+function isValidOrdersArray(val: unknown): val is OrderItem[] {
+  return (
+    Array.isArray(val) &&
+    val.every((item) => item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string')
+  );
+}
+
+function safeOrderDir(orderId: string): string {
+  const cleanId = orderId.replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!cleanId) throw new Error('รหัสออเดอร์ไม่ถูกต้อง');
+  return path.join(ORDER_DESIGNS_DIR, cleanId);
+}
+
+function safeDesignId(designId: string): string {
+  const clean = String(designId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!clean) throw new Error('รหัสแบบออกแบบไม่ถูกต้อง');
+  return clean;
+}
+
+function safeOrderDesignDir(orderId: string, designId: string): string {
+  return path.join(safeOrderDir(orderId), 'designs', safeDesignId(designId));
+}
+
+function writePerOrderMeta(order: OrderItem): void {
   try {
-    if (!fs.existsSync(ORDERS_PATH)) return [];
-    const raw = fs.readFileSync(ORDERS_PATH, 'utf8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as OrderItem[]) : [];
+    const dir = safeOrderDir(order.id);
+    atomicWriteFileSync(path.join(dir, 'order.json'), JSON.stringify(order, null, 2), 'utf8');
+  } catch {
+    // non-fatal if order id invalid
+  }
+}
+
+function rebuildOrdersFromOrderDirs(): OrderItem[] {
+  try {
+    if (!fs.existsSync(ORDER_DESIGNS_DIR)) return [];
+    const entries = fs.readdirSync(ORDER_DESIGNS_DIR, { withFileTypes: true });
+    const rebuilt: OrderItem[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const metaPath = path.join(ORDER_DESIGNS_DIR, entry.name, 'order.json');
+      const { value } = readJsonWithBackupFallback<OrderItem | null>(
+        metaPath,
+        (v): v is OrderItem | null =>
+          Boolean(
+            v &&
+              typeof v === 'object' &&
+              typeof (v as { id?: unknown }).id === 'string' &&
+              typeof (v as { queueNo?: unknown }).queueNo === 'string',
+          ),
+        null,
+      );
+      if (value) {
+        rebuilt.push(value);
+      }
+    }
+    rebuilt.sort((a, b) => {
+      const timeDiff = String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+      if (timeDiff !== 0) return timeDiff;
+      return String(b.queueNo || '').localeCompare(String(a.queueNo || ''));
+    });
+    return rebuilt;
   } catch {
     return [];
   }
 }
 
+function readOrdersFile(): OrderItem[] {
+  if (ordersCache !== null) {
+    return ordersCache;
+  }
+
+  const { value, source } = readJsonWithBackupFallback<OrderItem[]>(
+    ORDERS_PATH,
+    isValidOrdersArray,
+    [],
+  );
+
+  if (source === 'primary') {
+    if (value.length === 0) {
+      const rebuilt = rebuildOrdersFromOrderDirs();
+      if (rebuilt.length > 0) {
+        ordersCache = rebuilt;
+        try {
+          atomicWriteFileSync(ORDERS_PATH, JSON.stringify(rebuilt, null, 2), 'utf8');
+        } catch {
+          // ignore recovery write error
+        }
+        return ordersCache;
+      }
+    }
+    ordersCache = value;
+    return ordersCache;
+  }
+
+  if (source === 'backup' && value.length > 0) {
+    ordersCache = value;
+    try {
+      atomicWriteFileSync(ORDERS_PATH, JSON.stringify(value, null, 2), 'utf8');
+    } catch {
+      // ignore recovery write error
+    }
+    return ordersCache;
+  }
+
+  const rebuilt = rebuildOrdersFromOrderDirs();
+  ordersCache = rebuilt;
+  if (rebuilt.length > 0) {
+    try {
+      atomicWriteFileSync(ORDERS_PATH, JSON.stringify(rebuilt, null, 2), 'utf8');
+    } catch {
+      // ignore recovery write error
+    }
+  }
+  return ordersCache;
+}
+
 function writeOrdersFile(orders: OrderItem[]): void {
-  fs.mkdirSync(path.dirname(ORDERS_PATH), { recursive: true });
-  fs.writeFileSync(ORDERS_PATH, JSON.stringify(orders, null, 2), 'utf8');
+  atomicWriteFileSync(ORDERS_PATH, JSON.stringify(orders, null, 2), 'utf8');
+  ordersCache = orders;
 }
 
 function nextQueueNo(orders: OrderItem[]): string {
@@ -221,6 +399,122 @@ function parseDataUrl(dataUrl: string): { mimeType: string; ext: string; buffer:
   };
 }
 
+function findThumbFileInDir(targetDir: string): string | null {
+  for (const ext of ['png', 'jpg', 'webp']) {
+    const p = path.join(targetDir, `thumb.${ext}`);
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function persistThumbnailFile(
+  targetDir: string,
+  dataUrl: string | undefined,
+  urlPath: string,
+): string | undefined {
+  if (!dataUrl || typeof dataUrl !== 'string') return undefined;
+  const trimmed = dataUrl.trim();
+  if (!trimmed) return undefined;
+  if (!trimmed.startsWith('data:image/')) {
+    return trimmed;
+  }
+  const parsed = parseDataUrl(trimmed);
+  if (!parsed) return undefined;
+
+  fs.mkdirSync(targetDir, { recursive: true });
+  for (const ext of ['png', 'jpg', 'webp']) {
+    removeIfExists(path.join(targetDir, `thumb.${ext}`));
+  }
+  fs.writeFileSync(path.join(targetDir, `thumb.${parsed.ext}`), parsed.buffer);
+  return `${urlPath}?v=${Date.now()}`;
+}
+
+function copyIfExists(src: string, dest: string): boolean {
+  if (!fs.existsSync(src)) return false;
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.copyFileSync(src, dest);
+  return true;
+}
+
+function removeIfExists(target: string): void {
+  if (fs.existsSync(target)) {
+    fs.rmSync(target, { force: true });
+  }
+}
+
+function getOrderedDesignDirs(order: OrderItem): Array<{ designId: string; dir: string }> {
+  const result: Array<{ designId: string; dir: string }> = [];
+  const seen = new Set<string>();
+  if (Array.isArray(order.designs)) {
+    for (const d of order.designs) {
+      if (!d?.id) continue;
+      try {
+        const clean = safeDesignId(d.id);
+        if (seen.has(clean)) continue;
+        seen.add(clean);
+        result.push({ designId: clean, dir: safeOrderDesignDir(order.id, clean) });
+      } catch {
+        // ignore invalid design id
+      }
+    }
+  }
+  const designsRoot = path.join(safeOrderDir(order.id), 'designs');
+  if (fs.existsSync(designsRoot)) {
+    for (const entry of fs.readdirSync(designsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory() || seen.has(entry.name)) continue;
+      seen.add(entry.name);
+      result.push({ designId: entry.name, dir: path.join(designsRoot, entry.name) });
+    }
+  }
+  return result;
+}
+
+function removeObsoleteLegacyDesignCopies(order: OrderItem): void {
+  const dir = safeOrderDir(order.id);
+  const designDirs = getOrderedDesignDirs(order);
+  const hasCanonicalDesigns = designDirs.some(
+    ({ dir: vDir }) =>
+      fs.existsSync(path.join(vDir, 'design.json')) ||
+      fs.existsSync(path.join(vDir, 'mockup.png')) ||
+      fs.existsSync(path.join(vDir, 'laser-bw.png')) ||
+      fs.existsSync(path.join(vDir, 'laser.svg')),
+  );
+
+  if (hasCanonicalDesigns) {
+    removeIfExists(path.join(dir, 'design.json'));
+    removeIfExists(path.join(dir, 'mockup.png'));
+    removeIfExists(path.join(dir, 'laser-bw.png'));
+    removeIfExists(path.join(dir, 'laser.svg'));
+  }
+
+  const customDir = path.join(dir, '02_custom');
+  if (fs.existsSync(customDir)) {
+    const hasRootSlip = ['png', 'jpg', 'webp'].some((ext) =>
+      fs.existsSync(path.join(dir, `payment-slip.${ext}`)),
+    );
+    for (const f of fs.readdirSync(customDir)) {
+      if (
+        hasCanonicalDesigns &&
+        (f.endsWith('_custom_preview.png') ||
+          f.endsWith('_custom_laser_bw.png') ||
+          f.endsWith('_custom_lightburn.svg') ||
+          f.endsWith('_design.json'))
+      ) {
+        removeIfExists(path.join(customDir, f));
+      } else if (hasRootSlip && f.includes('_payment_slip.')) {
+        removeIfExists(path.join(customDir, f));
+      }
+    }
+    try {
+      if (fs.readdirSync(customDir).length === 0) {
+        fs.rmdirSync(customDir);
+      }
+    } catch {
+      // ignore non-empty dir
+    }
+  }
+}
+
 function toSheetRowObject(order: OrderItem, includeDrivePayloads = false) {
   let mockupBase64 = '';
   let svgContent = '';
@@ -234,26 +528,76 @@ function toSheetRowObject(order: OrderItem, includeDrivePayloads = false) {
       const dir = safeOrderDir(order.id);
       const customDir = path.join(dir, '02_custom');
       const rawDir = path.join(dir, '01_raw');
+      const designDirs = getOrderedDesignDirs(order);
+      const validDesignDirs = designDirs.filter(({ dir: vDir }) => fs.existsSync(vDir));
 
-      const previewPath = [
-        path.join(customDir, `${safePrefix}_custom_preview.png`),
-        path.join(customDir, `${safePrefix}_d01_custom_preview.png`),
-        path.join(dir, 'mockup.png'),
-      ].find((p) => fs.existsSync(p));
-      if (previewPath) {
-        mockupBase64 = fs.readFileSync(previewPath).toString('base64');
-      }
+      if (validDesignDirs.length > 0) {
+        for (let i = 0; i < validDesignDirs.length; i++) {
+          const { dir: vDir } = validDesignDirs[i];
+          const prefix =
+            validDesignDirs.length === 1
+              ? safePrefix
+              : `${safePrefix}_d${String(i + 1).padStart(2, '0')}`;
 
-      const svgPath = [
-        path.join(customDir, `${safePrefix}_custom_lightburn.svg`),
-        path.join(customDir, `${safePrefix}_d01_custom_lightburn.svg`),
-        path.join(dir, 'laser.svg'),
-      ].find((p) => fs.existsSync(p));
-      if (svgPath) {
-        svgContent = fs.readFileSync(svgPath, 'utf8');
-      }
+          const previewPath = path.join(vDir, 'mockup.png');
+          if (fs.existsSync(previewPath)) {
+            const b64 = fs.readFileSync(previewPath).toString('base64');
+            if (!mockupBase64) mockupBase64 = b64;
+            customFiles.push({
+              fileName: `${prefix}_custom_preview.png`,
+              mimeType: 'image/png',
+              base64: b64,
+            });
+          }
 
-      if (fs.existsSync(customDir)) {
+          const bwPath = path.join(vDir, 'laser-bw.png');
+          if (fs.existsSync(bwPath)) {
+            customFiles.push({
+              fileName: `${prefix}_custom_laser_bw.png`,
+              mimeType: 'image/png',
+              base64: fs.readFileSync(bwPath).toString('base64'),
+            });
+          }
+
+          const svgPath = path.join(vDir, 'laser.svg');
+          if (fs.existsSync(svgPath)) {
+            const svgStr = fs.readFileSync(svgPath, 'utf8');
+            if (!svgContent) svgContent = svgStr;
+            customFiles.push({
+              fileName: `${prefix}_custom_lightburn.svg`,
+              mimeType: 'image/svg+xml',
+              base64: Buffer.from(svgStr, 'utf8').toString('base64'),
+            });
+          }
+
+          const designPath = path.join(vDir, 'design.json');
+          if (fs.existsSync(designPath)) {
+            customFiles.push({
+              fileName: `${prefix}_design.json`,
+              mimeType: 'application/json',
+              base64: fs.readFileSync(designPath).toString('base64'),
+            });
+          }
+        }
+      } else if (fs.existsSync(customDir)) {
+        const previewPath = [
+          path.join(customDir, `${safePrefix}_custom_preview.png`),
+          path.join(customDir, `${safePrefix}_d01_custom_preview.png`),
+          path.join(dir, 'mockup.png'),
+        ].find((p) => fs.existsSync(p));
+        if (previewPath) {
+          mockupBase64 = fs.readFileSync(previewPath).toString('base64');
+        }
+
+        const svgPath = [
+          path.join(customDir, `${safePrefix}_custom_lightburn.svg`),
+          path.join(customDir, `${safePrefix}_d01_custom_lightburn.svg`),
+          path.join(dir, 'laser.svg'),
+        ].find((p) => fs.existsSync(p));
+        if (svgPath) {
+          svgContent = fs.readFileSync(svgPath, 'utf8');
+        }
+
         const customEntries = fs.readdirSync(customDir).sort();
         for (const fileName of customEntries) {
           const fullPath = path.join(customDir, fileName);
@@ -271,7 +615,9 @@ function toSheetRowObject(order: OrderItem, includeDrivePayloads = false) {
           });
         }
       } else {
-        if (mockupBase64) {
+        const rootPreview = path.join(dir, 'mockup.png');
+        if (fs.existsSync(rootPreview)) {
+          mockupBase64 = fs.readFileSync(rootPreview).toString('base64');
           customFiles.push({
             fileName: `${safePrefix}_custom_preview.png`,
             mimeType: 'image/png',
@@ -286,7 +632,9 @@ function toSheetRowObject(order: OrderItem, includeDrivePayloads = false) {
             base64: fs.readFileSync(bwPath).toString('base64'),
           });
         }
-        if (svgContent) {
+        const rootSvg = path.join(dir, 'laser.svg');
+        if (fs.existsSync(rootSvg)) {
+          svgContent = fs.readFileSync(rootSvg, 'utf8');
           customFiles.push({
             fileName: `${safePrefix}_custom_lightburn.svg`,
             mimeType: 'image/svg+xml',
@@ -301,6 +649,9 @@ function toSheetRowObject(order: OrderItem, includeDrivePayloads = false) {
             base64: fs.readFileSync(designPath).toString('base64'),
           });
         }
+      }
+
+      if (!customFiles.some((f) => f.fileName.includes('_payment_slip.'))) {
         for (const ext of ['png', 'jpg', 'webp']) {
           const slipPath = path.join(dir, `payment-slip.${ext}`);
           if (fs.existsSync(slipPath)) {
@@ -400,7 +751,7 @@ export async function postToGoogleSheet(
     try {
       const json = JSON.parse(text) as { ok?: boolean; error?: string; message?: string } & Record<string, unknown>;
       if (json.ok === false) {
-        return { ok: false, message: json.error || 'Google Apps Script แจ้งข้อผิดพลาด' };
+        return { ok: false, message: json.error || 'Google Apps Script แจ้งข้อผิดพลาด', data: json };
       }
       return { ok: true, message: json.message, data: json };
     } catch {
@@ -411,6 +762,190 @@ export async function postToGoogleSheet(
       ok: false,
       message: err instanceof Error ? `เชื่อมต่อ Google Sheets ไม่ได้: ${err.message}` : 'เชื่อมต่อ Google Sheets ไม่ได้',
     };
+  }
+}
+
+interface SyncQueueEntry {
+  orderId: string;
+  includeDrivePayloads: boolean;
+  attempts: number;
+  nextRetryAt: number;
+}
+
+const SYNC_RETRY_DELAYS_MS = [10_000, 30_000, 120_000];
+const MAX_SYNC_ATTEMPTS = 4;
+const syncQueue = new Map<string, SyncQueueEntry>();
+let activeSyncOrderId: string | null = null;
+let syncWorkerRunning = false;
+let syncRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleSyncWorker(delayMs = 0): void {
+  if (syncWorkerRunning) return;
+  if (syncRetryTimer) {
+    clearTimeout(syncRetryTimer);
+    syncRetryTimer = null;
+  }
+  syncRetryTimer = setTimeout(() => {
+    syncRetryTimer = null;
+    void runSyncWorker();
+  }, Math.max(0, delayMs));
+  if (typeof syncRetryTimer.unref === 'function') {
+    syncRetryTimer.unref();
+  }
+}
+
+function enqueueOrderSync(orderId: string, includeDrivePayloads: boolean): void {
+  const cfg = getConfig();
+  if (!cfg.sheetWebhookUrl) return;
+  const existing = syncQueue.get(orderId);
+  syncQueue.set(orderId, {
+    orderId,
+    includeDrivePayloads: existing ? existing.includeDrivePayloads || includeDrivePayloads : includeDrivePayloads,
+    attempts: 0,
+    nextRetryAt: 0,
+  });
+  scheduleSyncWorker(0);
+}
+
+async function runSyncWorker(): Promise<void> {
+  if (syncWorkerRunning) return;
+  syncWorkerRunning = true;
+
+  try {
+    while (syncQueue.size > 0) {
+      const now = Date.now();
+      let readyEntry: SyncQueueEntry | null = null;
+      let earliestNextAt = Number.POSITIVE_INFINITY;
+
+      for (const entry of syncQueue.values()) {
+        if (entry.nextRetryAt <= now) {
+          readyEntry = entry;
+          break;
+        }
+        if (entry.nextRetryAt < earliestNextAt) {
+          earliestNextAt = entry.nextRetryAt;
+        }
+      }
+
+      if (!readyEntry) {
+        if (Number.isFinite(earliestNextAt)) {
+          scheduleSyncWorker(Math.max(500, earliestNextAt - now));
+        }
+        break;
+      }
+
+      activeSyncOrderId = readyEntry.orderId;
+      const snapshot = readOrdersFile().find((o) => o.id === readyEntry.orderId);
+      if (!snapshot) {
+        syncQueue.delete(readyEntry.orderId);
+        activeSyncOrderId = null;
+        continue;
+      }
+
+      const cfg = getConfig();
+      if (!cfg.sheetWebhookUrl) {
+        syncQueue.delete(readyEntry.orderId);
+        await ordersWriteQueue.runExclusive(() => {
+          const orders = readOrdersFile();
+          const idx = orders.findIndex((o) => o.id === readyEntry!.orderId);
+          if (idx !== -1 && orders[idx].syncPending) {
+            const updated: OrderItem = { ...orders[idx], syncPending: false };
+            const next = [...orders];
+            next[idx] = updated;
+            writeOrdersFile(next);
+            writePerOrderMeta(updated);
+          }
+        });
+        activeSyncOrderId = null;
+        continue;
+      }
+
+      const payload = {
+        action: 'upsert',
+        order: toSheetRowObject(snapshot, readyEntry.includeDrivePayloads && cfg.saveFilesToDrive),
+      };
+      const syncRes = await postToGoogleSheet(cfg.sheetWebhookUrl, payload);
+      const driveError =
+        typeof syncRes.data?.driveError === 'string' && syncRes.data.driveError.trim()
+          ? syncRes.data.driveError.trim()
+          : '';
+
+      if (syncRes.ok) {
+        syncQueue.delete(readyEntry.orderId);
+        await ordersWriteQueue.runExclusive(() => {
+          const orders = readOrdersFile();
+          const idx = orders.findIndex((o) => o.id === readyEntry!.orderId);
+          if (idx === -1) return;
+          const current = orders[idx];
+          const updated: OrderItem = {
+            ...current,
+            sheetSynced: true,
+            syncPending: false,
+            syncError: driveError ? `ซิงค์ชีตแล้ว แต่ Google Drive มีปัญหา: ${driveError}` : undefined,
+            ...(typeof syncRes.data?.driveFolderUrl === 'string' && syncRes.data.driveFolderUrl
+              ? { driveFolderUrl: syncRes.data.driveFolderUrl }
+              : {}),
+            ...(typeof syncRes.data?.rawFolderUrl === 'string' && syncRes.data.rawFolderUrl
+              ? { driveRawFolderUrl: syncRes.data.rawFolderUrl }
+              : {}),
+            ...(typeof syncRes.data?.mockupUrl === 'string' && syncRes.data.mockupUrl
+              ? { driveMockupUrl: syncRes.data.mockupUrl }
+              : {}),
+            ...(typeof syncRes.data?.svgUrl === 'string' && syncRes.data.svgUrl
+              ? { driveSvgUrl: syncRes.data.svgUrl }
+              : {}),
+          };
+          const next = [...orders];
+          next[idx] = updated;
+          writeOrdersFile(next);
+          writePerOrderMeta(updated);
+        });
+      } else {
+        const nextAttempts = readyEntry.attempts + 1;
+        const willRetry = nextAttempts < MAX_SYNC_ATTEMPTS;
+        if (willRetry) {
+          const delay = SYNC_RETRY_DELAYS_MS[Math.min(nextAttempts - 1, SYNC_RETRY_DELAYS_MS.length - 1)];
+          syncQueue.set(readyEntry.orderId, {
+            ...readyEntry,
+            attempts: nextAttempts,
+            nextRetryAt: Date.now() + delay,
+          });
+        } else {
+          syncQueue.delete(readyEntry.orderId);
+        }
+
+        await ordersWriteQueue.runExclusive(() => {
+          const orders = readOrdersFile();
+          const idx = orders.findIndex((o) => o.id === readyEntry!.orderId);
+          if (idx === -1) return;
+          const updated: OrderItem = {
+            ...orders[idx],
+            sheetSynced: false,
+            syncPending: willRetry,
+            syncError: syncRes.message || 'ซิงค์ Google Sheets ไม่สำเร็จ',
+          };
+          const next = [...orders];
+          next[idx] = updated;
+          writeOrdersFile(next);
+          writePerOrderMeta(updated);
+        });
+      }
+
+      activeSyncOrderId = null;
+    }
+  } finally {
+    activeSyncOrderId = null;
+    syncWorkerRunning = false;
+    if (syncQueue.size > 0) {
+      const now = Date.now();
+      let minWait = Number.POSITIVE_INFINITY;
+      for (const entry of syncQueue.values()) {
+        minWait = Math.min(minWait, Math.max(500, entry.nextRetryAt - now));
+      }
+      if (Number.isFinite(minWait)) {
+        scheduleSyncWorker(minWait);
+      }
+    }
   }
 }
 
@@ -451,44 +986,21 @@ export function listOrders(): { orders: OrderItem[]; summary: OrderSummary } {
   return { orders, summary: computeOrderSummary(orders) };
 }
 
-function safeOrderDir(orderId: string): string {
-  const cleanId = orderId.replace(/[^a-zA-Z0-9_-]/g, '');
-  if (!cleanId) throw new Error('รหัสออเดอร์ไม่ถูกต้อง');
-  return path.join(ORDER_DESIGNS_DIR, cleanId);
-}
-
-function safeDesignId(designId: string): string {
-  const clean = String(designId || '').replace(/[^a-zA-Z0-9_-]/g, '');
-  if (!clean) throw new Error('รหัสแบบออกแบบไม่ถูกต้อง');
-  return clean;
-}
-
-function safeOrderDesignDir(orderId: string, designId: string): string {
-  return path.join(safeOrderDir(orderId), 'designs', safeDesignId(designId));
-}
-
-function copyIfExists(src: string, dest: string): boolean {
-  if (!fs.existsSync(src)) return false;
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.copyFileSync(src, dest);
-  return true;
-}
-
-function removeIfExists(target: string): void {
-  if (fs.existsSync(target)) {
-    fs.rmSync(target, { force: true });
-  }
-}
-
 function ensureLegacyDesignMigrated(order: OrderItem): OrderDesignVariant[] {
   if (Array.isArray(order.designs) && order.designs.length > 0) {
     return order.designs.map((d) => ({ ...d }));
   }
-  if (!order.hasDesignFile && !order.hasSvgFile) {
+  const dir = safeOrderDir(order.id);
+  const hasRootFiles =
+    fs.existsSync(path.join(dir, 'design.json')) ||
+    fs.existsSync(path.join(dir, 'mockup.png')) ||
+    fs.existsSync(path.join(dir, 'laser-bw.png')) ||
+    fs.existsSync(path.join(dir, 'laser.svg'));
+
+  if (!order.hasDesignFile && !order.hasSvgFile && !hasRootFiles) {
     return [];
   }
 
-  const dir = safeOrderDir(order.id);
   const designId = 'd-primary';
   const variantDir = safeOrderDesignDir(order.id, designId);
   fs.mkdirSync(variantDir, { recursive: true });
@@ -498,6 +1010,20 @@ function ensureLegacyDesignMigrated(order: OrderItem): OrderDesignVariant[] {
   copyIfExists(path.join(dir, 'laser-bw.png'), path.join(variantDir, 'laser-bw.png'));
   const hasSvg = copyIfExists(path.join(dir, 'laser.svg'), path.join(variantDir, 'laser.svg'));
 
+  let thumbUrl = order.thumbnailDataUrl;
+  const rootThumb = findThumbFileInDir(dir);
+  if (rootThumb && !findThumbFileInDir(variantDir)) {
+    const ext = path.extname(rootThumb);
+    copyIfExists(rootThumb, path.join(variantDir, `thumb${ext}`));
+    thumbUrl = `/api/orders/${encodeURIComponent(order.id)}/designs/${encodeURIComponent(designId)}/thumb?v=${Date.now()}`;
+  } else if (thumbUrl && thumbUrl.startsWith('data:image/')) {
+    thumbUrl = persistThumbnailFile(
+      variantDir,
+      thumbUrl,
+      `/api/orders/${encodeURIComponent(order.id)}/designs/${encodeURIComponent(designId)}/thumb`,
+    );
+  }
+
   return [
     {
       id: designId,
@@ -506,7 +1032,7 @@ function ensureLegacyDesignMigrated(order: OrderItem): OrderDesignVariant[] {
       woodShape: order.woodShape,
       styleType: order.styleType,
       engravedText: order.engravedText,
-      thumbnailDataUrl: order.thumbnailDataUrl,
+      thumbnailDataUrl: thumbUrl,
       hasDesignFile: hasDesign || Boolean(order.hasDesignFile),
       hasSvgFile: hasSvg || Boolean(order.hasSvgFile),
       rawFileCount: order.rawFileCount || 0,
@@ -515,70 +1041,57 @@ function ensureLegacyDesignMigrated(order: OrderItem): OrderDesignVariant[] {
   ];
 }
 
-function rebuildOrderDesignMirrors(order: OrderItem, designs: OrderDesignVariant[]): void {
-  const dir = safeOrderDir(order.id);
-  const customDir = path.join(dir, '02_custom');
-  const filePrefix = `${order.queueNo}_${sanitizeCustomerFilePart(order.customerName)}`;
-
-  if (fs.existsSync(customDir)) {
-    for (const f of fs.readdirSync(customDir)) {
-      if (
-        f.endsWith('_custom_preview.png') ||
-        f.endsWith('_custom_laser_bw.png') ||
-        f.endsWith('_custom_lightburn.svg') ||
-        f.endsWith('_design.json')
-      ) {
-        removeIfExists(path.join(customDir, f));
-      }
-    }
-  }
-
-  if (designs.length === 0) {
-    removeIfExists(path.join(dir, 'design.json'));
-    removeIfExists(path.join(dir, 'mockup.png'));
-    removeIfExists(path.join(dir, 'laser-bw.png'));
-    removeIfExists(path.join(dir, 'laser.svg'));
-    return;
-  }
-
-  const primaryDir = safeOrderDesignDir(order.id, designs[0].id);
-  if (fs.existsSync(primaryDir)) {
-    if (!copyIfExists(path.join(primaryDir, 'design.json'), path.join(dir, 'design.json'))) {
-      removeIfExists(path.join(dir, 'design.json'));
-    }
-    if (!copyIfExists(path.join(primaryDir, 'mockup.png'), path.join(dir, 'mockup.png'))) {
-      removeIfExists(path.join(dir, 'mockup.png'));
-    }
-    if (!copyIfExists(path.join(primaryDir, 'laser-bw.png'), path.join(dir, 'laser-bw.png'))) {
-      removeIfExists(path.join(dir, 'laser-bw.png'));
-    }
-    if (!copyIfExists(path.join(primaryDir, 'laser.svg'), path.join(dir, 'laser.svg'))) {
-      removeIfExists(path.join(dir, 'laser.svg'));
-    }
-  }
-
-  fs.mkdirSync(customDir, { recursive: true });
-  for (let i = 0; i < designs.length; i++) {
-    const d = designs[i];
-    const vDir = safeOrderDesignDir(order.id, d.id);
-    const prefix =
-      designs.length === 1 ? filePrefix : `${filePrefix}_d${String(i + 1).padStart(2, '0')}`;
-    copyIfExists(path.join(vDir, 'design.json'), path.join(customDir, `${prefix}_design.json`));
-    copyIfExists(path.join(vDir, 'mockup.png'), path.join(customDir, `${prefix}_custom_preview.png`));
-    copyIfExists(path.join(vDir, 'laser-bw.png'), path.join(customDir, `${prefix}_custom_laser_bw.png`));
-    copyIfExists(path.join(vDir, 'laser.svg'), path.join(customDir, `${prefix}_custom_lightburn.svg`));
+function rebuildOrderDesignMirrors(order: OrderItem, _designs: OrderDesignVariant[]): void {
+  try {
+    removeObsoleteLegacyDesignCopies(order);
+  } catch {
+    // ignore cleanup failures
   }
 }
 
-export function getOrderDesignJson(orderId: string, designId?: string): { wood: unknown; layers: unknown[] } {
+function resolveCandidateFile(
+  orderId: string,
+  fileName: string,
+  designId?: string,
+  legacyCustomSuffix?: string,
+): string | null {
   const dir = safeOrderDir(orderId);
   const candidates: string[] = [];
   if (designId) {
-    candidates.push(path.join(safeOrderDesignDir(orderId, designId), 'design.json'));
+    candidates.push(path.join(safeOrderDesignDir(orderId, designId), fileName));
   }
-  candidates.push(path.join(dir, 'design.json'));
+  const order = readOrdersFile().find((o) => o.id === orderId);
+  if (order) {
+    for (const { dir: vDir } of getOrderedDesignDirs(order)) {
+      candidates.push(path.join(vDir, fileName));
+    }
+  } else {
+    const designsRoot = path.join(dir, 'designs');
+    if (fs.existsSync(designsRoot)) {
+      for (const entry of fs.readdirSync(designsRoot, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          candidates.push(path.join(designsRoot, entry.name, fileName));
+        }
+      }
+    }
+  }
+  candidates.push(path.join(dir, fileName));
 
-  const found = candidates.find((p) => fs.existsSync(p));
+  const direct = candidates.find((p) => fs.existsSync(p));
+  if (direct) return direct;
+
+  if (legacyCustomSuffix) {
+    const customDir = path.join(dir, '02_custom');
+    if (fs.existsSync(customDir)) {
+      const found = fs.readdirSync(customDir).find((f) => f.endsWith(legacyCustomSuffix));
+      if (found) return path.join(customDir, found);
+    }
+  }
+  return null;
+}
+
+export function getOrderDesignJson(orderId: string, designId?: string): { wood: unknown; layers: unknown[] } {
+  const found = resolveCandidateFile(orderId, 'design.json', designId, '_design.json');
   if (!found) {
     throw new Error('ไม่พบไฟล์ออกแบบของออเดอร์นี้');
   }
@@ -588,14 +1101,7 @@ export function getOrderDesignJson(orderId: string, designId?: string): { wood: 
 export function getOrderSvgFile(orderId: string, designId?: string): { path: string; filename: string } {
   const orders = readOrdersFile();
   const order = orders.find((o) => o.id === orderId);
-  const dir = safeOrderDir(orderId);
-  const candidates: string[] = [];
-  if (designId) {
-    candidates.push(path.join(safeOrderDesignDir(orderId, designId), 'laser.svg'));
-  }
-  candidates.push(path.join(dir, 'laser.svg'));
-
-  const svgPath = candidates.find((p) => fs.existsSync(p));
+  const svgPath = resolveCandidateFile(orderId, 'laser.svg', designId, '_custom_lightburn.svg');
   if (!svgPath) {
     throw new Error('ไม่พบไฟล์ SVG ของออเดอร์นี้');
   }
@@ -614,18 +1120,43 @@ export function getOrderSvgFile(orderId: string, designId?: string): { path: str
 }
 
 export function getOrderMockupFile(orderId: string, designId?: string): string {
-  const dir = safeOrderDir(orderId);
-  const candidates: string[] = [];
-  if (designId) {
-    candidates.push(path.join(safeOrderDesignDir(orderId, designId), 'mockup.png'));
-  }
-  candidates.push(path.join(dir, 'mockup.png'));
-
-  const mockupPath = candidates.find((p) => fs.existsSync(p));
+  const mockupPath = resolveCandidateFile(orderId, 'mockup.png', designId, '_custom_preview.png');
   if (!mockupPath) {
     throw new Error('ไม่พบภาพพรีวิวของออเดอร์นี้');
   }
   return mockupPath;
+}
+
+export function getOrderThumbFile(orderId: string, designId?: string): string {
+  const dir = safeOrderDir(orderId);
+  const searchDirs: string[] = [];
+
+  if (designId) {
+    searchDirs.push(safeOrderDesignDir(orderId, designId));
+  }
+  const order = readOrdersFile().find((o) => o.id === orderId);
+  if (order) {
+    for (const { dir: vDir } of getOrderedDesignDirs(order)) {
+      searchDirs.push(vDir);
+    }
+  } else {
+    const designsRoot = path.join(dir, 'designs');
+    if (fs.existsSync(designsRoot)) {
+      for (const entry of fs.readdirSync(designsRoot, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          searchDirs.push(path.join(designsRoot, entry.name));
+        }
+      }
+    }
+  }
+  searchDirs.push(dir);
+
+  for (const d of searchDirs) {
+    const thumb = findThumbFileInDir(d);
+    if (thumb) return thumb;
+  }
+
+  return getOrderMockupFile(orderId, designId);
 }
 
 export function getOrderPaymentSlipFile(orderId: string): string {
@@ -634,32 +1165,225 @@ export function getOrderPaymentSlipFile(orderId: string): string {
     const p = path.join(dir, `payment-slip.${ext}`);
     if (fs.existsSync(p)) return p;
   }
+  const customDir = path.join(dir, '02_custom');
+  if (fs.existsSync(customDir)) {
+    const slipCustom = fs.readdirSync(customDir).find((f) => f.includes('_payment_slip.'));
+    if (slipCustom) return path.join(customDir, slipCustom);
+  }
   throw new Error('ไม่พบภาพสลิปโอนเงินของออเดอร์นี้');
 }
 
 export function getOrderLaserBwFile(orderId: string, designId?: string): string {
-  const dir = safeOrderDir(orderId);
-  if (designId) {
-    const vDir = safeOrderDesignDir(orderId, designId);
-    const vBw = path.join(vDir, 'laser-bw.png');
-    if (fs.existsSync(vBw)) return vBw;
-    const vMockup = path.join(vDir, 'mockup.png');
-    if (fs.existsSync(vMockup)) return vMockup;
-  }
+  const bwPath = resolveCandidateFile(orderId, 'laser-bw.png', designId, '_custom_laser_bw.png');
+  if (bwPath) return bwPath;
 
-  const bwPath = path.join(dir, 'laser-bw.png');
-  if (fs.existsSync(bwPath)) return bwPath;
-
-  const customDir = path.join(dir, '02_custom');
-  if (fs.existsSync(customDir)) {
-    const bwCustom = fs.readdirSync(customDir).find((f) => f.endsWith('_custom_laser_bw.png'));
-    if (bwCustom) return path.join(customDir, bwCustom);
-  }
-
-  const mockupPath = path.join(dir, 'mockup.png');
-  if (fs.existsSync(mockupPath)) return mockupPath;
+  const mockupPath = resolveCandidateFile(orderId, 'mockup.png', designId, '_custom_preview.png');
+  if (mockupPath) return mockupPath;
 
   throw new Error('ไม่พบภาพลายเส้นสำหรับยิงเลเซอร์ของออเดอร์นี้');
+}
+
+type DriveAssetKind = 'design' | 'svg' | 'mockup' | 'laser-bw' | 'slip';
+const driveRestoreInFlight = new Map<string, Promise<string | null>>();
+
+function getDriveAssetExt(fileName?: string, mimeType?: string, fallback = 'png'): string {
+  const lowerName = String(fileName || '').toLowerCase();
+  if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) return 'jpg';
+  if (lowerName.endsWith('.webp')) return 'webp';
+  if (lowerName.endsWith('.png')) return 'png';
+  const lowerMime = String(mimeType || '').toLowerCase();
+  if (lowerMime.includes('jpeg') || lowerMime.includes('jpg')) return 'jpg';
+  if (lowerMime.includes('webp')) return 'webp';
+  if (lowerMime.includes('png')) return 'png';
+  return fallback;
+}
+
+async function tryRestoreOrderAssetFromDrive(
+  orderId: string,
+  assetKind: DriveAssetKind,
+  designId?: string,
+): Promise<string | null> {
+  const key = `${orderId}::${assetKind}::${designId || ''}`;
+  const existing = driveRestoreInFlight.get(key);
+  if (existing) return existing;
+
+  const task = (async (): Promise<string | null> => {
+    const cfg = getConfig();
+    if (!cfg.sheetWebhookUrl) return null;
+
+    const order = readOrdersFile().find((o) => o.id === orderId);
+    if (!order) return null;
+    if (!order.driveFolderUrl && !order.sheetSynced) return null;
+
+    let designIndex = 0;
+    if (Array.isArray(order.designs) && order.designs.length > 1) {
+      if (designId) {
+        const idx = order.designs.findIndex((d) => d.id === designId);
+        designIndex = idx >= 0 ? idx + 1 : 1;
+      } else {
+        designIndex = 1;
+      }
+    }
+
+    const orderFolderName = `${order.queueNo}_${sanitizeCustomerFilePart(order.customerName)}`;
+    const res = await postToGoogleSheet(cfg.sheetWebhookUrl, {
+      action: 'getOrderAsset',
+      driveFolderUrl: order.driveFolderUrl || '',
+      orderFolderName,
+      driveRootFolderId: cfg.driveRootFolderId,
+      driveRootFolderName: cfg.driveRootFolderName || 'WoodLaser-Orders',
+      assetKind,
+      designIndex,
+    });
+
+    if (!res.ok || typeof res.data?.base64 !== 'string' || !res.data.base64) {
+      return null;
+    }
+
+    const buf = Buffer.from(res.data.base64, 'base64');
+    if (buf.length === 0) return null;
+
+    const dir = safeOrderDir(order.id);
+    let restoredPath = '';
+    const targetDesignId =
+      assetKind === 'slip'
+        ? ''
+        : designId || order.designs?.[0]?.id || 'd-primary';
+
+    if (assetKind === 'slip') {
+      const ext = getDriveAssetExt(
+        typeof res.data.fileName === 'string' ? res.data.fileName : undefined,
+        typeof res.data.mimeType === 'string' ? res.data.mimeType : undefined,
+        'png',
+      );
+      fs.mkdirSync(dir, { recursive: true });
+      restoredPath = path.join(dir, `payment-slip.${ext}`);
+      fs.writeFileSync(restoredPath, buf);
+    } else {
+      const targetDir = safeOrderDesignDir(order.id, targetDesignId);
+      fs.mkdirSync(targetDir, { recursive: true });
+      const fileMap: Record<Exclude<DriveAssetKind, 'slip'>, string> = {
+        design: 'design.json',
+        svg: 'laser.svg',
+        mockup: 'mockup.png',
+        'laser-bw': 'laser-bw.png',
+      };
+      restoredPath = path.join(targetDir, fileMap[assetKind]);
+      fs.writeFileSync(restoredPath, buf);
+    }
+
+    await ordersWriteQueue.runExclusive(() => {
+      const latest = readOrdersFile();
+      const idx = latest.findIndex((o) => o.id === orderId);
+      if (idx === -1) return;
+      const cur = latest[idx];
+      const nextDesigns = Array.isArray(cur.designs)
+        ? cur.designs.map((v) => {
+            if (v.id !== targetDesignId) return v;
+            return {
+              ...v,
+              ...(assetKind === 'design' ? { hasDesignFile: true } : {}),
+              ...(assetKind === 'svg' ? { hasSvgFile: true } : {}),
+            };
+          })
+        : undefined;
+
+      const updated: OrderItem = {
+        ...cur,
+        ...(assetKind === 'design' ? { hasDesignFile: true, filesCleanedAt: undefined } : {}),
+        ...(assetKind === 'svg' ? { hasSvgFile: true, filesCleanedAt: undefined } : {}),
+        ...(assetKind === 'slip' ? { hasPaymentSlip: true } : {}),
+        ...(nextDesigns ? { designs: nextDesigns } : {}),
+      };
+      const next = [...latest];
+      next[idx] = updated;
+      writeOrdersFile(next);
+      writePerOrderMeta(updated);
+    });
+
+    return restoredPath;
+  })().finally(() => {
+    driveRestoreInFlight.delete(key);
+  });
+
+  driveRestoreInFlight.set(key, task);
+  return task;
+}
+
+export async function getOrderDesignJsonWithDriveFallback(
+  orderId: string,
+  designId?: string,
+): Promise<{ wood: unknown; layers: unknown[] }> {
+  try {
+    return getOrderDesignJson(orderId, designId);
+  } catch (localErr) {
+    const restored = await tryRestoreOrderAssetFromDrive(orderId, 'design', designId);
+    if (restored) {
+      return getOrderDesignJson(orderId, designId);
+    }
+    throw localErr;
+  }
+}
+
+export async function getOrderSvgFileWithDriveFallback(
+  orderId: string,
+  designId?: string,
+): Promise<{ path: string; filename: string }> {
+  try {
+    return getOrderSvgFile(orderId, designId);
+  } catch (localErr) {
+    const restored = await tryRestoreOrderAssetFromDrive(orderId, 'svg', designId);
+    if (restored) {
+      return getOrderSvgFile(orderId, designId);
+    }
+    throw localErr;
+  }
+}
+
+export async function getOrderMockupFileWithDriveFallback(
+  orderId: string,
+  designId?: string,
+): Promise<string> {
+  try {
+    return getOrderMockupFile(orderId, designId);
+  } catch (localErr) {
+    const restored = await tryRestoreOrderAssetFromDrive(orderId, 'mockup', designId);
+    if (restored) {
+      return getOrderMockupFile(orderId, designId);
+    }
+    throw localErr;
+  }
+}
+
+export async function getOrderLaserBwFileWithDriveFallback(
+  orderId: string,
+  designId?: string,
+): Promise<string> {
+  try {
+    return getOrderLaserBwFile(orderId, designId);
+  } catch (localErr) {
+    const restoredBw = await tryRestoreOrderAssetFromDrive(orderId, 'laser-bw', designId);
+    if (restoredBw) {
+      return getOrderLaserBwFile(orderId, designId);
+    }
+    const restoredMockup = await tryRestoreOrderAssetFromDrive(orderId, 'mockup', designId);
+    if (restoredMockup) {
+      return getOrderLaserBwFile(orderId, designId);
+    }
+    throw localErr;
+  }
+}
+
+export async function getOrderPaymentSlipFileWithDriveFallback(orderId: string): Promise<string> {
+  try {
+    return getOrderPaymentSlipFile(orderId);
+  } catch (localErr) {
+    const restored = await tryRestoreOrderAssetFromDrive(orderId, 'slip');
+    if (restored) {
+      return getOrderPaymentSlipFile(orderId);
+    }
+    throw localErr;
+  }
 }
 
 function sanitizeNfcLinks(
@@ -692,221 +1416,240 @@ function sanitizeNfcLinks(
 }
 
 export async function createOrder(input: CreateOrderInput): Promise<{ order: OrderItem; summary: OrderSummary }> {
-  const orders = readOrdersFile();
-  const now = new Date().toISOString();
-  const quantity = Math.max(1, Math.round(Number(input.quantity) || 1));
-  const unitPrice = Math.max(0, Number(input.unitPrice) || 0);
-  const unitCost = Math.max(0, Number(input.unitCost) || 0);
-  const deliveryMethod: DeliveryMethod = input.deliveryMethod === 'shipping' ? 'shipping' : 'pickup';
-  const shippingFee = deliveryMethod === 'shipping' ? Math.max(0, Number(input.shippingFee) || 0) : 0;
-  const shippingAddress = deliveryMethod === 'shipping' ? (input.shippingAddress || '').trim() : '';
-  const totalPrice = Number((quantity * unitPrice + shippingFee).toFixed(2));
-  const totalCost = Number((quantity * unitCost).toFixed(2));
-  const profit = Number((quantity * unitPrice - totalCost).toFixed(2));
-  const id = `ord-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-  const queueNo = nextQueueNo(orders);
-  const customerName = (input.customerName || '').trim() || 'ลูกค้าหน้าร้าน';
-  const filePrefix = `${queueNo}_${sanitizeCustomerFilePart(customerName)}`;
+  const svgPromise = input.laserSvgParams ? tracePngToLightBurnSvg(input.laserSvgParams) : Promise.resolve(null);
+  const tracedSvg = await svgPromise;
 
-  let hasDesignFile = false;
-  let hasSvgFile = false;
-  let hasPaymentSlip = false;
-  let rawFileCount = 0;
-
-  const parsedSlip = input.paymentSlipDataUrl ? parseDataUrl(input.paymentSlipDataUrl) : null;
-
-  const uniqueRawImages: RawOrderImageInput[] = [];
-  if (Array.isArray(input.rawImages)) {
-    const seen = new Set<string>();
-    for (const item of input.rawImages) {
-      if (!item || typeof item.dataUrl !== 'string' || !item.dataUrl.startsWith('data:image/')) continue;
-      if (seen.has(item.dataUrl)) continue;
-      seen.add(item.dataUrl);
-      uniqueRawImages.push(item);
-      if (uniqueRawImages.length >= 6) break;
-    }
+  const dataRoot = getDataRootPath();
+  const preDisk = getDiskSpaceInfo(dataRoot);
+  const { softFreeBytes } = getAutoPruneThresholds();
+  if (preDisk && (preDisk.availableBytes < softFreeBytes || preDisk.usedPercent >= 90)) {
+    await runAutoPruneIfNeeded('low-disk');
   }
 
-  const woodShape = (input.woodShape || '').trim() || 'สี่เหลี่ยมมุมมน';
-  const styleType = (input.styleType || '').trim() || 'การ์ตูน AI';
-  const engravedText = (input.engravedText || '').trim();
-  const initialDesignId = 'd-1';
-  let initialDesigns: OrderDesignVariant[] | undefined;
+  const created = await ordersWriteQueue.runExclusive(() => {
+    const executeCreate = () => {
+      const orders = readOrdersFile();
+      const now = new Date().toISOString();
+      const quantity = Math.max(1, Math.round(Number(input.quantity) || 1));
+      const unitPrice = Math.max(0, Number(input.unitPrice) || 0);
+      const unitCost = Math.max(0, Number(input.unitCost) || 0);
+      const deliveryMethod: DeliveryMethod = input.deliveryMethod === 'shipping' ? 'shipping' : 'pickup';
+      const shippingFee = deliveryMethod === 'shipping' ? Math.max(0, Number(input.shippingFee) || 0) : 0;
+      const shippingAddress = deliveryMethod === 'shipping' ? (input.shippingAddress || '').trim() : '';
+      const totalPrice = Number((quantity * unitPrice + shippingFee).toFixed(2));
+      const totalCost = Number((quantity * unitCost).toFixed(2));
+      const profit = Number((quantity * unitPrice - totalCost).toFixed(2));
+      const id = `ord-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const queueNo = nextQueueNo(orders);
+      const customerName = (input.customerName || '').trim() || 'ลูกค้าหน้าร้าน';
+      const filePrefix = `${queueNo}_${sanitizeCustomerFilePart(customerName)}`;
 
-  if (input.designSnapshot || input.mockupDataUrl || input.laserSvgParams || uniqueRawImages.length > 0 || parsedSlip) {
-    const dir = safeOrderDir(id);
-    fs.mkdirSync(dir, { recursive: true });
+      let hasDesignFile = false;
+      let hasSvgFile = false;
+      let hasPaymentSlip = false;
+      let rawFileCount = 0;
 
-    const hasCustomAssets = Boolean(input.designSnapshot || input.mockupDataUrl || input.laserSvgParams || parsedSlip);
-    const customDir = path.join(dir, '02_custom');
-    if (hasCustomAssets) {
-      fs.mkdirSync(customDir, { recursive: true });
-    }
+      const parsedSlip = input.paymentSlipDataUrl ? parseDataUrl(input.paymentSlipDataUrl) : null;
 
-    const hasDesignAssets = Boolean(input.designSnapshot || input.mockupDataUrl || input.laserSvgParams);
-    const variantDir = hasDesignAssets ? safeOrderDesignDir(id, initialDesignId) : '';
-    if (variantDir) {
-      fs.mkdirSync(variantDir, { recursive: true });
-    }
-
-    if (parsedSlip) {
-      fs.writeFileSync(path.join(dir, `payment-slip.${parsedSlip.ext}`), parsedSlip.buffer);
-      fs.writeFileSync(path.join(customDir, `${filePrefix}_payment_slip.${parsedSlip.ext}`), parsedSlip.buffer);
-      hasPaymentSlip = true;
-    }
-
-    if (input.designSnapshot) {
-      const jsonStr = JSON.stringify(input.designSnapshot);
-      fs.writeFileSync(path.join(dir, 'design.json'), jsonStr, 'utf8');
-      fs.writeFileSync(path.join(customDir, `${filePrefix}_design.json`), jsonStr, 'utf8');
-      if (variantDir) {
-        fs.writeFileSync(path.join(variantDir, 'design.json'), jsonStr, 'utf8');
-      }
-      hasDesignFile = true;
-    }
-    if (input.mockupDataUrl) {
-      const cleanPng = input.mockupDataUrl.replace(/^data:image\/\w+;base64,/, '');
-      const buf = Buffer.from(cleanPng, 'base64');
-      fs.writeFileSync(path.join(dir, 'mockup.png'), buf);
-      fs.writeFileSync(path.join(customDir, `${filePrefix}_custom_preview.png`), buf);
-      if (variantDir) {
-        fs.writeFileSync(path.join(variantDir, 'mockup.png'), buf);
-      }
-    }
-    if (input.laserSvgParams) {
-      if (input.laserSvgParams.pngBase64) {
-        const cleanBw = input.laserSvgParams.pngBase64.replace(/^data:image\/\w+;base64,/, '');
-        const bwBuf = Buffer.from(cleanBw, 'base64');
-        fs.writeFileSync(path.join(dir, 'laser-bw.png'), bwBuf);
-        fs.writeFileSync(path.join(customDir, `${filePrefix}_custom_laser_bw.png`), bwBuf);
-        if (variantDir) {
-          fs.writeFileSync(path.join(variantDir, 'laser-bw.png'), bwBuf);
+      const uniqueRawImages: RawOrderImageInput[] = [];
+      if (Array.isArray(input.rawImages)) {
+        const seen = new Set<string>();
+        for (const item of input.rawImages) {
+          if (!item || typeof item.dataUrl !== 'string' || !item.dataUrl.startsWith('data:image/')) continue;
+          if (seen.has(item.dataUrl)) continue;
+          seen.add(item.dataUrl);
+          uniqueRawImages.push(item);
+          if (uniqueRawImages.length >= 6) break;
         }
       }
-      const svg = await tracePngToLightBurnSvg(input.laserSvgParams);
-      fs.writeFileSync(path.join(dir, 'laser.svg'), svg, 'utf8');
-      fs.writeFileSync(path.join(customDir, `${filePrefix}_custom_lightburn.svg`), svg, 'utf8');
-      if (variantDir) {
-        fs.writeFileSync(path.join(variantDir, 'laser.svg'), svg, 'utf8');
-      }
-      hasSvgFile = true;
-    }
 
-    if (uniqueRawImages.length > 0) {
-      const rawDir = path.join(dir, '01_raw');
-      fs.mkdirSync(rawDir, { recursive: true });
-      const manifest: RawManifestEntry[] = [];
-      let idx = 0;
-      for (const rawImg of uniqueRawImages) {
-        const parsed = parseDataUrl(rawImg.dataUrl);
-        if (!parsed) continue;
-        idx += 1;
-        const roleSlug = rawImg.role === 'signature' ? 'signature' : rawImg.role === 'secondary' ? 'secondary' : 'main';
-        const labelSlug = rawImg.label ? sanitizeCustomerFilePart(rawImg.label).slice(0, 20) : '';
-        const fileName = `${filePrefix}_raw_${String(idx).padStart(2, '0')}_${roleSlug}${labelSlug && labelSlug !== roleSlug ? `_${labelSlug}` : ''}.${parsed.ext}`;
-        fs.writeFileSync(path.join(rawDir, fileName), parsed.buffer);
-        manifest.push({
-          fileName,
-          mimeType: parsed.mimeType,
-          role: roleSlug,
-          label: rawImg.label,
-        });
-      }
-      if (manifest.length > 0) {
-        fs.writeFileSync(path.join(rawDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
-        rawFileCount = manifest.length;
-      }
-    }
+      const woodShape = (input.woodShape || '').trim() || 'สี่เหลี่ยมมุมมน';
+      const styleType = (input.styleType || '').trim() || 'การ์ตูน AI';
+      const engravedText = (input.engravedText || '').trim();
+      const initialDesignId = 'd-1';
+      let initialDesigns: OrderDesignVariant[] | undefined;
 
-    if (hasDesignAssets) {
-      initialDesigns = [
-        {
-          id: initialDesignId,
-          label: 'แบบที่ 1',
-          copies: quantity,
+      const dir = safeOrderDir(id);
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+
+        const hasDesignAssets = Boolean(input.designSnapshot || input.mockupDataUrl || input.laserSvgParams);
+        let storedThumbUrl: string | undefined;
+
+        if (parsedSlip) {
+          fs.writeFileSync(path.join(dir, `payment-slip.${parsedSlip.ext}`), parsedSlip.buffer);
+          hasPaymentSlip = true;
+        }
+
+        if (hasDesignAssets) {
+          const variantDir = safeOrderDesignDir(id, initialDesignId);
+          fs.mkdirSync(variantDir, { recursive: true });
+
+          if (input.designSnapshot) {
+            const jsonStr = JSON.stringify(input.designSnapshot);
+            fs.writeFileSync(path.join(variantDir, 'design.json'), jsonStr, 'utf8');
+            hasDesignFile = true;
+          }
+          if (input.mockupDataUrl) {
+            const cleanPng = input.mockupDataUrl.replace(/^data:image\/\w+;base64,/, '');
+            const buf = Buffer.from(cleanPng, 'base64');
+            fs.writeFileSync(path.join(variantDir, 'mockup.png'), buf);
+          }
+          if (input.laserSvgParams) {
+            if (input.laserSvgParams.pngBase64) {
+              const cleanBw = input.laserSvgParams.pngBase64.replace(/^data:image\/\w+;base64,/, '');
+              const bwBuf = Buffer.from(cleanBw, 'base64');
+              fs.writeFileSync(path.join(variantDir, 'laser-bw.png'), bwBuf);
+            }
+            if (tracedSvg !== null) {
+              fs.writeFileSync(path.join(variantDir, 'laser.svg'), tracedSvg, 'utf8');
+              hasSvgFile = true;
+            }
+          }
+          if (input.thumbnailDataUrl) {
+            storedThumbUrl = persistThumbnailFile(
+              variantDir,
+              input.thumbnailDataUrl,
+              `/api/orders/${encodeURIComponent(id)}/designs/${encodeURIComponent(initialDesignId)}/thumb`,
+            );
+          }
+        } else if (input.thumbnailDataUrl) {
+          storedThumbUrl = persistThumbnailFile(
+            dir,
+            input.thumbnailDataUrl,
+            `/api/orders/${encodeURIComponent(id)}/thumb`,
+          );
+        }
+
+        if (uniqueRawImages.length > 0) {
+          const rawDir = path.join(dir, '01_raw');
+          fs.mkdirSync(rawDir, { recursive: true });
+          const manifest: RawManifestEntry[] = [];
+          let idx = 0;
+          for (const rawImg of uniqueRawImages) {
+            const parsed = parseDataUrl(rawImg.dataUrl);
+            if (!parsed) continue;
+            idx += 1;
+            const roleSlug = rawImg.role === 'signature' ? 'signature' : rawImg.role === 'secondary' ? 'secondary' : 'main';
+            const labelSlug = rawImg.label ? sanitizeCustomerFilePart(rawImg.label).slice(0, 20) : '';
+            const fileName = `${filePrefix}_raw_${String(idx).padStart(2, '0')}_${roleSlug}${labelSlug && labelSlug !== roleSlug ? `_${labelSlug}` : ''}.${parsed.ext}`;
+            fs.writeFileSync(path.join(rawDir, fileName), parsed.buffer);
+            manifest.push({
+              fileName,
+              mimeType: parsed.mimeType,
+              role: roleSlug,
+              label: rawImg.label,
+            });
+          }
+          if (manifest.length > 0) {
+            fs.writeFileSync(path.join(rawDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+            rawFileCount = manifest.length;
+          }
+        }
+
+        if (hasDesignAssets) {
+          initialDesigns = [
+            {
+              id: initialDesignId,
+              label: 'แบบที่ 1',
+              copies: quantity,
+              woodShape,
+              styleType,
+              engravedText,
+              thumbnailDataUrl: storedThumbUrl,
+              hasDesignFile,
+              hasSvgFile,
+              rawFileCount,
+              updatedAt: now,
+            },
+          ];
+        }
+
+        const hasNfc = Boolean(input.hasNfc);
+        const { nfcLinks, nfcLinkSummary } = hasNfc
+          ? sanitizeNfcLinks(input.nfcLinks, input.nfcLink)
+          : { nfcLinks: [], nfcLinkSummary: '' };
+
+        const cfg = getConfig();
+        const hasSheetWebhook = Boolean(cfg.sheetWebhookUrl);
+
+        const order: OrderItem = {
+          id,
+          queueNo,
+          createdAt: now,
+          updatedAt: now,
+          source: input.source ?? 'admin',
+          productCategory: input.productCategory ?? 'keychain',
+          customerName,
+          contact: (input.contact || '').trim(),
           woodShape,
           styleType,
           engravedText,
-          thumbnailDataUrl: input.thumbnailDataUrl,
+          hasNfc,
+          nfcLink: nfcLinkSummary,
+          nfcLinks,
+          quantity,
+          unitPrice,
+          unitCost,
+          totalPrice,
+          totalCost,
+          profit,
+          paymentStatus: input.paymentStatus || 'unpaid',
+          status: input.status || 'pending',
+          notes: (input.notes || '').trim(),
+          deliveryMethod,
+          shippingFee,
+          shippingAddress,
+          orderGroup: input.orderGroup,
+          hasPaymentSlip,
+          thumbnailDataUrl: storedThumbUrl,
           hasDesignFile,
           hasSvgFile,
           rawFileCount,
-          updatedAt: now,
-        },
-      ];
+          ...(initialDesigns ? { designs: initialDesigns } : {}),
+          sheetSynced: false,
+          ...(hasSheetWebhook ? { syncPending: true } : {}),
+        };
+
+        const next = [order, ...orders];
+        writeOrdersFile(next);
+        writePerOrderMeta(order);
+
+        return { order, summary: computeOrderSummary(next), hasSheetWebhook };
+      } catch (err) {
+        try {
+          if (fs.existsSync(dir)) {
+            fs.rmSync(dir, { recursive: true, force: true });
+          }
+        } catch {
+          // ignore cleanup
+        }
+        throw err;
+      }
+    };
+
+    try {
+      return executeCreate();
+    } catch (err) {
+      if (isEnospcError(err)) {
+        const pruned = runAutoPruneUnlocked('enospc', true);
+        if (pruned && pruned.cleanedOrders > 0) {
+          try {
+            return executeCreate();
+          } catch (retryErr) {
+            throw new Error(formatStorageAwareError(retryErr, 'บันทึกออเดอร์ไม่สำเร็จ'));
+          }
+        }
+      }
+      throw new Error(formatStorageAwareError(err, 'บันทึกออเดอร์ไม่สำเร็จ'));
     }
+  });
+
+  if (created.hasSheetWebhook) {
+    enqueueOrderSync(created.order.id, true);
   }
 
-  const hasNfc = Boolean(input.hasNfc);
-  const { nfcLinks, nfcLinkSummary } = hasNfc
-    ? sanitizeNfcLinks(input.nfcLinks, input.nfcLink)
-    : { nfcLinks: [], nfcLinkSummary: '' };
-
-  const order: OrderItem = {
-    id,
-    queueNo,
-    createdAt: now,
-    updatedAt: now,
-    source: input.source ?? 'admin',
-    productCategory: input.productCategory ?? 'keychain',
-    customerName,
-    contact: (input.contact || '').trim(),
-    woodShape,
-    styleType,
-    engravedText,
-    hasNfc,
-    nfcLink: nfcLinkSummary,
-    nfcLinks,
-    quantity,
-    unitPrice,
-    unitCost,
-    totalPrice,
-    totalCost,
-    profit,
-    paymentStatus: input.paymentStatus || 'unpaid',
-    status: input.status || 'pending',
-    notes: (input.notes || '').trim(),
-    deliveryMethod,
-    shippingFee,
-    shippingAddress,
-    orderGroup: input.orderGroup,
-    hasPaymentSlip,
-    thumbnailDataUrl: input.thumbnailDataUrl,
-    hasDesignFile,
-    hasSvgFile,
-    rawFileCount,
-    ...(initialDesigns ? { designs: initialDesigns } : {}),
-    sheetSynced: false,
-  };
-
-  const cfg = getConfig();
-  if (cfg.sheetWebhookUrl) {
-    const syncRes = await postToGoogleSheet(cfg.sheetWebhookUrl, {
-      action: 'upsert',
-      order: toSheetRowObject(order, cfg.saveFilesToDrive),
-    });
-    order.sheetSynced = syncRes.ok;
-    if (!syncRes.ok) {
-      order.syncError = syncRes.message;
-    } else if (syncRes.data) {
-      if (typeof syncRes.data.driveFolderUrl === 'string' && syncRes.data.driveFolderUrl) {
-        order.driveFolderUrl = syncRes.data.driveFolderUrl;
-      }
-      if (typeof syncRes.data.rawFolderUrl === 'string' && syncRes.data.rawFolderUrl) {
-        order.driveRawFolderUrl = syncRes.data.rawFolderUrl;
-      }
-      if (typeof syncRes.data.mockupUrl === 'string' && syncRes.data.mockupUrl) {
-        order.driveMockupUrl = syncRes.data.mockupUrl;
-      }
-      if (typeof syncRes.data.svgUrl === 'string' && syncRes.data.svgUrl) {
-        order.driveSvgUrl = syncRes.data.svgUrl;
-      }
-    }
-  }
-
-  const next = [order, ...orders];
-  writeOrdersFile(next);
-  return { order, summary: computeOrderSummary(next) };
+  return { order: created.order, summary: created.summary };
 }
 
 export async function createOrdersBatch(
@@ -968,176 +1711,206 @@ function summarizeOrderDesigns(
     hasSvgFile: designs.some((d) => d.hasSvgFile),
     rawFileCount,
     designs,
+    filesCleanedAt: designs.some((d) => d.hasDesignFile || d.hasSvgFile) ? undefined : current.filesCleanedAt,
     updatedAt: now,
   };
-}
-
-async function syncUpdatedOrderToSheet(updated: OrderItem, includeDrivePayloads: boolean): Promise<void> {
-  const cfg = getConfig();
-  if (!cfg.sheetWebhookUrl) return;
-  const syncRes = await postToGoogleSheet(cfg.sheetWebhookUrl, {
-    action: 'upsert',
-    order: toSheetRowObject(updated, includeDrivePayloads && cfg.saveFilesToDrive),
-  });
-  updated.sheetSynced = syncRes.ok;
-  updated.syncError = syncRes.ok ? undefined : syncRes.message;
-  if (syncRes.ok && syncRes.data) {
-    if (typeof syncRes.data.driveFolderUrl === 'string' && syncRes.data.driveFolderUrl) {
-      updated.driveFolderUrl = syncRes.data.driveFolderUrl;
-    }
-    if (typeof syncRes.data.rawFolderUrl === 'string' && syncRes.data.rawFolderUrl) {
-      updated.driveRawFolderUrl = syncRes.data.rawFolderUrl;
-    }
-    if (typeof syncRes.data.mockupUrl === 'string' && syncRes.data.mockupUrl) {
-      updated.driveMockupUrl = syncRes.data.mockupUrl;
-    }
-    if (typeof syncRes.data.svgUrl === 'string' && syncRes.data.svgUrl) {
-      updated.driveSvgUrl = syncRes.data.svgUrl;
-    }
-  }
 }
 
 export async function saveOrderDesign(
   orderId: string,
   input: SaveOrderDesignInput,
 ): Promise<{ order: OrderItem; design: OrderDesignVariant; summary: OrderSummary }> {
-  const orders = readOrdersFile();
-  const idx = orders.findIndex((o) => o.id === orderId);
-  if (idx === -1) {
-    throw new Error('ไม่พบรายการออเดอร์นี้');
-  }
   if (!input?.designSnapshot) {
     throw new Error('ไม่พบข้อมูลแบบออกแบบสำหรับบันทึก');
   }
 
-  const current = orders[idx];
-  const now = new Date().toISOString();
-  const existingDesigns = ensureLegacyDesignMigrated(current);
-  const existingIndex = input.designId
-    ? existingDesigns.findIndex((d) => d.id === input.designId)
-    : -1;
+  const tracedSvg = input.laserSvgParams ? await tracePngToLightBurnSvg(input.laserSvgParams) : null;
 
-  const designId =
-    existingIndex !== -1
-      ? existingDesigns[existingIndex].id
-      : input.designId
-        ? safeDesignId(input.designId)
-        : `d-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
-
-  const dir = safeOrderDir(current.id);
-  const variantDir = safeOrderDesignDir(current.id, designId);
-  fs.mkdirSync(variantDir, { recursive: true });
-
-  const jsonStr = JSON.stringify(input.designSnapshot);
-  fs.writeFileSync(path.join(variantDir, 'design.json'), jsonStr, 'utf8');
-
-  if (input.mockupDataUrl) {
-    const cleanPng = input.mockupDataUrl.replace(/^data:image\/\w+;base64,/, '');
-    fs.writeFileSync(path.join(variantDir, 'mockup.png'), Buffer.from(cleanPng, 'base64'));
+  const dataRoot = getDataRootPath();
+  const preDisk = getDiskSpaceInfo(dataRoot);
+  const { softFreeBytes } = getAutoPruneThresholds();
+  if (preDisk && (preDisk.availableBytes < softFreeBytes || preDisk.usedPercent >= 90)) {
+    await runAutoPruneIfNeeded('low-disk');
   }
 
-  let hasSvgFile = existingIndex !== -1 ? existingDesigns[existingIndex].hasSvgFile : false;
-  if (input.laserSvgParams) {
-    if (input.laserSvgParams.pngBase64) {
-      const cleanBw = input.laserSvgParams.pngBase64.replace(/^data:image\/\w+;base64,/, '');
-      fs.writeFileSync(path.join(variantDir, 'laser-bw.png'), Buffer.from(cleanBw, 'base64'));
-    }
-    const svg = await tracePngToLightBurnSvg(input.laserSvgParams);
-    fs.writeFileSync(path.join(variantDir, 'laser.svg'), svg, 'utf8');
-    hasSvgFile = true;
-  }
-
-  let rawFileCount = current.rawFileCount || 0;
-  let variantRawCount = 0;
-  if (Array.isArray(input.rawImages) && input.rawImages.length > 0) {
-    const rawDir = path.join(dir, '01_raw');
-    fs.mkdirSync(rawDir, { recursive: true });
-    const manifestPath = path.join(rawDir, 'manifest.json');
-    let manifest: RawManifestEntry[] = [];
-    if (fs.existsSync(manifestPath)) {
-      try {
-        const parsedManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-        if (Array.isArray(parsedManifest)) manifest = parsedManifest as RawManifestEntry[];
-      } catch {
-        manifest = [];
+  const result = await ordersWriteQueue.runExclusive(() => {
+    const executeSaveDesign = () => {
+      const orders = readOrdersFile();
+      const idx = orders.findIndex((o) => o.id === orderId);
+      if (idx === -1) {
+        throw new Error('ไม่พบรายการออเดอร์นี้');
       }
-    }
 
-    const existingBufferSet = new Set<string>();
-    for (const entry of manifest) {
-      const p = path.join(rawDir, entry.fileName);
-      if (fs.existsSync(p)) {
-        existingBufferSet.add(fs.readFileSync(p).toString('base64'));
+      const current = orders[idx];
+      const now = new Date().toISOString();
+      const existingDesigns = ensureLegacyDesignMigrated(current);
+      const existingIndex = input.designId
+        ? existingDesigns.findIndex((d) => d.id === input.designId)
+        : -1;
+
+      const designId =
+        existingIndex !== -1
+          ? existingDesigns[existingIndex].id
+          : input.designId
+            ? safeDesignId(input.designId)
+            : `d-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+
+      const dir = safeOrderDir(current.id);
+      const variantDir = safeOrderDesignDir(current.id, designId);
+      fs.mkdirSync(variantDir, { recursive: true });
+
+      const jsonStr = JSON.stringify(input.designSnapshot);
+      fs.writeFileSync(path.join(variantDir, 'design.json'), jsonStr, 'utf8');
+
+      if (input.mockupDataUrl) {
+        const cleanPng = input.mockupDataUrl.replace(/^data:image\/\w+;base64,/, '');
+        fs.writeFileSync(path.join(variantDir, 'mockup.png'), Buffer.from(cleanPng, 'base64'));
       }
-    }
 
-    const filePrefix = `${current.queueNo}_${sanitizeCustomerFilePart(current.customerName)}`;
-    let nextSeq = manifest.length;
-    const seenInput = new Set<string>();
-    for (const rawImg of input.rawImages) {
-      if (!rawImg || typeof rawImg.dataUrl !== 'string' || !rawImg.dataUrl.startsWith('data:image/')) continue;
-      if (seenInput.has(rawImg.dataUrl)) continue;
-      seenInput.add(rawImg.dataUrl);
-      const parsed = parseDataUrl(rawImg.dataUrl);
-      if (!parsed) continue;
-      variantRawCount += 1;
-      const b64 = parsed.buffer.toString('base64');
-      if (existingBufferSet.has(b64)) continue;
-      existingBufferSet.add(b64);
-      nextSeq += 1;
-      const roleSlug = rawImg.role === 'signature' ? 'signature' : rawImg.role === 'secondary' ? 'secondary' : 'main';
-      const labelSlug = rawImg.label ? sanitizeCustomerFilePart(rawImg.label).slice(0, 20) : '';
-      const fileName = `${filePrefix}_raw_${String(nextSeq).padStart(2, '0')}_${roleSlug}${labelSlug && labelSlug !== roleSlug ? `_${labelSlug}` : ''}.${parsed.ext}`;
-      fs.writeFileSync(path.join(rawDir, fileName), parsed.buffer);
-      manifest.push({
-        fileName,
-        mimeType: parsed.mimeType,
-        role: roleSlug,
-        label: rawImg.label,
-      });
-    }
+      let hasSvgFile = existingIndex !== -1 ? existingDesigns[existingIndex].hasSvgFile : false;
+      if (input.laserSvgParams) {
+        if (input.laserSvgParams.pngBase64) {
+          const cleanBw = input.laserSvgParams.pngBase64.replace(/^data:image\/\w+;base64,/, '');
+          fs.writeFileSync(path.join(variantDir, 'laser-bw.png'), Buffer.from(cleanBw, 'base64'));
+        }
+        if (tracedSvg !== null) {
+          fs.writeFileSync(path.join(variantDir, 'laser.svg'), tracedSvg, 'utf8');
+          hasSvgFile = true;
+        }
+      }
 
-    if (manifest.length > 0) {
-      fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
-      rawFileCount = manifest.length;
+      let rawFileCount = current.rawFileCount || 0;
+      let variantRawCount = 0;
+      if (Array.isArray(input.rawImages) && input.rawImages.length > 0) {
+        const rawDir = path.join(dir, '01_raw');
+        fs.mkdirSync(rawDir, { recursive: true });
+        const manifestPath = path.join(rawDir, 'manifest.json');
+        let manifest: RawManifestEntry[] = [];
+        if (fs.existsSync(manifestPath)) {
+          try {
+            const parsedManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+            if (Array.isArray(parsedManifest)) manifest = parsedManifest as RawManifestEntry[];
+          } catch {
+            manifest = [];
+          }
+        }
+
+        const existingBufferSet = new Set<string>();
+        for (const entry of manifest) {
+          const p = path.join(rawDir, entry.fileName);
+          if (fs.existsSync(p)) {
+            existingBufferSet.add(fs.readFileSync(p).toString('base64'));
+          }
+        }
+
+        const filePrefix = `${current.queueNo}_${sanitizeCustomerFilePart(current.customerName)}`;
+        let nextSeq = manifest.length;
+        const seenInput = new Set<string>();
+        for (const rawImg of input.rawImages) {
+          if (!rawImg || typeof rawImg.dataUrl !== 'string' || !rawImg.dataUrl.startsWith('data:image/')) continue;
+          if (seenInput.has(rawImg.dataUrl)) continue;
+          seenInput.add(rawImg.dataUrl);
+          const parsed = parseDataUrl(rawImg.dataUrl);
+          if (!parsed) continue;
+          variantRawCount += 1;
+          const b64 = parsed.buffer.toString('base64');
+          if (existingBufferSet.has(b64)) continue;
+          existingBufferSet.add(b64);
+          nextSeq += 1;
+          const roleSlug = rawImg.role === 'signature' ? 'signature' : rawImg.role === 'secondary' ? 'secondary' : 'main';
+          const labelSlug = rawImg.label ? sanitizeCustomerFilePart(rawImg.label).slice(0, 20) : '';
+          const fileName = `${filePrefix}_raw_${String(nextSeq).padStart(2, '0')}_${roleSlug}${labelSlug && labelSlug !== roleSlug ? `_${labelSlug}` : ''}.${parsed.ext}`;
+          fs.writeFileSync(path.join(rawDir, fileName), parsed.buffer);
+          manifest.push({
+            fileName,
+            mimeType: parsed.mimeType,
+            role: roleSlug,
+            label: rawImg.label,
+          });
+        }
+
+        if (manifest.length > 0) {
+          fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+          rawFileCount = manifest.length;
+        }
+      }
+
+      const prevVariant = existingIndex !== -1 ? existingDesigns[existingIndex] : undefined;
+      const storedVariantThumb = input.thumbnailDataUrl
+        ? persistThumbnailFile(
+            variantDir,
+            input.thumbnailDataUrl,
+            `/api/orders/${encodeURIComponent(current.id)}/designs/${encodeURIComponent(designId)}/thumb`,
+          )
+        : prevVariant?.thumbnailDataUrl;
+
+      const savedVariant: OrderDesignVariant = {
+        id: designId,
+        label:
+          (input.label || '').trim() ||
+          prevVariant?.label ||
+          `แบบที่ ${existingDesigns.length + 1}`,
+        copies: Math.max(1, Math.round(Number(input.copies) || prevVariant?.copies || 1)),
+        woodShape: (input.woodShape || '').trim() || prevVariant?.woodShape || current.woodShape,
+        styleType: (input.styleType || '').trim() || prevVariant?.styleType || current.styleType,
+        engravedText:
+          input.engravedText !== undefined
+            ? input.engravedText.trim()
+            : prevVariant?.engravedText ?? '',
+        thumbnailDataUrl: storedVariantThumb,
+        hasDesignFile: true,
+        hasSvgFile,
+        rawFileCount: variantRawCount || prevVariant?.rawFileCount || 0,
+        updatedAt: now,
+      };
+
+      const nextDesigns = [...existingDesigns];
+      if (existingIndex !== -1) {
+        nextDesigns[existingIndex] = savedVariant;
+      } else {
+        nextDesigns.push(savedVariant);
+      }
+
+      const summarized = summarizeOrderDesigns(current, nextDesigns, rawFileCount, now);
+      rebuildOrderDesignMirrors(summarized, nextDesigns);
+
+      const cfg = getConfig();
+      const hasSheetWebhook = Boolean(cfg.sheetWebhookUrl);
+      const updated: OrderItem = {
+        ...summarized,
+        ...(hasSheetWebhook ? { sheetSynced: false, syncPending: true, syncError: undefined } : {}),
+      };
+
+      const next = [...orders];
+      next[idx] = updated;
+      writeOrdersFile(next);
+      writePerOrderMeta(updated);
+
+      return { order: updated, design: savedVariant, summary: computeOrderSummary(next), hasSheetWebhook };
+    };
+
+    try {
+      return executeSaveDesign();
+    } catch (err) {
+      if (isEnospcError(err)) {
+        const pruned = runAutoPruneUnlocked('enospc', true);
+        if (pruned && pruned.cleanedOrders > 0) {
+          try {
+            return executeSaveDesign();
+          } catch (retryErr) {
+            throw new Error(formatStorageAwareError(retryErr, 'บันทึกแบบลงออเดอร์ไม่สำเร็จ'));
+          }
+        }
+      }
+      throw new Error(formatStorageAwareError(err, 'บันทึกแบบลงออเดอร์ไม่สำเร็จ'));
     }
+  });
+
+  if (result.hasSheetWebhook) {
+    enqueueOrderSync(result.order.id, true);
   }
 
-  const prevVariant = existingIndex !== -1 ? existingDesigns[existingIndex] : undefined;
-  const savedVariant: OrderDesignVariant = {
-    id: designId,
-    label:
-      (input.label || '').trim() ||
-      prevVariant?.label ||
-      `แบบที่ ${existingDesigns.length + 1}`,
-    copies: Math.max(1, Math.round(Number(input.copies) || prevVariant?.copies || 1)),
-    woodShape: (input.woodShape || '').trim() || prevVariant?.woodShape || current.woodShape,
-    styleType: (input.styleType || '').trim() || prevVariant?.styleType || current.styleType,
-    engravedText:
-      input.engravedText !== undefined
-        ? input.engravedText.trim()
-        : prevVariant?.engravedText ?? '',
-    thumbnailDataUrl: input.thumbnailDataUrl ?? prevVariant?.thumbnailDataUrl,
-    hasDesignFile: true,
-    hasSvgFile,
-    rawFileCount: variantRawCount || prevVariant?.rawFileCount || 0,
-    updatedAt: now,
-  };
-
-  const nextDesigns = [...existingDesigns];
-  if (existingIndex !== -1) {
-    nextDesigns[existingIndex] = savedVariant;
-  } else {
-    nextDesigns.push(savedVariant);
-  }
-
-  rebuildOrderDesignMirrors(current, nextDesigns);
-  const updated = summarizeOrderDesigns(current, nextDesigns, rawFileCount, now);
-  await syncUpdatedOrderToSheet(updated, true);
-
-  orders[idx] = updated;
-  writeOrdersFile(orders);
-  return { order: updated, design: savedVariant, summary: computeOrderSummary(orders) };
+  return { order: result.order, design: result.design, summary: result.summary };
 }
 
 export async function updateOrderDesignMeta(
@@ -1145,209 +1918,255 @@ export async function updateOrderDesignMeta(
   designId: string,
   patch: { label?: string; copies?: number },
 ): Promise<{ order: OrderItem; design: OrderDesignVariant; summary: OrderSummary }> {
-  const orders = readOrdersFile();
-  const idx = orders.findIndex((o) => o.id === orderId);
-  if (idx === -1) {
-    throw new Error('ไม่พบรายการออเดอร์นี้');
-  }
-  const current = orders[idx];
-  const designs = ensureLegacyDesignMigrated(current);
-  const dIdx = designs.findIndex((d) => d.id === designId);
-  if (dIdx === -1) {
-    throw new Error('ไม่พบแบบออกแบบนี้ในออเดอร์');
+  const result = await ordersWriteQueue.runExclusive(() => {
+    const orders = readOrdersFile();
+    const idx = orders.findIndex((o) => o.id === orderId);
+    if (idx === -1) {
+      throw new Error('ไม่พบรายการออเดอร์นี้');
+    }
+    const current = orders[idx];
+    const designs = ensureLegacyDesignMigrated(current);
+    const dIdx = designs.findIndex((d) => d.id === designId);
+    if (dIdx === -1) {
+      throw new Error('ไม่พบแบบออกแบบนี้ในออเดอร์');
+    }
+
+    const now = new Date().toISOString();
+    const updatedVariant: OrderDesignVariant = {
+      ...designs[dIdx],
+      label: patch.label !== undefined ? patch.label.trim() || designs[dIdx].label : designs[dIdx].label,
+      copies:
+        patch.copies !== undefined
+          ? Math.max(1, Math.round(Number(patch.copies) || 1))
+          : designs[dIdx].copies,
+      updatedAt: now,
+    };
+    designs[dIdx] = updatedVariant;
+
+    const cfg = getConfig();
+    const hasSheetWebhook = Boolean(cfg.sheetWebhookUrl);
+
+    const updated: OrderItem = {
+      ...current,
+      designs,
+      updatedAt: now,
+      ...(hasSheetWebhook ? { sheetSynced: false, syncPending: true, syncError: undefined } : {}),
+    };
+    const next = [...orders];
+    next[idx] = updated;
+    writeOrdersFile(next);
+    writePerOrderMeta(updated);
+
+    return { order: updated, design: updatedVariant, summary: computeOrderSummary(next), hasSheetWebhook };
+  });
+
+  if (result.hasSheetWebhook) {
+    enqueueOrderSync(result.order.id, false);
   }
 
-  const now = new Date().toISOString();
-  const updatedVariant: OrderDesignVariant = {
-    ...designs[dIdx],
-    label: patch.label !== undefined ? patch.label.trim() || designs[dIdx].label : designs[dIdx].label,
-    copies:
-      patch.copies !== undefined
-        ? Math.max(1, Math.round(Number(patch.copies) || 1))
-        : designs[dIdx].copies,
-    updatedAt: now,
-  };
-  designs[dIdx] = updatedVariant;
-
-  const updated: OrderItem = {
-    ...current,
-    designs,
-    updatedAt: now,
-  };
-  await syncUpdatedOrderToSheet(updated, false);
-  orders[idx] = updated;
-  writeOrdersFile(orders);
-  return { order: updated, design: updatedVariant, summary: computeOrderSummary(orders) };
+  return { order: result.order, design: result.design, summary: result.summary };
 }
 
 export async function deleteOrderDesign(
   orderId: string,
   designId: string,
 ): Promise<{ order: OrderItem; summary: OrderSummary }> {
-  const orders = readOrdersFile();
-  const idx = orders.findIndex((o) => o.id === orderId);
-  if (idx === -1) {
-    throw new Error('ไม่พบรายการออเดอร์นี้');
+  const result = await ordersWriteQueue.runExclusive(() => {
+    const orders = readOrdersFile();
+    const idx = orders.findIndex((o) => o.id === orderId);
+    if (idx === -1) {
+      throw new Error('ไม่พบรายการออเดอร์นี้');
+    }
+
+    const current = orders[idx];
+    const designs = ensureLegacyDesignMigrated(current);
+    const targetIdx = designs.findIndex((d) => d.id === designId);
+    if (targetIdx === -1) {
+      throw new Error('ไม่พบแบบออกแบบนี้ในออเดอร์');
+    }
+
+    const vDir = safeOrderDesignDir(current.id, designId);
+    if (fs.existsSync(vDir)) {
+      fs.rmSync(vDir, { recursive: true, force: true });
+    }
+
+    const nextDesigns = designs.filter((d) => d.id !== designId);
+    const now = new Date().toISOString();
+    const summarized = summarizeOrderDesigns(current, nextDesigns, current.rawFileCount || 0, now);
+    if (nextDesigns.length === 0) {
+      summarized.thumbnailDataUrl = undefined;
+    }
+    rebuildOrderDesignMirrors(summarized, nextDesigns);
+
+    const cfg = getConfig();
+    const hasSheetWebhook = Boolean(cfg.sheetWebhookUrl);
+    const updated: OrderItem = {
+      ...summarized,
+      ...(hasSheetWebhook ? { sheetSynced: false, syncPending: true, syncError: undefined } : {}),
+    };
+
+    const next = [...orders];
+    next[idx] = updated;
+    writeOrdersFile(next);
+    writePerOrderMeta(updated);
+
+    return { order: updated, summary: computeOrderSummary(next), hasSheetWebhook };
+  });
+
+  if (result.hasSheetWebhook) {
+    enqueueOrderSync(result.order.id, true);
   }
 
-  const current = orders[idx];
-  const designs = ensureLegacyDesignMigrated(current);
-  const targetIdx = designs.findIndex((d) => d.id === designId);
-  if (targetIdx === -1) {
-    throw new Error('ไม่พบแบบออกแบบนี้ในออเดอร์');
-  }
-
-  const vDir = safeOrderDesignDir(current.id, designId);
-  if (fs.existsSync(vDir)) {
-    fs.rmSync(vDir, { recursive: true, force: true });
-  }
-
-  const nextDesigns = designs.filter((d) => d.id !== designId);
-  rebuildOrderDesignMirrors(current, nextDesigns);
-
-  const now = new Date().toISOString();
-  const updated = summarizeOrderDesigns(current, nextDesigns, current.rawFileCount || 0, now);
-  if (nextDesigns.length === 0) {
-    updated.thumbnailDataUrl = undefined;
-  }
-  await syncUpdatedOrderToSheet(updated, true);
-
-  orders[idx] = updated;
-  writeOrdersFile(orders);
-  return { order: updated, summary: computeOrderSummary(orders) };
+  return { order: result.order, summary: result.summary };
 }
 
 export async function updateOrder(
   id: string,
   patch: Partial<CreateOrderInput> & { status?: OrderStatus; paymentStatus?: PaymentStatus },
 ): Promise<{ order: OrderItem; summary: OrderSummary }> {
-  const orders = readOrdersFile();
-  const idx = orders.findIndex((o) => o.id === id);
-  if (idx === -1) {
-    throw new Error('ไม่พบรายการออเดอร์นี้');
-  }
-
-  const current = orders[idx];
-  const quantity =
-    patch.quantity !== undefined ? Math.max(1, Math.round(Number(patch.quantity) || 1)) : current.quantity;
-  const unitPrice =
-    patch.unitPrice !== undefined ? Math.max(0, Number(patch.unitPrice) || 0) : current.unitPrice;
-  const unitCost =
-    patch.unitCost !== undefined ? Math.max(0, Number(patch.unitCost) || 0) : current.unitCost;
-  const nextCustomerName =
-    patch.customerName !== undefined ? patch.customerName.trim() || current.customerName : current.customerName;
-  const nextDeliveryMethod: DeliveryMethod =
-    patch.deliveryMethod !== undefined
-      ? patch.deliveryMethod === 'shipping'
-        ? 'shipping'
-        : 'pickup'
-      : current.deliveryMethod === 'shipping'
-        ? 'shipping'
-        : 'pickup';
-  const nextShippingFee =
-    nextDeliveryMethod === 'shipping'
-      ? patch.shippingFee !== undefined
-        ? Math.max(0, Number(patch.shippingFee) || 0)
-        : current.shippingFee || 0
-      : 0;
-  const nextShippingAddress =
-    nextDeliveryMethod === 'shipping'
-      ? patch.shippingAddress !== undefined
-        ? patch.shippingAddress.trim()
-        : current.shippingAddress || ''
-      : '';
-  const totalPrice = Number((quantity * unitPrice + nextShippingFee).toFixed(2));
-  const totalCost = Number((quantity * unitCost).toFixed(2));
-
-  const nextHasNfc = patch.hasNfc !== undefined ? patch.hasNfc : current.hasNfc;
-  let nextNfcLink = current.nfcLink;
-  let nextNfcLinks = current.nfcLinks;
-  if (!nextHasNfc) {
-    nextNfcLink = '';
-    nextNfcLinks = [];
-  } else if (patch.nfcLinks !== undefined || patch.nfcLink !== undefined || patch.hasNfc !== undefined) {
-    const sanitized = sanitizeNfcLinks(
-      patch.nfcLinks !== undefined ? patch.nfcLinks : current.nfcLinks,
-      patch.nfcLink !== undefined ? patch.nfcLink : current.nfcLink,
-    );
-    nextNfcLinks = sanitized.nfcLinks;
-    nextNfcLink = sanitized.nfcLinkSummary;
-  }
-
-  let nextHasPaymentSlip = Boolean(current.hasPaymentSlip);
-  if (patch.paymentSlipDataUrl) {
-    const parsedSlip = parseDataUrl(patch.paymentSlipDataUrl);
-    if (!parsedSlip) {
-      throw new Error('รูปแบบไฟล์สลิปโอนเงินไม่ถูกต้อง');
+  const result = await ordersWriteQueue.runExclusive(() => {
+    const orders = readOrdersFile();
+    const idx = orders.findIndex((o) => o.id === id);
+    if (idx === -1) {
+      throw new Error('ไม่พบรายการออเดอร์นี้');
     }
-    const dir = safeOrderDir(id);
-    const customDir = path.join(dir, '02_custom');
-    fs.mkdirSync(customDir, { recursive: true });
-    for (const ext of ['png', 'jpg', 'webp']) {
-      const oldRootSlip = path.join(dir, `payment-slip.${ext}`);
-      if (fs.existsSync(oldRootSlip)) fs.unlinkSync(oldRootSlip);
+
+    const current = orders[idx];
+    const quantity =
+      patch.quantity !== undefined ? Math.max(1, Math.round(Number(patch.quantity) || 1)) : current.quantity;
+    const unitPrice =
+      patch.unitPrice !== undefined ? Math.max(0, Number(patch.unitPrice) || 0) : current.unitPrice;
+    const unitCost =
+      patch.unitCost !== undefined ? Math.max(0, Number(patch.unitCost) || 0) : current.unitCost;
+    const nextCustomerName =
+      patch.customerName !== undefined ? patch.customerName.trim() || current.customerName : current.customerName;
+    const nextDeliveryMethod: DeliveryMethod =
+      patch.deliveryMethod !== undefined
+        ? patch.deliveryMethod === 'shipping'
+          ? 'shipping'
+          : 'pickup'
+        : current.deliveryMethod === 'shipping'
+          ? 'shipping'
+          : 'pickup';
+    const nextShippingFee =
+      nextDeliveryMethod === 'shipping'
+        ? patch.shippingFee !== undefined
+          ? Math.max(0, Number(patch.shippingFee) || 0)
+          : current.shippingFee || 0
+        : 0;
+    const nextShippingAddress =
+      nextDeliveryMethod === 'shipping'
+        ? patch.shippingAddress !== undefined
+          ? patch.shippingAddress.trim()
+          : current.shippingAddress || ''
+        : '';
+    const totalPrice = Number((quantity * unitPrice + nextShippingFee).toFixed(2));
+    const totalCost = Number((quantity * unitCost).toFixed(2));
+
+    const nextHasNfc = patch.hasNfc !== undefined ? patch.hasNfc : current.hasNfc;
+    let nextNfcLink = current.nfcLink;
+    let nextNfcLinks = current.nfcLinks;
+    if (!nextHasNfc) {
+      nextNfcLink = '';
+      nextNfcLinks = [];
+    } else if (patch.nfcLinks !== undefined || patch.nfcLink !== undefined || patch.hasNfc !== undefined) {
+      const sanitized = sanitizeNfcLinks(
+        patch.nfcLinks !== undefined ? patch.nfcLinks : current.nfcLinks,
+        patch.nfcLink !== undefined ? patch.nfcLink : current.nfcLink,
+      );
+      nextNfcLinks = sanitized.nfcLinks;
+      nextNfcLink = sanitized.nfcLinkSummary;
     }
-    const filePrefix = `${current.queueNo}_${sanitizeCustomerFilePart(nextCustomerName)}`;
-    fs.writeFileSync(path.join(dir, `payment-slip.${parsedSlip.ext}`), parsedSlip.buffer);
-    fs.writeFileSync(path.join(customDir, `${filePrefix}_payment_slip.${parsedSlip.ext}`), parsedSlip.buffer);
-    nextHasPaymentSlip = true;
+
+    let nextHasPaymentSlip = Boolean(current.hasPaymentSlip);
+    let slipAdded = false;
+    if (patch.paymentSlipDataUrl) {
+      const parsedSlip = parseDataUrl(patch.paymentSlipDataUrl);
+      if (!parsedSlip) {
+        throw new Error('รูปแบบไฟล์สลิปโอนเงินไม่ถูกต้อง');
+      }
+      const dir = safeOrderDir(id);
+      fs.mkdirSync(dir, { recursive: true });
+      for (const ext of ['png', 'jpg', 'webp']) {
+        removeIfExists(path.join(dir, `payment-slip.${ext}`));
+      }
+      const customDir = path.join(dir, '02_custom');
+      if (fs.existsSync(customDir)) {
+        for (const f of fs.readdirSync(customDir)) {
+          if (f.includes('_payment_slip.')) {
+            removeIfExists(path.join(customDir, f));
+          }
+        }
+      }
+      fs.writeFileSync(path.join(dir, `payment-slip.${parsedSlip.ext}`), parsedSlip.buffer);
+      nextHasPaymentSlip = true;
+      slipAdded = true;
+    }
+
+    const cfg = getConfig();
+    const hasSheetWebhook = Boolean(cfg.sheetWebhookUrl);
+
+    const updated: OrderItem = {
+      ...current,
+      customerName: nextCustomerName,
+      contact: patch.contact !== undefined ? patch.contact.trim() : current.contact,
+      woodShape: patch.woodShape !== undefined ? patch.woodShape.trim() : current.woodShape,
+      styleType: patch.styleType !== undefined ? patch.styleType.trim() : current.styleType,
+      engravedText: patch.engravedText !== undefined ? patch.engravedText.trim() : current.engravedText,
+      hasNfc: nextHasNfc,
+      nfcLink: nextNfcLink,
+      nfcLinks: nextNfcLinks,
+      quantity,
+      unitPrice,
+      unitCost,
+      totalPrice,
+      totalCost,
+      profit: Number((quantity * unitPrice - totalCost).toFixed(2)),
+      paymentStatus: patch.paymentStatus ?? current.paymentStatus,
+      status: patch.status ?? current.status,
+      notes: patch.notes !== undefined ? patch.notes.trim() : current.notes,
+      deliveryMethod: nextDeliveryMethod,
+      shippingFee: nextShippingFee,
+      shippingAddress: nextShippingAddress,
+      hasPaymentSlip: nextHasPaymentSlip,
+      updatedAt: new Date().toISOString(),
+      ...(hasSheetWebhook ? { sheetSynced: false, syncPending: true, syncError: undefined } : {}),
+    };
+
+    const next = [...orders];
+    next[idx] = updated;
+    writeOrdersFile(next);
+    writePerOrderMeta(updated);
+
+    return { order: updated, summary: computeOrderSummary(next), hasSheetWebhook, slipAdded };
+  });
+
+  if (result.hasSheetWebhook) {
+    enqueueOrderSync(result.order.id, result.slipAdded);
   }
 
-  const updated: OrderItem = {
-    ...current,
-    customerName: nextCustomerName,
-    contact: patch.contact !== undefined ? patch.contact.trim() : current.contact,
-    woodShape: patch.woodShape !== undefined ? patch.woodShape.trim() : current.woodShape,
-    styleType: patch.styleType !== undefined ? patch.styleType.trim() : current.styleType,
-    engravedText: patch.engravedText !== undefined ? patch.engravedText.trim() : current.engravedText,
-    hasNfc: nextHasNfc,
-    nfcLink: nextNfcLink,
-    nfcLinks: nextNfcLinks,
-    quantity,
-    unitPrice,
-    unitCost,
-    totalPrice,
-    totalCost,
-    profit: Number((quantity * unitPrice - totalCost).toFixed(2)),
-    paymentStatus: patch.paymentStatus ?? current.paymentStatus,
-    status: patch.status ?? current.status,
-    notes: patch.notes !== undefined ? patch.notes.trim() : current.notes,
-    deliveryMethod: nextDeliveryMethod,
-    shippingFee: nextShippingFee,
-    shippingAddress: nextShippingAddress,
-    hasPaymentSlip: nextHasPaymentSlip,
-    updatedAt: new Date().toISOString(),
-  };
-
-  const cfg = getConfig();
-  if (cfg.sheetWebhookUrl) {
-    const syncRes = await postToGoogleSheet(cfg.sheetWebhookUrl, {
-      action: 'upsert',
-      order: toSheetRowObject(updated, false),
-    });
-    updated.sheetSynced = syncRes.ok;
-    updated.syncError = syncRes.ok ? undefined : syncRes.message;
-  }
-
-  orders[idx] = updated;
-  writeOrdersFile(orders);
-  return { order: updated, summary: computeOrderSummary(orders) };
+  return { order: result.order, summary: result.summary };
 }
 
 export async function deleteOrder(id: string): Promise<{ orders: OrderItem[]; summary: OrderSummary }> {
-  const orders = readOrdersFile();
-  const target = orders.find((o) => o.id === id);
-  const next = orders.filter((o) => o.id !== id);
-  writeOrdersFile(next);
+  const { target, orders, summary } = await ordersWriteQueue.runExclusive(() => {
+    const currentOrders = readOrdersFile();
+    const found = currentOrders.find((o) => o.id === id);
+    const next = currentOrders.filter((o) => o.id !== id);
+    writeOrdersFile(next);
+    syncQueue.delete(id);
 
-  try {
-    const dir = safeOrderDir(id);
-    if (fs.existsSync(dir)) {
-      fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      const dir = safeOrderDir(id);
+      if (fs.existsSync(dir)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore cleanup error
     }
-  } catch {
-    // ignore cleanup error
-  }
+
+    return { target: found, orders: next, summary: computeOrderSummary(next) };
+  });
 
   const cfg = getConfig();
   if (target && cfg.sheetWebhookUrl) {
@@ -1357,7 +2176,7 @@ export async function deleteOrder(id: string): Promise<{ orders: OrderItem[]; su
     });
   }
 
-  return { orders: next, summary: computeOrderSummary(next) };
+  return { orders, summary };
 }
 
 export async function syncAllOrdersToSheet(): Promise<{
@@ -1370,40 +2189,147 @@ export async function syncAllOrdersToSheet(): Promise<{
   if (!cfg.sheetWebhookUrl) {
     throw new Error('ยังไม่ได้ตั้งค่า Google Apps Script Web App URL');
   }
-  const orders = readOrdersFile();
-  const rows = [...orders].reverse().map((o) => toSheetRowObject(o, cfg.saveFilesToDrive));
-  const res = await postToGoogleSheet(cfg.sheetWebhookUrl, {
-    action: 'syncAll',
-    orders: rows,
-  });
 
-  if (!res.ok) {
-    throw new Error(res.message || 'ซิงค์ไปยัง Google Sheets ไม่สำเร็จ');
+  const ordersSnapshot = readOrdersFile();
+  if (ordersSnapshot.length === 0) {
+    return {
+      ok: true,
+      count: 0,
+      message: 'ยังไม่มีรายการออเดอร์สำหรับซิงค์',
+      orders: [],
+    };
   }
 
-  const resultsMap = (res.data?.results && typeof res.data.results === 'object' ? res.data.results : {}) as Record<
-    string,
-    { driveFolderUrl?: string; rawFolderUrl?: string; mockupUrl?: string; svgUrl?: string }
-  >;
+  // Always send sequentially via upsert when Drive files are enabled or > 5 orders
+  // so Google Apps Script does not exceed POST size or execution timeout limits.
+  if (!cfg.saveFilesToDrive && ordersSnapshot.length <= 5) {
+    const rows = [...ordersSnapshot].reverse().map((o) => toSheetRowObject(o, false));
+    const res = await postToGoogleSheet(cfg.sheetWebhookUrl, {
+      action: 'syncAll',
+      orders: rows,
+    });
+    if (!res.ok) {
+      throw new Error(res.message || 'ซิงค์ไปยัง Google Sheets ไม่สำเร็จ');
+    }
 
-  const next = orders.map((o) => {
-    const a = resultsMap[o.queueNo];
+    const resultsMap = (res.data?.results && typeof res.data.results === 'object' ? res.data.results : {}) as Record<
+      string,
+      { driveFolderUrl?: string; rawFolderUrl?: string; mockupUrl?: string; svgUrl?: string; driveError?: string }
+    >;
+
+    const updatedOrders = await ordersWriteQueue.runExclusive(() => {
+      const latest = readOrdersFile();
+      const next = latest.map((o) => {
+        const a = resultsMap[o.queueNo];
+        const driveError = a?.driveError ? String(a.driveError).trim() : '';
+        const updated: OrderItem = {
+          ...o,
+          sheetSynced: true,
+          syncPending: false,
+          syncError: driveError ? `ซิงค์ชีตแล้ว แต่ Google Drive มีปัญหา: ${driveError}` : undefined,
+          ...(a?.driveFolderUrl ? { driveFolderUrl: a.driveFolderUrl } : {}),
+          ...(a?.rawFolderUrl ? { driveRawFolderUrl: a.rawFolderUrl } : {}),
+          ...(a?.mockupUrl ? { driveMockupUrl: a.mockupUrl } : {}),
+          ...(a?.svgUrl ? { driveSvgUrl: a.svgUrl } : {}),
+        };
+        writePerOrderMeta(updated);
+        return updated;
+      });
+      writeOrdersFile(next);
+      return next;
+    });
+
     return {
-      ...o,
-      sheetSynced: true,
-      syncError: undefined,
-      ...(a?.driveFolderUrl ? { driveFolderUrl: a.driveFolderUrl } : {}),
-      ...(a?.rawFolderUrl ? { driveRawFolderUrl: a.rawFolderUrl } : {}),
-      ...(a?.mockupUrl ? { driveMockupUrl: a.mockupUrl } : {}),
-      ...(a?.svgUrl ? { driveSvgUrl: a.svgUrl } : {}),
+      ok: true,
+      count: updatedOrders.length,
+      message: `ซิงค์ออเดอร์ทั้งหมด ${updatedOrders.length} รายการลง Google Sheets เรียบร้อย`,
+      orders: updatedOrders,
     };
+  }
+
+  const chronological = [...ordersSnapshot].reverse();
+  const patchMap = new Map<string, Partial<OrderItem>>();
+  let syncedCount = 0;
+  let driveWarningCount = 0;
+  let failCount = 0;
+  let firstError = '';
+
+  for (const order of chronological) {
+    const res = await postToGoogleSheet(cfg.sheetWebhookUrl, {
+      action: 'upsert',
+      order: toSheetRowObject(order, cfg.saveFilesToDrive),
+    });
+
+    if (res.ok) {
+      syncedCount += 1;
+      syncQueue.delete(order.id);
+      const driveError =
+        typeof res.data?.driveError === 'string' && res.data.driveError.trim()
+          ? res.data.driveError.trim()
+          : '';
+      if (driveError) {
+        driveWarningCount += 1;
+        if (!firstError) firstError = driveError;
+      }
+      patchMap.set(order.id, {
+        sheetSynced: true,
+        syncPending: false,
+        syncError: driveError ? `ซิงค์ชีตแล้ว แต่ Google Drive มีปัญหา: ${driveError}` : undefined,
+        ...(typeof res.data?.driveFolderUrl === 'string' && res.data.driveFolderUrl
+          ? { driveFolderUrl: res.data.driveFolderUrl }
+          : {}),
+        ...(typeof res.data?.rawFolderUrl === 'string' && res.data.rawFolderUrl
+          ? { driveRawFolderUrl: res.data.rawFolderUrl }
+          : {}),
+        ...(typeof res.data?.mockupUrl === 'string' && res.data.mockupUrl
+          ? { driveMockupUrl: res.data.mockupUrl }
+          : {}),
+        ...(typeof res.data?.svgUrl === 'string' && res.data.svgUrl
+          ? { driveSvgUrl: res.data.svgUrl }
+          : {}),
+      });
+    } else {
+      failCount += 1;
+      if (!firstError && res.message) firstError = res.message;
+      patchMap.set(order.id, {
+        sheetSynced: false,
+        syncPending: false,
+        syncError: res.message || 'ซิงค์ไม่สำเร็จ',
+      });
+    }
+  }
+
+  const finalOrders = await ordersWriteQueue.runExclusive(() => {
+    const latest = readOrdersFile();
+    const next = latest.map((o) => {
+      const p = patchMap.get(o.id);
+      if (!p) return o;
+      const updated = { ...o, ...p };
+      writePerOrderMeta(updated);
+      return updated;
+    });
+    writeOrdersFile(next);
+    return next;
   });
-  writeOrdersFile(next);
+
+  if (syncedCount === 0 && failCount > 0) {
+    throw new Error(firstError || 'ซิงค์ไปยัง Google Sheets ไม่สำเร็จ');
+  }
+
+  let message = `ซิงค์ออเดอร์ ${syncedCount}/${chronological.length} รายการลง Google Sheets เรียบร้อย`;
+  if (cfg.saveFilesToDrive && driveWarningCount === 0 && failCount === 0) {
+    message += ' (อัปโหลดไฟล์เข้า Google Drive ครบแล้ว)';
+  } else if (driveWarningCount > 0) {
+    message += ` — แต่ Google Drive มีปัญหา ${driveWarningCount} รายการ (${firstError})`;
+  } else if (failCount > 0) {
+    message += ` — ไม่สำเร็จ ${failCount} รายการ (${firstError})`;
+  }
+
   return {
     ok: true,
-    count: next.length,
-    message: `ซิงค์ออเดอร์ทั้งหมด ${next.length} รายการลง Google Sheets เรียบร้อย`,
-    orders: next,
+    count: syncedCount,
+    message,
+    orders: finalOrders,
   };
 }
 
@@ -1476,9 +2402,65 @@ export async function testSheetWebhook(customUrl?: string): Promise<{ ok: boolea
   if (!res.ok) {
     throw new Error(res.message || 'เชื่อมต่อ Google Sheets ไม่สำเร็จ');
   }
+  const versionNote =
+    typeof res.data?.scriptVersion === 'number' && res.data.scriptVersion >= 2
+      ? ''
+      : ' (แนะนำอัปเดตโค้ด Apps Script เป็นเวอร์ชันล่าสุดเพื่อให้แจ้ง error ของ Drive ชัดเจน)';
   return {
     ok: true,
-    message: 'เชื่อมต่อ Google Sheets สำเร็จ! (สร้างหัวตารางอัตโนมัติในชีต "Orders" เรียบร้อย)',
+    message: `เชื่อมต่อ Google Sheets สำเร็จ! (สร้างหัวตารางอัตโนมัติในชีต "Orders" เรียบร้อย)${versionNote}`,
+  };
+}
+
+export async function testDriveUpload(
+  customWebhookUrl?: string,
+  customFolderId?: string,
+  customFolderName?: string,
+): Promise<{ ok: boolean; message: string; folderName?: string; folderUrl?: string; error?: string }> {
+  const cfg = getConfig();
+  const url = (customWebhookUrl || cfg.sheetWebhookUrl || '').trim();
+  if (!url) {
+    return {
+      ok: false,
+      message: 'ยังไม่ได้ใส่ลิงก์ Google Apps Script Web App URL (ระบบอัปโหลดเข้า Drive ทำงานผ่าน Apps Script)',
+      error: 'ยังไม่ได้ใส่ลิงก์ Google Apps Script Web App URL',
+    };
+  }
+
+  const folderId = (customFolderId ?? cfg.driveRootFolderId ?? '').trim();
+  const folderName = (customFolderName ?? cfg.driveRootFolderName ?? 'WoodLaser-Orders').trim() || 'WoodLaser-Orders';
+
+  const res = await postToGoogleSheet(url, {
+    action: 'testDrive',
+    driveRootFolderId: folderId,
+    driveRootFolderName: folderName,
+  });
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      message: res.message || 'ทดสอบอัปโหลดไฟล์ขึ้น Google Drive ไม่สำเร็จ',
+      error: res.message || 'ทดสอบอัปโหลดไฟล์ขึ้น Google Drive ไม่สำเร็จ',
+    };
+  }
+
+  if (typeof res.data?.folderUrl !== 'string' || !res.data.folderUrl) {
+    return {
+      ok: false,
+      message:
+        'โค้ด Google Apps Script ยังเป็นเวอร์ชันเก่า (ยังไม่รองรับคำสั่ง testDrive) กรุณาคัดลอกโค้ดใหม่จากหน้า "ลิงก์ Google Sheets" แล้ว Deploy New version',
+      error: 'Apps Script เวอร์ชันเก่า',
+    };
+  }
+
+  return {
+    ok: true,
+    message:
+      typeof res.data.message === 'string' && res.data.message
+        ? res.data.message
+        : `ทดสอบสร้างไฟล์ใน Google Drive โฟลเดอร์ "${res.data.folderName || folderName}" สำเร็จ!`,
+    folderName: typeof res.data.folderName === 'string' ? res.data.folderName : folderName,
+    folderUrl: res.data.folderUrl,
   };
 }
 
@@ -1510,6 +2492,9 @@ export function ordersToCsv(): string {
     'ชำระเงิน',
     'สถานะ',
     'หมายเหตุ',
+    'วิธีรับสินค้า',
+    'ค่าส่ง',
+    'ที่อยู่จัดส่ง',
   ];
 
   const lines = [headers.map(csvCell).join(',')];
@@ -1534,6 +2519,9 @@ export function ordersToCsv(): string {
         row.paymentStatus,
         row.status,
         row.notes,
+        row.deliveryMethod,
+        row.shippingFee,
+        row.shippingAddress,
       ]
         .map(csvCell)
         .join(','),
@@ -1563,13 +2551,16 @@ export function listLocalCustomFilesForJig(): LocalJigFileEntry[] {
       const dir = safeOrderDir(order.id);
       if (!fs.existsSync(dir)) continue;
 
-      if (Array.isArray(order.designs) && order.designs.length > 1) {
+      if (Array.isArray(order.designs) && order.designs.length > 0) {
         const prefixBase = `${order.queueNo}_${sanitizeCustomerFilePart(order.customerName)}`;
+        const multi = order.designs.length > 1;
+        let foundAnyVariantFile = false;
         for (let i = 0; i < order.designs.length; i++) {
           const d = order.designs[i];
           const vDir = safeOrderDesignDir(order.id, d.id);
-          const dTag = `d${String(i + 1).padStart(2, '0')}`;
+          const tag = multi ? `_${`d${String(i + 1).padStart(2, '0')}`}` : '';
           if (fs.existsSync(path.join(vDir, 'laser-bw.png'))) {
+            foundAnyVariantFile = true;
             entries.push({
               orderId: order.id,
               queueNo: order.queueNo,
@@ -1577,12 +2568,13 @@ export function listLocalCustomFilesForJig(): LocalJigFileEntry[] {
               woodShape: d.woodShape || order.woodShape,
               designId: d.id,
               designLabel: d.label,
-              fileName: `${prefixBase}_${dTag}_custom_laser_bw.png`,
+              fileName: `${prefixBase}${tag}_custom_laser_bw.png`,
               kind: 'laser-bw',
               localUrl: `/api/orders/${encodeURIComponent(order.id)}/designs/${encodeURIComponent(d.id)}/laser-bw`,
             });
           }
           if (fs.existsSync(path.join(vDir, 'mockup.png'))) {
+            foundAnyVariantFile = true;
             entries.push({
               orderId: order.id,
               queueNo: order.queueNo,
@@ -1590,13 +2582,13 @@ export function listLocalCustomFilesForJig(): LocalJigFileEntry[] {
               woodShape: d.woodShape || order.woodShape,
               designId: d.id,
               designLabel: d.label,
-              fileName: `${prefixBase}_${dTag}_custom_preview.png`,
+              fileName: `${prefixBase}${tag}_custom_preview.png`,
               kind: 'preview',
               localUrl: `/api/orders/${encodeURIComponent(order.id)}/designs/${encodeURIComponent(d.id)}/mockup`,
             });
           }
         }
-        continue;
+        if (foundAnyVariantFile) continue;
       }
 
       const customDir = path.join(dir, '02_custom');
@@ -1740,5 +2732,522 @@ export async function fetchDriveFileDataUrl(
     dataUrl: `data:${mimeType};base64,${buf.toString('base64')}`,
     mimeType,
     fileName: `${fileId}.png`,
+  };
+}
+
+const HEAVY_VARIANT_FILES = ['design.json', 'mockup.png', 'laser-bw.png', 'laser.svg'];
+const HEAVY_ROOT_FILES = [
+  'design.json',
+  'mockup.png',
+  'laser-bw.png',
+  'laser.svg',
+  'payment-slip.png',
+  'payment-slip.jpg',
+  'payment-slip.webp',
+];
+
+function collectCleanableTargetsForOrder(order: OrderItem): { files: string[]; dirs: string[]; totalBytes: number } {
+  const files: string[] = [];
+  const dirs: string[] = [];
+  let totalBytes = 0;
+
+  try {
+    const dir = safeOrderDir(order.id);
+    if (!fs.existsSync(dir)) return { files, dirs, totalBytes };
+
+    for (const fName of HEAVY_ROOT_FILES) {
+      const p = path.join(dir, fName);
+      if (fs.existsSync(p)) {
+        try {
+          totalBytes += fs.statSync(p).size;
+          files.push(p);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    for (const sub of ['01_raw', '02_custom']) {
+      const subDir = path.join(dir, sub);
+      if (fs.existsSync(subDir)) {
+        totalBytes += computeDirectorySizeBytes(subDir);
+        dirs.push(subDir);
+      }
+    }
+
+    for (const { dir: vDir } of getOrderedDesignDirs(order)) {
+      if (!fs.existsSync(vDir)) continue;
+      for (const fName of HEAVY_VARIANT_FILES) {
+        const p = path.join(vDir, fName);
+        if (fs.existsSync(p)) {
+          try {
+            totalBytes += fs.statSync(p).size;
+            files.push(p);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore invalid dir
+  }
+
+  return { files, dirs, totalBytes };
+}
+
+function isOrderCleanable(order: OrderItem, options?: CleanupOrderFilesOptions): boolean {
+  if (order.status !== 'done' && order.status !== 'cancelled') return false;
+  if (options?.onlySynced && !order.sheetSynced) return false;
+  if (options?.minAgeDays && options.minAgeDays > 0) {
+    const refTs = Date.parse(order.updatedAt || order.createdAt || '');
+    const cutoff = Date.now() - options.minAgeDays * 86_400_000;
+    if (!Number.isFinite(refTs) || refTs > cutoff) return false;
+  }
+  return true;
+}
+
+function getDataRootPath(): string {
+  return getDataDir() ? path.resolve(getDataDir()!) : path.resolve(process.cwd(), 'server');
+}
+
+function getAutoPruneThresholds() {
+  const parseMb = (raw: string | undefined, fallbackMb: number): number => {
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : fallbackMb;
+  };
+  const softFreeMb = parseMb(process.env.AUTO_PRUNE_SOFT_FREE_MB, 1536);
+  const targetFreeMb = Math.max(softFreeMb, parseMb(process.env.AUTO_PRUNE_TARGET_FREE_MB, 2048));
+  const criticalFreeMb = Math.min(softFreeMb, parseMb(process.env.AUTO_PRUNE_CRITICAL_FREE_MB, 512));
+  return {
+    softFreeBytes: softFreeMb * 1024 * 1024,
+    targetFreeBytes: targetFreeMb * 1024 * 1024,
+    criticalFreeBytes: criticalFreeMb * 1024 * 1024,
+  };
+}
+
+function pruneSingleOrderFilesInPlace(order: OrderItem, now: string): { updated: OrderItem; freedBytes: number } {
+  const targets = collectCleanableTargetsForOrder(order);
+  if (targets.totalBytes <= 0 && targets.files.length === 0 && targets.dirs.length === 0) {
+    return { updated: order, freedBytes: 0 };
+  }
+
+  for (const f of targets.files) {
+    try {
+      fs.rmSync(f, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+  for (const d of targets.dirs) {
+    try {
+      fs.rmSync(d, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+
+  const updatedDesigns = Array.isArray(order.designs)
+    ? order.designs.map((v) => ({
+        ...v,
+        hasDesignFile: false,
+        hasSvgFile: false,
+        rawFileCount: 0,
+      }))
+    : undefined;
+
+  const updated: OrderItem = {
+    ...order,
+    hasDesignFile: false,
+    hasSvgFile: false,
+    hasPaymentSlip: false,
+    rawFileCount: 0,
+    ...(updatedDesigns ? { designs: updatedDesigns } : {}),
+    filesCleanedAt: now,
+  };
+  writePerOrderMeta(updated);
+  return { updated, freedBytes: targets.totalBytes };
+}
+
+function runAutoPruneUnlocked(
+  reason: 'low-disk' | 'critical-disk' | 'enospc',
+  forceCritical = false,
+): AutoPruneEvent | null {
+  const disk = getDiskSpaceInfo(getDataRootPath());
+  const { softFreeBytes, targetFreeBytes, criticalFreeBytes } = getAutoPruneThresholds();
+  const isCritical =
+    forceCritical || (disk !== null && (disk.availableBytes < criticalFreeBytes || disk.usedPercent >= 95));
+  const isLow =
+    isCritical || (disk !== null && (disk.availableBytes < softFreeBytes || disk.usedPercent >= 90));
+
+  if (!isLow) return null;
+
+  const currentOrders = readOrdersFile();
+  const now = new Date().toISOString();
+  const candidates = currentOrders
+    .filter((o) => o.status === 'done' || o.status === 'cancelled')
+    .sort((a, b) =>
+      String(a.createdAt || a.updatedAt || '').localeCompare(String(b.createdAt || b.updatedAt || '')),
+    );
+
+  const updatedById = new Map<string, OrderItem>();
+  let availablePlusFreed = disk ? disk.availableBytes : 0;
+  let totalCleaned = 0;
+  let totalFreed = 0;
+  let tier2Count = 0;
+
+  // Tier 1: oldest completed orders already safely synced to Google Sheets & Drive
+  for (const order of candidates) {
+    if (!forceCritical && availablePlusFreed >= targetFreeBytes) break;
+    if (!(order.sheetSynced && Boolean(order.driveFolderUrl))) continue;
+    const { updated, freedBytes } = pruneSingleOrderFilesInPlace(order, now);
+    if (freedBytes > 0) {
+      updatedById.set(order.id, updated);
+      totalCleaned += 1;
+      totalFreed += freedBytes;
+      availablePlusFreed += freedBytes;
+    }
+  }
+
+  // Tier 2: only in critical low-disk or ENOSPC, clean remaining completed/cancelled orders
+  if (isCritical && (forceCritical || availablePlusFreed < targetFreeBytes)) {
+    for (const order of candidates) {
+      if (!forceCritical && availablePlusFreed >= targetFreeBytes) break;
+      if (updatedById.has(order.id)) continue;
+      const { updated, freedBytes } = pruneSingleOrderFilesInPlace(order, now);
+      if (freedBytes > 0) {
+        updatedById.set(order.id, updated);
+        totalCleaned += 1;
+        tier2Count += 1;
+        totalFreed += freedBytes;
+        availablePlusFreed += freedBytes;
+      }
+    }
+  }
+
+  if (totalCleaned === 0) return null;
+
+  const nextOrders = currentOrders.map((o) => updatedById.get(o.id) ?? o);
+  writeOrdersFile(nextOrders);
+
+  const event: AutoPruneEvent = {
+    at: now,
+    reason: isCritical && reason === 'low-disk' ? 'critical-disk' : reason,
+    cleanedOrders: totalCleaned,
+    freedBytes: totalFreed,
+    tier: tier2Count > 0 ? 'all-completed' : 'synced-only',
+  };
+  lastAutoPruneEvent = event;
+  console.warn(
+    `[storage] Auto-pruned ${event.cleanedOrders} completed order(s) (${(event.freedBytes / 1024 / 1024).toFixed(2)} MB, tier=${event.tier}, reason=${event.reason})`,
+  );
+  return event;
+}
+
+export async function runAutoPruneIfNeeded(
+  reason: 'low-disk' | 'critical-disk' | 'enospc' = 'low-disk',
+  forceCritical = false,
+): Promise<AutoPruneEvent | null> {
+  if (autoPruneInFlight) return autoPruneInFlight;
+  autoPruneInFlight = ordersWriteQueue
+    .runExclusive(() => runAutoPruneUnlocked(reason, forceCritical))
+    .finally(() => {
+      autoPruneInFlight = null;
+    });
+  return autoPruneInFlight;
+}
+
+export function startStorageWatchdog(): void {
+  if (watchdogStarted) return;
+  watchdogStarted = true;
+  const bootTimer = setTimeout(() => {
+    void runAutoPruneIfNeeded('low-disk');
+  }, 2_000);
+  if (typeof bootTimer.unref === 'function') bootTimer.unref();
+
+  const interval = setInterval(() => {
+    void runAutoPruneIfNeeded('low-disk');
+  }, 10 * 60 * 1000);
+  if (typeof interval.unref === 'function') interval.unref();
+}
+
+export function getStorageStatus(): StorageStatusResponse {
+  const orders = readOrdersFile();
+  const dataRoot = getDataRootPath();
+  const disk = getDiskSpaceInfo(dataRoot);
+  let ordersJsonBytes = 0;
+  try {
+    if (fs.existsSync(ORDERS_PATH)) {
+      ordersJsonBytes = fs.statSync(ORDERS_PATH).size;
+    }
+  } catch {
+    ordersJsonBytes = 0;
+  }
+  const orderDesignsBytes = computeDirectorySizeBytes(ORDER_DESIGNS_DIR);
+
+  let cleanableOrderCount = 0;
+  let cleanableBytes = 0;
+  let cleanableSyncedOrderCount = 0;
+  let cleanableSyncedBytes = 0;
+
+  for (const order of orders) {
+    if (!isOrderCleanable(order)) continue;
+    const { totalBytes } = collectCleanableTargetsForOrder(order);
+    if (totalBytes <= 0) continue;
+    cleanableOrderCount += 1;
+    cleanableBytes += totalBytes;
+    if (order.sheetSynced) {
+      cleanableSyncedOrderCount += 1;
+      cleanableSyncedBytes += totalBytes;
+    }
+  }
+
+  let warningLevel: 'ok' | 'warn' | 'critical' = 'ok';
+  if (disk) {
+    if (disk.availableBytes < 500 * 1024 * 1024 || disk.usedPercent >= 95) {
+      warningLevel = 'critical';
+    } else if (disk.availableBytes < 2 * 1024 * 1024 * 1024 || disk.usedPercent >= 85) {
+      warningLevel = 'warn';
+    }
+  }
+
+  return {
+    dataDir: dataRoot,
+    disk,
+    ordersJsonBytes,
+    orderDesignsBytes,
+    orderCount: orders.length,
+    cleanableOrderCount,
+    cleanableBytes,
+    cleanableSyncedOrderCount,
+    cleanableSyncedBytes,
+    syncQueue: {
+      pendingCount: syncQueue.size,
+      activeOrderId: activeSyncOrderId,
+      isRunning: syncWorkerRunning,
+    },
+    warningLevel,
+    autoPruneEnabled: true,
+    lastAutoPrune: lastAutoPruneEvent,
+  };
+}
+
+export async function cleanupOrderFiles(
+  options: CleanupOrderFilesOptions = {},
+): Promise<CleanupOrderFilesResult> {
+  const { cleanedOrders, freedBytes, orders, summary } = await ordersWriteQueue.runExclusive(() => {
+    const currentOrders = readOrdersFile();
+    const now = new Date().toISOString();
+    let count = 0;
+    let freed = 0;
+
+    const nextOrders = currentOrders.map((order) => {
+      if (!isOrderCleanable(order, options)) return order;
+      const targets = collectCleanableTargetsForOrder(order);
+      if (targets.totalBytes <= 0 && targets.files.length === 0 && targets.dirs.length === 0) {
+        return order;
+      }
+
+      for (const f of targets.files) {
+        try {
+          fs.rmSync(f, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+      for (const d of targets.dirs) {
+        try {
+          fs.rmSync(d, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+
+      count += 1;
+      freed += targets.totalBytes;
+
+      const updatedDesigns = Array.isArray(order.designs)
+        ? order.designs.map((v) => ({
+            ...v,
+            hasDesignFile: false,
+            hasSvgFile: false,
+            rawFileCount: 0,
+          }))
+        : undefined;
+
+      const updated: OrderItem = {
+        ...order,
+        hasDesignFile: false,
+        hasSvgFile: false,
+        hasPaymentSlip: false,
+        rawFileCount: 0,
+        ...(updatedDesigns ? { designs: updatedDesigns } : {}),
+        filesCleanedAt: now,
+      };
+      writePerOrderMeta(updated);
+      return updated;
+    });
+
+    if (count > 0) {
+      writeOrdersFile(nextOrders);
+    }
+
+    return {
+      cleanedOrders: count,
+      freedBytes: freed,
+      orders: nextOrders,
+      summary: computeOrderSummary(nextOrders),
+    };
+  });
+
+  return {
+    ok: true,
+    cleanedOrders,
+    freedBytes,
+    orders,
+    summary,
+    storage: getStorageStatus(),
+  };
+}
+
+export function initOrdersStorage(): {
+  migratedThumbnails: number;
+  deduplicatedOrders: number;
+  orderCount: number;
+} {
+  const orders = readOrdersFile();
+  let migratedThumbnails = 0;
+  let deduplicatedOrders = 0;
+  let listChanged = false;
+
+  const nextOrders = orders.map((order) => {
+    let changed = false;
+    let nextOrder: OrderItem = { ...order };
+
+    try {
+      const dir = safeOrderDir(nextOrder.id);
+      fs.mkdirSync(dir, { recursive: true });
+
+      // Migrate legacy root design files into designs/d-primary if no designs[] exist yet
+      if ((!nextOrder.designs || nextOrder.designs.length === 0) && (nextOrder.hasDesignFile || nextOrder.hasSvgFile)) {
+        const hadInlineThumb = Boolean(nextOrder.thumbnailDataUrl && nextOrder.thumbnailDataUrl.startsWith('data:image/'));
+        const migrated = ensureLegacyDesignMigrated(nextOrder);
+        if (migrated.length > 0) {
+          nextOrder.designs = migrated;
+          if (migrated[0]?.thumbnailDataUrl) {
+            nextOrder.thumbnailDataUrl = migrated[0].thumbnailDataUrl;
+          }
+          if (hadInlineThumb && nextOrder.thumbnailDataUrl && !nextOrder.thumbnailDataUrl.startsWith('data:image/')) {
+            migratedThumbnails += 1;
+          }
+          changed = true;
+        }
+      }
+
+      // Extract inline base64 thumbnails out of orders.json
+      if (Array.isArray(nextOrder.designs) && nextOrder.designs.length > 0) {
+        const updatedDesigns = nextOrder.designs.map((d) => {
+          const vDir = safeOrderDesignDir(nextOrder.id, d.id);
+          if (d.thumbnailDataUrl && d.thumbnailDataUrl.startsWith('data:image/')) {
+            const url = persistThumbnailFile(
+              vDir,
+              d.thumbnailDataUrl,
+              `/api/orders/${encodeURIComponent(nextOrder.id)}/designs/${encodeURIComponent(d.id)}/thumb`,
+            );
+            if (url) {
+              migratedThumbnails += 1;
+              changed = true;
+              return { ...d, thumbnailDataUrl: url };
+            }
+          }
+          return d;
+        });
+        nextOrder.designs = updatedDesigns;
+        if (nextOrder.thumbnailDataUrl && nextOrder.thumbnailDataUrl.startsWith('data:image/')) {
+          const firstUrl = updatedDesigns[0]?.thumbnailDataUrl;
+          if (firstUrl && !firstUrl.startsWith('data:image/')) {
+            nextOrder.thumbnailDataUrl = firstUrl;
+          } else {
+            const url = persistThumbnailFile(
+              safeOrderDesignDir(nextOrder.id, updatedDesigns[0].id),
+              nextOrder.thumbnailDataUrl,
+              `/api/orders/${encodeURIComponent(nextOrder.id)}/designs/${encodeURIComponent(updatedDesigns[0].id)}/thumb`,
+            );
+            if (url) {
+              nextOrder.thumbnailDataUrl = url;
+              if (!updatedDesigns[0].thumbnailDataUrl) {
+                updatedDesigns[0] = { ...updatedDesigns[0], thumbnailDataUrl: url };
+                nextOrder.designs = updatedDesigns;
+              }
+            }
+          }
+          migratedThumbnails += 1;
+          changed = true;
+        }
+      } else if (nextOrder.thumbnailDataUrl && nextOrder.thumbnailDataUrl.startsWith('data:image/')) {
+        const url = persistThumbnailFile(
+          dir,
+          nextOrder.thumbnailDataUrl,
+          `/api/orders/${encodeURIComponent(nextOrder.id)}/thumb`,
+        );
+        if (url) {
+          nextOrder.thumbnailDataUrl = url;
+          migratedThumbnails += 1;
+          changed = true;
+        }
+      }
+
+      // Safely remove legacy 3x duplicates only when canonical files exist in designs/
+      const beforeRootExists =
+        fs.existsSync(path.join(dir, 'design.json')) ||
+        fs.existsSync(path.join(dir, 'mockup.png')) ||
+        fs.existsSync(path.join(dir, 'laser-bw.png')) ||
+        fs.existsSync(path.join(dir, 'laser.svg')) ||
+        fs.existsSync(path.join(dir, '02_custom'));
+      if (beforeRootExists) {
+        removeObsoleteLegacyDesignCopies(nextOrder);
+        const afterRootExists =
+          fs.existsSync(path.join(dir, 'design.json')) ||
+          fs.existsSync(path.join(dir, 'mockup.png')) ||
+          fs.existsSync(path.join(dir, 'laser-bw.png')) ||
+          fs.existsSync(path.join(dir, 'laser.svg')) ||
+          fs.existsSync(path.join(dir, '02_custom'));
+        if (!afterRootExists) {
+          deduplicatedOrders += 1;
+        }
+      }
+
+      const metaPath = path.join(dir, 'order.json');
+      if (changed || !fs.existsSync(metaPath)) {
+        writePerOrderMeta(nextOrder);
+      }
+    } catch {
+      // ignore per-order migration error so startup never crashes
+    }
+
+    if (changed) listChanged = true;
+    return nextOrder;
+  });
+
+  if (listChanged || !fs.existsSync(ORDERS_PATH)) {
+    writeOrdersFile(nextOrders);
+  } else {
+    ordersCache = nextOrders;
+  }
+
+  // Re-queue any pending background syncs if sheetWebhookUrl is configured
+  const cfg = getConfig();
+  if (cfg.sheetWebhookUrl) {
+    for (const o of nextOrders) {
+      if (o.syncPending && !o.sheetSynced) {
+        enqueueOrderSync(o.id, true);
+      }
+    }
+  }
+
+  return {
+    migratedThumbnails,
+    deduplicatedOrders,
+    orderCount: nextOrders.length,
   };
 }

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -15,6 +16,7 @@ import {
   Eye,
   FileCode2,
   FileSpreadsheet,
+  HardDrive,
   Layers,
   Loader2,
   Maximize2,
@@ -46,6 +48,7 @@ import type {
   OrderSummary,
   PaymentStatus,
   PublicSettings,
+  StorageStatusResponse,
 } from '../types';
 import { fileToDataUrl, resizeImageForUpload } from '../utils/imageProcessing';
 import {
@@ -72,6 +75,7 @@ interface OrderTrackerProps {
   onOpenStoreSettings: () => void;
   onSendOrderToJig: (order: OrderItem, options?: { designId?: string; loadAllDesigns?: boolean }) => void;
   onShowToast: (msg: string) => void;
+  openSheetModalNonce?: number;
 }
 
 const STATUS_META: Record<OrderStatus, { label: string; badge: string; next?: OrderStatus; nextLabel?: string }> = {
@@ -163,6 +167,7 @@ export function OrderTracker({
   onOpenStoreSettings,
   onSendOrderToJig,
   onShowToast,
+  openSheetModalNonce,
 }: OrderTrackerProps) {
   const defaultPrice = settings?.defaultUnitPrice ?? 100;
   const defaultCost = settings?.defaultUnitCost ?? 19;
@@ -231,6 +236,10 @@ export function OrderTracker({
   const [syncingAll, setSyncingAll] = useState(false);
   const [refreshingList, setRefreshingList] = useState(false);
   const [showSheetModal, setShowSheetModal] = useState(false);
+  const [storageStatus, setStorageStatus] = useState<StorageStatusResponse | null>(null);
+  const [showCleanupModal, setShowCleanupModal] = useState(false);
+  const [cleanupOnlySynced, setCleanupOnlySynced] = useState(false);
+  const [cleaningStorage, setCleaningStorage] = useState(false);
   const [viewingOrderId, setViewingOrderId] = useState<string | null>(null);
   const [viewingSlipOrder, setViewingSlipOrder] = useState<OrderItem | null>(null);
   const [slipZoomed, setSlipZoomed] = useState(false);
@@ -512,10 +521,13 @@ export function OrderTracker({
       onClearDraft();
 
       const qLabel = createdOrders.map((o) => o.queueNo).join(', ');
-      const anySyncFail = createdOrders.find((o) => settings?.sheetWebhookUrl && !o.sheetSynced);
-      const allSynced = createdOrders.every((o) => o.sheetSynced);
+      const anySyncFail = createdOrders.find((o) => settings?.sheetWebhookUrl && o.syncError);
+      const anySyncPending = createdOrders.some((o) => settings?.sheetWebhookUrl && o.syncPending);
+      const allSynced = createdOrders.length > 0 && createdOrders.every((o) => o.sheetSynced && !o.syncError);
       if (anySyncFail) {
         onShowToast(`จดคิว ${qLabel} แล้ว (ซิงค์ชีตไม่สำเร็จ: ${anySyncFail.syncError || 'ตรวจสอบลิงก์'})`);
+      } else if (anySyncPending) {
+        onShowToast(`จดคิว ${qLabel} แล้ว (กำลังซิงค์ชีต/Drive เบื้องหลัง...)`);
       } else if (allSynced) {
         onShowToast(`จดคิว ${qLabel} และส่งขึ้น Google Sheets แล้ว!`);
       } else {
@@ -525,6 +537,7 @@ export function OrderTracker({
             : `จดคิว ${qLabel} เรียบร้อย`,
         );
       }
+      void fetchStorageStatus();
     } catch (err) {
       onShowToast(err instanceof Error ? err.message : 'บันทึกไม่สำเร็จ');
     } finally {
@@ -807,7 +820,79 @@ export function OrderTracker({
     });
   }, [orders, searchQuery, statusFilter, quickFilter]);
 
+  function formatStorageBytes(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
+    const gb = bytes / (1024 * 1024 * 1024);
+    if (gb >= 1) return `${gb.toFixed(1)} GB`;
+    const mb = bytes / (1024 * 1024);
+    if (mb >= 0.1) return `${mb.toFixed(1)} MB`;
+    const kb = Math.max(1, Math.round(bytes / 1024));
+    return `${kb} KB`;
+  }
+
+  async function fetchStorageStatus() {
+    try {
+      const res = await fetch(withUrlBase('/api/storage/status'));
+      if (!res.ok) return;
+      const data = (await res.json()) as StorageStatusResponse;
+      setStorageStatus(data);
+    } catch {
+      // ignore background status check failure
+    }
+  }
+
   const sheetLinked = Boolean(settings?.sheetWebhookUrl);
+
+  useEffect(() => {
+    void fetchStorageStatus();
+  }, [orders.length]);
+
+  useEffect(() => {
+    if (openSheetModalNonce && openSheetModalNonce > 0) {
+      setShowSheetModal(true);
+    }
+  }, [openSheetModalNonce]);
+
+  useEffect(() => {
+    if (!sheetLinked) {
+      setCleanupOnlySynced(false);
+    }
+  }, [sheetLinked]);
+
+  async function handleCleanupStorage() {
+    setCleaningStorage(true);
+    try {
+      const res = await fetch(withUrlBase('/api/storage/cleanup'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ onlySynced: sheetLinked && cleanupOnlySynced }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        cleanedOrders?: number;
+        freedBytes?: number;
+        orders?: OrderItem[];
+        summary?: OrderSummary;
+        storage?: StorageStatusResponse;
+        error?: string;
+      };
+      if (!res.ok || !data.orders || !data.summary) {
+        throw new Error(data.error || 'ล้างไฟล์รูปไม่สำเร็จ');
+      }
+      onOrdersChanged(data.orders, data.summary);
+      if (data.storage) setStorageStatus(data.storage);
+      setShowCleanupModal(false);
+      onShowToast(
+        data.cleanedOrders && data.cleanedOrders > 0
+          ? `ล้างไฟล์รูปคิวที่เสร็จแล้ว ${data.cleanedOrders} คิว คืนพื้นที่ ${formatStorageBytes(data.freedBytes || 0)}`
+          : 'ไม่มีไฟล์รูปที่เข้าเงื่อนไขสำหรับล้างในขณะนี้',
+      );
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'ล้างไฟล์รูปไม่สำเร็จ');
+    } finally {
+      setCleaningStorage(false);
+    }
+  }
   const totalPieces = orderItems.reduce((sum, it) => sum + Math.max(1, it.quantity || 1), 0);
   const itemsSubtotal = orderItems.reduce(
     (sum, it) => sum + Math.max(1, it.quantity || 1) * Math.max(0, it.unitPrice || 0),
@@ -964,7 +1049,7 @@ export function OrderTracker({
                 {item.thumbnailDataUrl && (
                   <div className="flex items-center gap-3 rounded-xl border border-amber-200 bg-amber-50/70 p-2.5">
                     <img
-                      src={item.thumbnailDataUrl}
+                      src={withUrlBase(item.thumbnailDataUrl)}
                       alt="แบบพวงกุญแจ"
                       className="h-14 w-14 rounded-lg border border-amber-200 bg-white object-contain"
                     />
@@ -1572,6 +1657,68 @@ export function OrderTracker({
               </a>
             </div>
           </div>
+
+          {storageStatus && (
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11px] ${
+                storageStatus.warningLevel === 'critical'
+                  ? 'border-rose-300 bg-rose-50 text-rose-950'
+                  : storageStatus.warningLevel === 'warn'
+                    ? 'border-amber-300 bg-amber-50 text-amber-950'
+                    : 'border-stone-200 bg-stone-50/80 text-stone-700'
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  {storageStatus.warningLevel === 'critical' ? (
+                    <AlertTriangle className="h-3.5 w-3.5 text-rose-600" />
+                  ) : (
+                    <HardDrive className="h-3.5 w-3.5 text-stone-500" />
+                  )}
+                  {storageStatus.disk
+                    ? `ดิสก์ว่าง ${formatStorageBytes(storageStatus.disk.availableBytes)} / ${formatStorageBytes(storageStatus.disk.totalBytes)}`
+                    : 'พื้นที่เก็บข้อมูลเซิร์ฟเวอร์'}
+                </span>
+                <span className="text-stone-500">
+                  ไฟล์ออเดอร์ {formatStorageBytes(storageStatus.orderDesignsBytes)} • orders.json{' '}
+                  {formatStorageBytes(storageStatus.ordersJsonBytes)}
+                </span>
+                {storageStatus.autoPruneEnabled && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100/80 px-2 py-0.5 text-[10px] font-semibold text-emerald-900">
+                    ล้างอัตโนมัติเมื่อดิสก์ใกล้เต็ม
+                  </span>
+                )}
+                {storageStatus.lastAutoPrune && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                    ล้างอัตโนมัติล่าสุด: {storageStatus.lastAutoPrune.cleanedOrders} คิว •{' '}
+                    {formatStorageBytes(storageStatus.lastAutoPrune.freedBytes)}
+                  </span>
+                )}
+                {storageStatus.syncQueue.pendingCount > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-900">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    กำลังซิงค์คิวเบื้องหลัง ({storageStatus.syncQueue.pendingCount})
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={storageStatus.cleanableOrderCount === 0}
+                onClick={() => setShowCleanupModal(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-50"
+                title="ลบเฉพาะไฟล์รูป/SVG ของออเดอร์ที่เสร็จแล้วหรือยกเลิกบนเซิร์ฟเวอร์ ไม่ลบข้อมูลใน Google Sheets"
+              >
+                <Trash2 className="h-3.5 w-3.5 text-stone-600" />
+                ล้างไฟล์รูปคิวที่เสร็จแล้ว
+                {storageStatus.cleanableOrderCount > 0 && (
+                  <span className="rounded bg-stone-200 px-1.5 py-0.2 font-mono text-[10px] font-bold text-stone-800">
+                    {storageStatus.cleanableOrderCount} คิว • ~{formatStorageBytes(storageStatus.cleanableBytes)}
+                  </span>
+                )}
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Order List */}
@@ -1590,6 +1737,9 @@ export function OrderTracker({
               const pmMeta = PAYMENT_META[order.paymentStatus];
               const orderDesigns = order.designs ?? [];
               const hasAnyDesign = Boolean(order.hasDesignFile || order.hasSvgFile || orderDesigns.length > 0);
+              const canPullFromDrive = Boolean(
+                order.filesCleanedAt && (order.driveFolderUrl || (sheetLinked && order.sheetSynced)),
+              );
               const allocatedCopies = orderDesigns.reduce((sum, d) => sum + Math.max(1, d.copies || 1), 0);
               return (
                 <div
@@ -1617,7 +1767,7 @@ export function OrderTracker({
                           title="คลิกดูรายละเอียดและพรีวิวเต็ม"
                         >
                           <img
-                            src={order.thumbnailDataUrl}
+                            src={withUrlBase(order.thumbnailDataUrl)}
                             alt={order.queueNo}
                             className="h-12 w-12 object-contain"
                           />
@@ -1627,12 +1777,32 @@ export function OrderTracker({
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-bold text-stone-900">{order.customerName}</span>
-                          {!hasAnyDesign && (
-                            <span className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-900">
-                              <Sparkles className="h-3 w-3" />
-                              {order.thumbnailDataUrl ? 'ยังไม่มีไฟล์แบบ' : 'ยังไม่ออกแบบ'}
+                          {canPullFromDrive ? (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-bold text-sky-900">
+                              <Cloud className="h-3 w-3" />
+                              เก็บใน Drive (ดึงกลับอัตโนมัติ)
                             </span>
-                          )}
+                          ) : !hasAnyDesign ? (
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                                order.filesCleanedAt
+                                  ? 'border-stone-200 bg-stone-100 text-stone-600'
+                                  : 'border-amber-300 bg-amber-50 text-amber-900'
+                              }`}
+                            >
+                              {order.filesCleanedAt ? (
+                                <>
+                                  <HardDrive className="h-3 w-3" />
+                                  ล้างไฟล์รูปแล้ว
+                                </>
+                              ) : (
+                                <>
+                                  <Sparkles className="h-3 w-3" />
+                                  {order.thumbnailDataUrl ? 'ยังไม่มีไฟล์แบบ' : 'ยังไม่ออกแบบ'}
+                                </>
+                              )}
+                            </span>
+                          ) : null}
                           {orderDesigns.length > 1 && (
                             <span className="inline-flex items-center gap-1 rounded-md border border-violet-300 bg-violet-50 px-2 py-0.5 text-[10px] font-bold text-violet-900">
                               <Layers className="h-3 w-3" />
@@ -1750,11 +1920,26 @@ export function OrderTracker({
                         {sheetLinked && (
                           <span
                             className={`inline-flex items-center gap-1 ${
-                              order.sheetSynced ? 'text-emerald-700' : 'text-amber-700'
+                              order.syncError
+                                ? 'rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800'
+                                : order.syncPending
+                                  ? 'text-sky-700'
+                                  : order.sheetSynced
+                                    ? 'text-emerald-700'
+                                    : 'text-amber-700'
                             }`}
                             title={order.syncError || ''}
                           >
-                            {order.sheetSynced ? (
+                            {order.syncError ? (
+                              <>
+                                <AlertTriangle className="h-3 w-3 shrink-0" />
+                                <span className="max-w-xs truncate">{order.syncError}</span>
+                              </>
+                            ) : order.syncPending ? (
+                              <>
+                                <Loader2 className="h-3 w-3 animate-spin" /> กำลังซิงค์ชีต/Drive...
+                              </>
+                            ) : order.sheetSynced ? (
                               <>
                                 <Cloud className="h-3 w-3" /> ซิงค์ชีตแล้ว
                               </>
@@ -1908,7 +2093,7 @@ export function OrderTracker({
                         โฟลเดอร์ Drive
                       </a>
                     )}
-                    {!hasAnyDesign ? (
+                    {!hasAnyDesign && !canPullFromDrive ? (
                       <button
                         type="button"
                         onClick={() => onOpenOrderInStudio(order.id, { createNew: true })}
@@ -1920,7 +2105,7 @@ export function OrderTracker({
                       </button>
                     ) : orderDesigns.length <= 1 ? (
                       <>
-                        {order.hasSvgFile && (
+                        {(order.hasSvgFile || canPullFromDrive) && (
                           <a
                             href={withUrlBase(`/api/orders/${encodeURIComponent(order.id)}/svg`)}
                             className="flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
@@ -1930,7 +2115,7 @@ export function OrderTracker({
                             โหลด SVG
                           </a>
                         )}
-                        {order.hasDesignFile && (
+                        {(order.hasDesignFile || canPullFromDrive) && (
                           <button
                             type="button"
                             onClick={() => onOpenOrderInStudio(order.id)}
@@ -1952,7 +2137,7 @@ export function OrderTracker({
                             เพิ่มแบบอื่น
                           </button>
                         )}
-                        {(order.hasSvgFile || order.hasDesignFile || order.thumbnailDataUrl) && (
+                        {(order.hasSvgFile || order.hasDesignFile || order.thumbnailDataUrl || canPullFromDrive) && (
                           <button
                             type="button"
                             onClick={() => onSendOrderToJig(order)}
@@ -2202,7 +2387,7 @@ export function OrderTracker({
                           <div className="flex min-w-0 items-center gap-2">
                             {d.thumbnailDataUrl && (
                               <img
-                                src={d.thumbnailDataUrl}
+                                src={withUrlBase(d.thumbnailDataUrl)}
                                 alt={d.label}
                                 className="h-10 w-10 shrink-0 rounded-lg border border-stone-200 bg-white object-contain"
                               />
@@ -2281,6 +2466,9 @@ export function OrderTracker({
         const designsList = viewingOrder.designs ?? [];
         const hasDesignAssets = Boolean(
           viewingOrder.hasDesignFile || viewingOrder.hasSvgFile || designsList.length > 0,
+        );
+        const detailCanPullFromDrive = Boolean(
+          viewingOrder.filesCleanedAt && (viewingOrder.driveFolderUrl || (sheetLinked && viewingOrder.sheetSynced)),
         );
         const detailSiblings = getOrderGroupSiblings(viewingOrder);
         const slipOwnerOrder = viewingOrder.hasPaymentSlip
@@ -2599,7 +2787,7 @@ export function OrderTracker({
                               Drive
                             </a>
                           )}
-                          {viewingOrder.hasSvgFile && (
+                          {(viewingOrder.hasSvgFile || detailCanPullFromDrive) && (
                             <a
                               href={withUrlBase(`/api/orders/${encodeURIComponent(viewingOrder.id)}/svg`)}
                               className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-[10px] font-bold text-amber-900 hover:bg-amber-100"
@@ -2615,26 +2803,35 @@ export function OrderTracker({
                               setViewingOrderId(null);
                               onOpenOrderInStudio(
                                 target.id,
-                                hasDesignAssets ? undefined : { createNew: true },
+                                hasDesignAssets || detailCanPullFromDrive ? undefined : { createNew: true },
                               );
                             }}
                             className="inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-2 py-1 text-[10px] font-semibold text-stone-700 hover:bg-stone-50"
                           >
                             <PenTool className="h-3 w-3" />
-                            {hasDesignAssets ? 'แก้ในสตูดิโอ' : 'ออกแบบ'}
+                            {hasDesignAssets || detailCanPullFromDrive ? 'แก้ในสตูดิโอ' : 'ออกแบบ'}
                           </button>
                         </div>
                       </div>
 
                       <div className="grid grid-cols-2 gap-2">
-                        {(viewingOrder.hasDesignFile || viewingOrder.thumbnailDataUrl) && (
+                        {(viewingOrder.hasDesignFile || viewingOrder.thumbnailDataUrl || detailCanPullFromDrive) && (
                           <div className="rounded-xl border border-stone-200 bg-stone-50 p-2 text-center">
                             <div className="mb-1 text-[10px] font-semibold text-stone-500">พรีวิวไม้จริง</div>
                             <img
-                              src={viewingOrder.hasDesignFile ? mockupUrl : viewingOrder.thumbnailDataUrl}
+                              src={
+                                viewingOrder.hasDesignFile || detailCanPullFromDrive
+                                  ? mockupUrl
+                                  : viewingOrder.thumbnailDataUrl
+                                    ? withUrlBase(viewingOrder.thumbnailDataUrl)
+                                    : undefined
+                              }
                               onError={(e) => {
-                                if (viewingOrder.thumbnailDataUrl && e.currentTarget.src !== viewingOrder.thumbnailDataUrl) {
-                                  e.currentTarget.src = viewingOrder.thumbnailDataUrl;
+                                const fallbackThumb = viewingOrder.thumbnailDataUrl
+                                  ? withUrlBase(viewingOrder.thumbnailDataUrl)
+                                  : '';
+                                if (fallbackThumb && e.currentTarget.src !== fallbackThumb) {
+                                  e.currentTarget.src = fallbackThumb;
                                 }
                               }}
                               alt="Mockup"
@@ -2642,7 +2839,7 @@ export function OrderTracker({
                             />
                           </div>
                         )}
-                        {(viewingOrder.hasDesignFile || viewingOrder.hasSvgFile) && (
+                        {(viewingOrder.hasDesignFile || viewingOrder.hasSvgFile || detailCanPullFromDrive) && (
                           <div className="rounded-xl border border-stone-200 bg-stone-50 p-2 text-center">
                             <div className="mb-1 text-[10px] font-semibold text-stone-500">ไฟล์ลายเส้นยิงเลเซอร์ (ขาว-ดำ)</div>
                             <img
@@ -2657,7 +2854,7 @@ export function OrderTracker({
                         )}
                       </div>
 
-                      {!hasDesignAssets && !viewingOrder.thumbnailDataUrl && (
+                      {!hasDesignAssets && !viewingOrder.thumbnailDataUrl && !detailCanPullFromDrive && (
                         <div className="rounded-xl border border-dashed border-stone-200 bg-stone-50 py-5 text-center text-[11px] text-stone-500">
                           ออเดอร์นี้ยังไม่มีภาพแบบออกแบบ
                         </div>
@@ -2676,7 +2873,7 @@ export function OrderTracker({
                               <div className="flex min-w-0 items-center gap-2">
                                 {d.thumbnailDataUrl && (
                                   <img
-                                    src={d.thumbnailDataUrl}
+                                    src={withUrlBase(d.thumbnailDataUrl)}
                                     alt={d.label}
                                     className="h-9 w-9 rounded border border-stone-200 bg-white object-contain"
                                   />
@@ -2967,6 +3164,99 @@ export function OrderTracker({
         </div>
       )}
 
+      {/* Storage Cleanup Confirmation Modal */}
+      {showCleanupModal && storageStatus && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-4 backdrop-blur-xs"
+          onClick={() => !cleaningStorage && setShowCleanupModal(false)}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-2xl bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-stone-200 px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <HardDrive className="h-5 w-5 text-amber-700" />
+                <h3 className="text-sm font-bold text-stone-900">ล้างไฟล์รูปของคิวที่เสร็จแล้ว</h3>
+              </div>
+              <button
+                type="button"
+                disabled={cleaningStorage}
+                onClick={() => setShowCleanupModal(false)}
+                className="rounded-lg p-1 text-stone-500 hover:bg-stone-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 p-5 text-xs text-stone-700">
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-amber-950">
+                <div className="font-bold">
+                  พร้อมล้างทั้งหมด{' '}
+                  {sheetLinked && cleanupOnlySynced
+                    ? storageStatus.cleanableSyncedOrderCount
+                    : storageStatus.cleanableOrderCount}{' '}
+                  คิว (คืนพื้นที่ประมาณ{' '}
+                  {formatStorageBytes(
+                    sheetLinked && cleanupOnlySynced
+                      ? storageStatus.cleanableSyncedBytes
+                      : storageStatus.cleanableBytes,
+                  )}
+                  )
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-amber-900">
+                  ระบบจะลบเฉพาะไฟล์ภาพต้นฉบับ, ภาพพรีวิว, สลิป, ไฟล์ออกแบบ และ SVG ในเครื่องเซิร์ฟเวอร์ของคิวที่สถานะ{' '}
+                  <strong>เสร็จแล้ว / ยกเลิก</strong> เท่านั้น
+                </p>
+              </div>
+
+              <ul className="space-y-1 rounded-xl border border-stone-200 bg-stone-50 p-3 text-[11px] text-stone-700">
+                <li>• ข้อมูลยอดขาย, รายการออเดอร์ และเลขคิว (Q...) ยังอยู่ครบเหมือนเดิม ไม่รีเซ็ต</li>
+                <li>• ภาพตัวอย่างขนาดเล็ก (Thumbnail) ยังแสดงในหน้ารายการคิวได้ตามปกติ</li>
+                <li>• <strong>ไม่ลบข้อมูลและไฟล์บน Google Sheets / Google Drive</strong></li>
+              </ul>
+
+              {sheetLinked && (
+                <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-stone-200 bg-white px-3 py-2 text-[11px] font-semibold text-stone-800 hover:bg-stone-50">
+                  <input
+                    type="checkbox"
+                    checked={cleanupOnlySynced}
+                    onChange={(e) => setCleanupOnlySynced(e.target.checked)}
+                    className="h-4 w-4 accent-emerald-700"
+                  />
+                  ล้างเฉพาะคิวที่ซิงค์ขึ้น Google Sheets แล้วเท่านั้น ({storageStatus.cleanableSyncedOrderCount} คิว)
+                </label>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-stone-200 px-5 py-3">
+              <button
+                type="button"
+                disabled={cleaningStorage}
+                onClick={() => setShowCleanupModal(false)}
+                className="rounded-xl px-4 py-2 text-xs font-medium text-stone-600 hover:bg-stone-100"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                disabled={
+                  cleaningStorage ||
+                  (sheetLinked && cleanupOnlySynced
+                    ? storageStatus.cleanableSyncedOrderCount === 0
+                    : storageStatus.cleanableOrderCount === 0)
+                }
+                onClick={handleCleanupStorage}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-4 py-2 text-xs font-bold text-white hover:bg-amber-800 disabled:opacity-50"
+              >
+                {cleaningStorage ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                {cleaningStorage ? 'กำลังล้างไฟล์...' : 'ยืนยันล้างไฟล์รูป'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Google Sheets Easy Link Modal */}
       {showSheetModal && (
         <GoogleSheetsModal
@@ -2997,8 +3287,9 @@ function GoogleSheetsModal({
   const [defaultCost, setDefaultCost] = useState(settings?.defaultUnitCost ?? 19);
   const [copiedCode, setCopiedCode] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [testingDrive, setTestingDrive] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string; folderUrl?: string } | null>(null);
 
   function handleCopyCode() {
     navigator.clipboard.writeText(GOOGLE_APPS_SCRIPT_CODE);
@@ -3040,6 +3331,35 @@ function GoogleSheetsModal({
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'เชื่อมต่อไม่สำเร็จ' });
     } finally {
       setTesting(false);
+    }
+  }
+
+  async function handleTestDrive() {
+    setTestingDrive(true);
+    setFeedback(null);
+    try {
+      await saveConfig();
+      const res = await fetch(withUrlBase('/api/orders/test-drive'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ webhookUrl: webhookUrl.trim() }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+        folderUrl?: string;
+      };
+      if (!res.ok || !data.ok) throw new Error(data.message || data.error || 'ทดสอบ Google Drive ไม่สำเร็จ');
+      setFeedback({
+        type: 'ok',
+        text: data.message || 'ทดสอบอัปโหลดขึ้น Google Drive สำเร็จ!',
+        folderUrl: data.folderUrl,
+      });
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'ทดสอบ Google Drive ไม่สำเร็จ' });
+    } finally {
+      setTestingDrive(false);
     }
   }
 
@@ -3147,27 +3467,50 @@ function GoogleSheetsModal({
 
           {feedback && (
             <div
-              className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 font-medium ${
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 font-medium ${
                 feedback.type === 'ok'
                   ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                   : 'border-rose-200 bg-rose-50 text-rose-800'
               }`}
             >
-              {feedback.type === 'ok' && <CheckCircle2 className="h-4 w-4 shrink-0" />}
-              <span>{feedback.text}</span>
+              <div className="flex items-center gap-2">
+                {feedback.type === 'ok' && <CheckCircle2 className="h-4 w-4 shrink-0" />}
+                <span>{feedback.text}</span>
+              </div>
+              {feedback.folderUrl && (
+                <a
+                  href={feedback.folderUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-900 hover:bg-emerald-100"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  เปิดโฟลเดอร์ Drive
+                </a>
+              )}
             </div>
           )}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-stone-200 px-5 py-3">
-          <button
-            type="button"
-            disabled={testing || saving}
-            onClick={handleTest}
-            className="rounded-xl border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-50"
-          >
-            {testing ? 'กำลังทดสอบ...' : 'ทดสอบเชื่อมต่อชีต'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={testing || testingDrive || saving}
+              onClick={handleTest}
+              className="rounded-xl border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-50"
+            >
+              {testing ? 'กำลังทดสอบ...' : 'ทดสอบเชื่อมต่อชีต'}
+            </button>
+            <button
+              type="button"
+              disabled={testing || testingDrive || saving}
+              onClick={handleTestDrive}
+              className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+            >
+              {testingDrive ? 'กำลังทดสอบ Drive...' : 'ทดสอบ Google Drive'}
+            </button>
+          </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -3178,7 +3521,7 @@ function GoogleSheetsModal({
             </button>
             <button
               type="button"
-              disabled={saving || testing}
+              disabled={saving || testing || testingDrive}
               onClick={handleSave}
               className="rounded-xl bg-amber-700 px-5 py-2 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
             >

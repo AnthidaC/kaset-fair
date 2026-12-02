@@ -6,11 +6,14 @@ import {
   Check,
   CheckCircle2,
   Flame,
+  Globe,
   ImagePlus,
   Loader2,
   Maximize2,
   Minus,
+  Pause,
   PenTool,
+  Play,
   Plus,
   QrCode,
   Receipt,
@@ -69,6 +72,23 @@ import {
 } from '../utils/imageProcessing';
 import { KeychainCanvas } from './KeychainCanvas';
 import { SignaturePadModal } from './SignaturePadModal';
+import {
+  CUSTOMER_COPY,
+  CUSTOMER_LANG_META,
+  CUSTOMER_LANG_ORDER,
+  CUSTOMER_LANG_STORAGE_KEY,
+  appendLangToUrl,
+  detectInitialLang,
+  getLocalizedBlankLabel,
+  getLocalizedCategoryLabel,
+  getLocalizedFontOption,
+  getLocalizedLayerDisplayName,
+  getLocalizedNfcPresetLabel,
+  getLocalizedPresetSubtitle,
+  getLocalizedStickerLabel,
+  getLocalizedStyle,
+  type CustomerLang,
+} from '../i18n/customerI18n';
 import { withUrlBase } from '../utils/urlBase';
 
 type CustomerStep = 'landing' | 1 | 2 | 3 | 'success';
@@ -105,6 +125,7 @@ interface CartDesignItem {
 interface SubmittedReceiptItem {
   id: string;
   queueNo: string;
+  shapeId?: WoodShapeId;
   woodShape: string;
   hasNfc: boolean;
   quantity: number;
@@ -211,6 +232,17 @@ function defaultProcessOptions(mode: ImageProcessMode = 'threshold'): ImageProce
 }
 
 export function CustomerPortal() {
+  const [initialLangInfo] = useState(() => detectInitialLang(false));
+  const [lang, setLang] = useState<CustomerLang>(initialLangInfo.lang);
+  const [autoCycle, setAutoCycle] = useState<boolean>(() => !initialLangInfo.explicit);
+  const [landingPaused, setLandingPaused] = useState(false);
+  const [activeDemoSocial, setActiveDemoSocial] = useState<'facebook' | 'instagram' | 'tiktok' | 'spotify'>('facebook');
+  const [confirmResetDesign, setConfirmResetDesign] = useState(false);
+  const [confirmStartOver, setConfirmStartOver] = useState(false);
+  const [resetNotice, setResetNotice] = useState(false);
+
+  const copy = CUSTOMER_COPY[lang];
+
   const [catalog, setCatalog] = useState<PublicCatalogResponse>(FALLBACK_CATALOG);
   const [step, setStep] = useState<CustomerStep>('landing');
 
@@ -266,17 +298,97 @@ export function CustomerPortal() {
   const [lineQrDataUrl, setLineQrDataUrl] = useState<string>('');
   const [qrSession, setQrSession] = useState<{ sessionId: string; uploadUrl: string; qrDataUrl: string } | null>(null);
   const [qrLoading, setQrLoading] = useState(false);
-  const [qrReceivedToast, setQrReceivedToast] = useState<string | null>(null);
+  const [qrReceivedNotice, setQrReceivedNotice] = useState(false);
   const lastHandledUploadIdRef = useRef<string | null>(null);
   const [slipQrSession, setSlipQrSession] = useState<{ sessionId: string; uploadUrl: string; qrDataUrl: string } | null>(
     null,
   );
   const [slipQrLoading, setSlipQrLoading] = useState(false);
-  const [slipQrReceivedToast, setSlipQrReceivedToast] = useState<string | null>(null);
+  const [slipQrReceivedNotice, setSlipQrReceivedNotice] = useState(false);
   const lastHandledSlipUploadIdRef = useRef<string | null>(null);
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const sigInputRef = useRef<HTMLInputElement | null>(null);
+
+  const selectLanguage = useCallback((nextLang: CustomerLang) => {
+    setLang(nextLang);
+    setAutoCycle(false);
+    try {
+      window.localStorage.setItem(CUSTOMER_LANG_STORAGE_KEY, nextLang);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    document.title = CUSTOMER_COPY[lang].pageTitle;
+  }, [lang]);
+
+  useEffect(() => {
+    if (!confirmResetDesign) return;
+    const t = window.setTimeout(() => setConfirmResetDesign(false), 4500);
+    return () => window.clearTimeout(t);
+  }, [confirmResetDesign]);
+
+  useEffect(() => {
+    if (!confirmStartOver) return;
+    const t = window.setTimeout(() => setConfirmStartOver(false), 4500);
+    return () => window.clearTimeout(t);
+  }, [confirmStartOver]);
+
+  useEffect(() => {
+    if (!resetNotice) return;
+    const t = window.setTimeout(() => setResetNotice(false), 3000);
+    return () => window.clearTimeout(t);
+  }, [resetNotice]);
+
+  // Attract-mode language cycling on landing screen
+  useEffect(() => {
+    if (step !== 'landing' || !autoCycle || landingPaused) return;
+    const timer = window.setInterval(() => {
+      setLang((prev) => {
+        const idx = CUSTOMER_LANG_ORDER.indexOf(prev);
+        return CUSTOMER_LANG_ORDER[(idx + 1) % CUSTOMER_LANG_ORDER.length];
+      });
+    }, 4800);
+    return () => window.clearInterval(timer);
+  }, [step, autoCycle, landingPaused]);
+
+  // Interactive NFC social button showcase auto-cycle on landing screen
+  useEffect(() => {
+    if (step !== 'landing' || landingPaused) return;
+    const order: Array<'facebook' | 'instagram' | 'tiktok' | 'spotify'> = [
+      'facebook',
+      'instagram',
+      'tiktok',
+      'spotify',
+    ];
+    const timer = window.setInterval(() => {
+      setActiveDemoSocial((prev) => order[(order.indexOf(prev) + 1) % order.length]);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [step, landingPaused]);
+
+  // Gentle idle auto-resume on landing screen for unattended kiosk
+  useEffect(() => {
+    if (step !== 'landing' || autoCycle) return;
+    let idleTimer: number | undefined;
+    const scheduleResume = () => {
+      if (idleTimer !== undefined) window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(() => {
+        setAutoCycle(true);
+      }, 60000);
+    };
+    scheduleResume();
+    window.addEventListener('pointerdown', scheduleResume);
+    window.addEventListener('keydown', scheduleResume);
+    return () => {
+      if (idleTimer !== undefined) window.clearTimeout(idleTimer);
+      window.removeEventListener('pointerdown', scheduleResume);
+      window.removeEventListener('keydown', scheduleResume);
+    };
+  }, [step, autoCycle]);
 
   const refreshCatalog = useCallback(() => {
     fetch(withUrlBase('/api/public/catalog'))
@@ -454,6 +566,7 @@ export function CustomerPortal() {
   }
 
   function startFromLanding(targetCategory: 'keychain' | 'coaster', withNfc: boolean) {
+    setAutoCycle(false);
     const enabledCategory =
       targetCategory === 'coaster' && !catalog.enableCoasters && catalog.enableKeychains
         ? 'keychain'
@@ -475,7 +588,7 @@ export function CustomerPortal() {
     setStep(1);
   }
 
-  function prepareFreshCanvasState() {
+  function prepareFreshCanvasState(withDemo = true) {
     const firstKeychain = blankCatalog.find(
       (b) => b.category === 'keychain' && b.enabled && (b.stock < 0 || b.stock > 0),
     );
@@ -502,7 +615,54 @@ export function CustomerPortal() {
     setNfcLinks([{ label: 'IG', url: '' }]);
     setQuantity(1);
     setSubmitError(null);
-    seedInitialDesign();
+    if (withDemo) {
+      seedInitialDesign();
+    } else {
+      setLayers([]);
+      setSelectedLayerId(null);
+      setSourcePhotoUrl(null);
+      setAiHint('');
+      setAiError(null);
+      setGeneratedStyleCache({});
+      setActiveAiStyleKey(null);
+      setRerolledStyleKeys({});
+      setTextInput('');
+      setQrReceivedNotice(false);
+    }
+  }
+
+  function handleResetCurrentDesign() {
+    setLayers([]);
+    setSelectedLayerId(null);
+    setSourcePhotoUrl(null);
+    setAiHint('');
+    setAiError(null);
+    setGeneratedStyleCache({});
+    setActiveAiStyleKey(null);
+    setRerolledStyleKeys({});
+    setTextInput('');
+    setQrReceivedNotice(false);
+    setConfirmResetDesign(false);
+    setResetNotice(true);
+  }
+
+  function handleStartOverAll() {
+    setCartItems([]);
+    setCustomerName('');
+    setContact('');
+    setDeliveryMethod('pickup');
+    setShippingAddress('');
+    setPaymentSlipDataUrl('');
+    setSlipQrSession(null);
+    setSlipQrReceivedNotice(false);
+    lastHandledSlipUploadIdRef.current = null;
+    setNotes('');
+    setConfirmStartOver(false);
+    setConfirmResetDesign(false);
+    setResetNotice(false);
+    prepareFreshCanvasState(false);
+    refreshCatalog();
+    setStep(1);
   }
 
   function resetForNewOrder() {
@@ -513,10 +673,12 @@ export function CustomerPortal() {
     setShippingAddress('');
     setPaymentSlipDataUrl('');
     setSlipQrSession(null);
-    setSlipQrReceivedToast(null);
+    setSlipQrReceivedNotice(false);
     lastHandledSlipUploadIdRef.current = null;
     setNotes('');
-    prepareFreshCanvasState();
+    setConfirmStartOver(false);
+    setConfirmResetDesign(false);
+    prepareFreshCanvasState(true);
     refreshCatalog();
     setStep(1);
   }
@@ -527,7 +689,7 @@ export function CustomerPortal() {
       const res = await fetch(withUrlBase('/api/upload-sessions'), { method: 'POST' });
       const data = (await res.json()) as { sessionId?: string; uploadUrl?: string };
       if (!res.ok || !data.sessionId || !data.uploadUrl) return;
-      const qrDataUrl = await QRCode.toDataURL(data.uploadUrl, {
+      const qrDataUrl = await QRCode.toDataURL(appendLangToUrl(data.uploadUrl, lang), {
         width: 220,
         margin: 1,
         color: { dark: '#111111', light: '#FFFFFF' },
@@ -539,7 +701,7 @@ export function CustomerPortal() {
     } finally {
       setQrLoading(false);
     }
-  }, []);
+  }, [lang]);
 
   const createSlipQrUploadSession = useCallback(async () => {
     setSlipQrLoading(true);
@@ -551,7 +713,7 @@ export function CustomerPortal() {
       });
       const data = (await res.json()) as { sessionId?: string; uploadUrl?: string };
       if (!res.ok || !data.sessionId || !data.uploadUrl) return;
-      const qrDataUrl = await QRCode.toDataURL(data.uploadUrl, {
+      const qrDataUrl = await QRCode.toDataURL(appendLangToUrl(data.uploadUrl, lang), {
         width: 220,
         margin: 1,
         color: { dark: '#111111', light: '#FFFFFF' },
@@ -563,7 +725,44 @@ export function CustomerPortal() {
     } finally {
       setSlipQrLoading(false);
     }
-  }, []);
+  }, [lang]);
+
+  // Keep existing QR upload URLs synced with the active UI language
+  useEffect(() => {
+    if (!qrSession?.uploadUrl) return;
+    let active = true;
+    QRCode.toDataURL(appendLangToUrl(qrSession.uploadUrl, lang), {
+      width: 220,
+      margin: 1,
+      color: { dark: '#111111', light: '#FFFFFF' },
+    })
+      .then((qrDataUrl) => {
+        if (!active) return;
+        setQrSession((prev) => (prev && prev.qrDataUrl !== qrDataUrl ? { ...prev, qrDataUrl } : prev));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [qrSession?.uploadUrl, lang]);
+
+  useEffect(() => {
+    if (!slipQrSession?.uploadUrl) return;
+    let active = true;
+    QRCode.toDataURL(appendLangToUrl(slipQrSession.uploadUrl, lang), {
+      width: 220,
+      margin: 1,
+      color: { dark: '#111111', light: '#FFFFFF' },
+    })
+      .then((qrDataUrl) => {
+        if (!active) return;
+        setSlipQrSession((prev) => (prev && prev.qrDataUrl !== qrDataUrl ? { ...prev, qrDataUrl } : prev));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [slipQrSession?.uploadUrl, lang]);
 
   useEffect(() => {
     if (step === 2 && !qrSession && !qrLoading) {
@@ -649,14 +848,14 @@ export function CustomerPortal() {
     e.target.value = '';
 
     if (forSig) {
-      await addOrReplaceImageLayer(resized, 'signature', 'signature', 'ลายเซ็นของฉัน', false);
+      await addOrReplaceImageLayer(resized, 'signature', 'signature', copy.step2.defaultNames.signature, false);
     } else {
       setSourcePhotoUrl(resized);
       setGeneratedStyleCache({});
       setActiveAiStyleKey(null);
       setRerolledStyleKeys({});
       setAiError(null);
-      await addOrReplaceImageLayer(resized, 'artwork', 'sketch', 'รูปภาพของฉัน', true);
+      await addOrReplaceImageLayer(resized, 'artwork', 'sketch', copy.step2.defaultNames.artwork, true);
     }
   }
 
@@ -664,20 +863,24 @@ export function CustomerPortal() {
 
   async function handleRunCustomerAi(styleId: string, forceRegenerate = false) {
     if (!sourcePhotoUrl) {
-      setAiError('กรุณาอัปโหลดรูปภาพก่อนกดแปลงลายเส้น');
+      setAiError(copy.step2.aiErrNoPhoto);
       return;
     }
     if (!catalog.aiAvailable) {
-      setAiError(
-        'ยังไม่ได้ตั้งค่า AI API Key ที่ฝั่งร้าน (Admin → ปุ่ม "ตั้งค่า AI API" มุมขวาบน) — สามารถใช้โหมดสเก็ตช์ออฟไลน์ด้านล่างได้ทันทีครับ',
-      );
+      setAiError(copy.step2.aiErrNoKey);
       return;
     }
     const cacheKey = `${styleId}::${aiHint.trim()}`;
     const cached = generatedStyleCache[cacheKey];
     if (!forceRegenerate && cached) {
       setAiError(null);
-      await addOrReplaceImageLayer(cached.dataUrl, 'artwork', 'threshold', `การ์ตูน (${styleId})`, true);
+      await addOrReplaceImageLayer(
+        cached.dataUrl,
+        'artwork',
+        'threshold',
+        `${copy.step2.defaultNames.cartoonPrefix} (${styleId})`,
+        true,
+      );
       setActiveAiStyleKey(cacheKey);
       return;
     }
@@ -698,7 +901,7 @@ export function CustomerPortal() {
       });
       const data = (await res.json()) as { imageDataUrl?: string; modelUsed?: string; error?: string };
       if (!res.ok || !data.imageDataUrl) {
-        throw new Error(data.error || 'ไม่สามารถแปลงภาพได้ในขณะนี้ ลองใช้โหมดสเก็ตช์ออฟไลน์ด้านล่าง');
+        throw new Error(data.error || copy.step2.aiErrFailed);
       }
       const resultUrl = data.imageDataUrl;
       setGeneratedStyleCache((prev) => ({
@@ -712,9 +915,15 @@ export function CustomerPortal() {
         }));
       }
       setActiveAiStyleKey(cacheKey);
-      await addOrReplaceImageLayer(resultUrl, 'artwork', 'threshold', `การ์ตูน (${styleId})`, true);
+      await addOrReplaceImageLayer(
+        resultUrl,
+        'artwork',
+        'threshold',
+        `${copy.step2.defaultNames.cartoonPrefix} (${styleId})`,
+        true,
+      );
     } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'แปลงภาพไม่สำเร็จ');
+      setAiError(err instanceof Error ? err.message : copy.step2.aiErrFailed);
     } finally {
       setAiLoadingStyle(null);
     }
@@ -736,7 +945,7 @@ export function CustomerPortal() {
         if (l.id !== selectedLayer.id || l.type !== 'text') return l;
         const next: TextLayer = { ...l, ...patch };
         if ('text' in patch) {
-          next.name = `ข้อความ: ${next.text || '(ว่าง)'}`;
+          next.name = `${copy.step2.defaultNames.textPrefix} ${next.text || copy.step2.defaultNames.emptyText}`;
         }
         return next;
       }),
@@ -753,7 +962,7 @@ export function CustomerPortal() {
     const layer: TextLayer = {
       id: uid('text'),
       type: 'text',
-      name: `ข้อความ: ${val}`,
+      name: `${copy.step2.defaultNames.textPrefix} ${val}`,
       visible: true,
       xMm: wood.widthMm / 2,
       yMm: Number((wood.heightMm * 0.76).toFixed(2)),
@@ -777,7 +986,7 @@ export function CustomerPortal() {
     const layer: StickerLayer = {
       id: uid('sticker'),
       type: 'sticker',
-      name: `ไอคอน: ${sticker.label}`,
+      name: `${copy.step2.defaultNames.iconPrefix} ${getLocalizedStickerLabel(sticker.id, sticker.label, lang)}`,
       visible: true,
       xMm: wood.widthMm / 2,
       yMm: Number((wood.heightMm * 0.62).toFixed(2)),
@@ -974,7 +1183,9 @@ export function CustomerPortal() {
   useEffect(() => {
     if (!expandedQrModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setExpandedQrModal(null);
+      if (e.key === 'Escape') {
+        setExpandedQrModal(null);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -983,15 +1194,15 @@ export function CustomerPortal() {
   async function handleSubmitOrder(e: React.FormEvent) {
     e.preventDefault();
     if (!customerName.trim()) {
-      setSubmitError('กรุณากรอกชื่อของคุณลูกค้า');
+      setSubmitError(copy.step3.errMissingName);
       return;
     }
     if (deliveryMethod === 'shipping' && !shippingAddress.trim()) {
-      setSubmitError('กรุณากรอกที่อยู่สำหรับจัดส่งกลับบ้าน');
+      setSubmitError(copy.step3.errMissingAddress);
       return;
     }
     if (checkoutItems.length === 0) {
-      setSubmitError('กรุณาออกแบบสินค้าอย่างน้อย 1 ชิ้นก่อนสั่งทำ');
+      setSubmitError(copy.step3.errEmptyCart);
       return;
     }
 
@@ -1055,14 +1266,14 @@ export function CustomerPortal() {
       };
       const returnedOrders = data.orders?.length ? data.orders : data.order ? [data.order] : [];
       if (!res.ok || returnedOrders.length === 0) {
-        throw new Error(data.error || 'ส่งคำสั่งทำไม่สำเร็จ กรุณาลองอีกครั้ง');
+        throw new Error(data.error || copy.step3.errSubmitFailed);
       }
 
       refreshCatalog();
       setCartItems([]);
       setPaymentSlipDataUrl('');
       setSlipQrSession(null);
-      setSlipQrReceivedToast(null);
+      setSlipQrReceivedNotice(false);
       lastHandledSlipUploadIdRef.current = null;
       setReceipt({
         queueNo: returnedOrders.map((o) => o.queueNo).join(', '),
@@ -1074,12 +1285,13 @@ export function CustomerPortal() {
         grandTotal: data.grandTotal ?? grandTotal,
         items: returnedOrders.map((o, idx) => ({
           ...o,
+          shapeId: materializedItems[idx]?.shapeId,
           mockupPreviewUrl: materializedItems[idx]?.mockupDataUrl || step3MockupUrl,
         })),
       });
       setStep('success');
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : 'ส่งคำสั่งทำไม่สำเร็จ');
+      setSubmitError(err instanceof Error ? err.message : copy.step3.errSubmitFailed);
     } finally {
       setSubmitting(false);
     }
@@ -1090,10 +1302,22 @@ export function CustomerPortal() {
   >(() => {});
   handleIncomingMobileUploadRef.current = (data) => {
     if (data.kind === 'signature-draw') {
-      addOrReplaceImageLayer(data.imageDataUrl, 'signature', 'threshold', 'ลายเซ็นสดจากมือถือ', false);
+      addOrReplaceImageLayer(
+        data.imageDataUrl,
+        'signature',
+        'threshold',
+        copy.step2.defaultNames.liveSigFromMobile,
+        false,
+      );
       setDesignTab('signature');
     } else if (data.kind === 'signature') {
-      addOrReplaceImageLayer(data.imageDataUrl, 'signature', 'signature', 'ลายเซ็นจากมือถือ', false);
+      addOrReplaceImageLayer(
+        data.imageDataUrl,
+        'signature',
+        'signature',
+        copy.step2.defaultNames.sigFromMobile,
+        false,
+      );
       setDesignTab('signature');
     } else {
       setSourcePhotoUrl(data.imageDataUrl);
@@ -1101,11 +1325,11 @@ export function CustomerPortal() {
       setActiveAiStyleKey(null);
       setRerolledStyleKeys({});
       setAiError(null);
-      addOrReplaceImageLayer(data.imageDataUrl, 'artwork', 'sketch', 'รูปจากมือถือ', true);
+      addOrReplaceImageLayer(data.imageDataUrl, 'artwork', 'sketch', copy.step2.defaultNames.photoFromMobile, true);
     }
-    setQrReceivedToast('รับรูปจากมือถือแล้ว!');
+    setQrReceivedNotice(true);
     window.setTimeout(() => {
-      setQrReceivedToast((prev) => (prev === 'รับรูปจากมือถือแล้ว!' ? null : prev));
+      setQrReceivedNotice(false);
     }, 4000);
   };
 
@@ -1177,9 +1401,9 @@ export function CustomerPortal() {
             body: JSON.stringify({ uploadId: data.uploadId }),
           }).catch(() => {});
           setPaymentSlipDataUrl(data.imageDataUrl);
-          setSlipQrReceivedToast('รับสลิปจากมือถือแล้ว!');
+          setSlipQrReceivedNotice(true);
           window.setTimeout(() => {
-            setSlipQrReceivedToast((prev) => (prev === 'รับสลิปจากมือถือแล้ว!' ? null : prev));
+            setSlipQrReceivedNotice(false);
           }, 4000);
         }
       } catch {
@@ -1219,27 +1443,82 @@ export function CustomerPortal() {
     return '@woodcraft.nfc';
   })();
 
+  const renderLanguageSwitcher = (showAutoToggle: boolean) => (
+    <div
+      className="inline-flex items-center gap-1 rounded-full border border-stone-200/90 bg-white/95 p-1 shadow-2xs backdrop-blur-xs"
+      onMouseEnter={showAutoToggle ? () => setLandingPaused(true) : undefined}
+      onMouseLeave={showAutoToggle ? () => setLandingPaused(false) : undefined}
+    >
+      <Globe className="ml-1.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+      {CUSTOMER_LANG_ORDER.map((code) => {
+        const isActive = lang === code;
+        return (
+          <button
+            key={code}
+            type="button"
+            onClick={() => selectLanguage(code)}
+            className={`relative overflow-hidden rounded-full px-2.5 py-1 text-[11px] font-bold transition ${
+              isActive
+                ? 'bg-amber-700 text-white shadow-2xs'
+                : 'text-stone-600 hover:bg-stone-100 hover:text-stone-900'
+            }`}
+          >
+            <span>{CUSTOMER_LANG_META[code].shortLabel}</span>
+            {showAutoToggle && isActive && autoCycle && !landingPaused && (
+              <span
+                key={`cycle-${lang}`}
+                className="animate-lang-cycle-bar pointer-events-none absolute inset-x-1.5 bottom-0.5 h-[2px] rounded-full bg-amber-200"
+              />
+            )}
+          </button>
+        );
+      })}
+      {showAutoToggle && (
+        <button
+          type="button"
+          onClick={() => setAutoCycle((prev) => !prev)}
+          title={autoCycle ? copy.header.autoCycleOn : copy.header.autoCycleOff}
+          aria-label={autoCycle ? copy.header.autoCycleOn : copy.header.autoCycleOff}
+          className={`flex h-6 w-6 items-center justify-center rounded-full transition ${
+            autoCycle
+              ? 'bg-amber-50 text-amber-800 hover:bg-amber-100'
+              : 'text-stone-400 hover:bg-stone-100 hover:text-stone-700'
+          }`}
+        >
+          {autoCycle ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+        </button>
+      )}
+    </div>
+  );
+
+  const nfcTotalPrice = catalog.keychainPrice + catalog.nfcAddonPrice;
+  const activeSocialPreview = copy.landing.socialPreviews[activeDemoSocial];
+
   return (
     <div
       className={`bg-[#FBF6EE] text-stone-900 ${
-        step === 'landing' ? 'min-h-screen lg:h-screen lg:overflow-hidden' : 'min-h-screen'
+        step === 'landing'
+          ? 'relative min-h-dvh lg:h-dvh lg:overflow-x-hidden lg:overflow-y-auto'
+          : 'min-h-dvh'
       }`}
     >
       {/* Clean Customer Header (shown during Steps 1-3 & Success) */}
       {step !== 'landing' && (
-        <header className="sticky top-0 z-30 border-b border-amber-200/70 bg-white/90 px-4 py-3 backdrop-blur-md">
-          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3">
+        <header className="sticky top-0 z-30 border-b border-amber-200/70 bg-white/90 px-4 py-2 backdrop-blur-md lg:px-8">
+          <div className="mx-auto flex w-full flex-wrap items-center justify-between gap-2.5">
             <button
               type="button"
               onClick={() => setStep('landing')}
               className="flex items-center gap-2.5 text-left"
             >
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-700 text-white shadow-xs">
-                <Flame className="h-5 w-5" />
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-amber-700 text-white shadow-xs">
+                <Flame className="h-4 w-4" />
               </div>
               <div>
                 <div className="text-sm font-bold text-stone-900">{catalog.shopName}</div>
-                <div className="text-[11px] text-stone-500">{catalog.boothInfo}</div>
+                <div className="text-[11px] text-stone-500">
+                  {lang === 'th' ? catalog.boothInfo : copy.landing.boothLine}
+                </div>
               </div>
             </button>
 
@@ -1247,9 +1526,9 @@ export function CustomerPortal() {
               <div className="flex items-center gap-1.5 text-xs">
                 {(
                   [
-                    [1, '1. เลือกทรงไม้'],
-                    [2, '2. ออกแบบ'],
-                    [3, '3. ยืนยันสั่งทำ'],
+                    [1, copy.header.step1],
+                    [2, copy.header.step2],
+                    [3, copy.header.step3],
                   ] as const
                 ).map(([num, label]) => (
                   <div
@@ -1269,7 +1548,38 @@ export function CustomerPortal() {
               </div>
             )}
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {renderLanguageSwitcher(false)}
+              {step !== 'success' && (
+                confirmStartOver ? (
+                  <div className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px]">
+                    <span className="font-bold text-rose-800">{copy.header.startOverConfirm}</span>
+                    <button
+                      type="button"
+                      onClick={handleStartOverAll}
+                      className="rounded-lg bg-rose-600 px-2 py-0.5 font-bold text-white hover:bg-rose-700"
+                    >
+                      {copy.header.confirmYes}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmStartOver(false)}
+                      className="rounded-lg bg-white px-2 py-0.5 font-semibold text-stone-600 ring-1 ring-stone-200 hover:bg-stone-50"
+                    >
+                      {copy.header.confirmCancel}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmStartOver(true)}
+                    className="inline-flex items-center gap-1 rounded-xl border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-600 transition hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>{copy.header.startOverBtn}</span>
+                  </button>
+                )
+              )}
               {step !== 'success' && cartItems.length > 0 && step !== 3 && (
                 <button
                   type="button"
@@ -1277,12 +1587,12 @@ export function CustomerPortal() {
                   className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-emerald-800"
                 >
                   <ShoppingBag className="h-3.5 w-3.5" />
-                  ตะกร้า ({cartItems.length} แบบ)
+                  {copy.header.cartCount(cartItems.length)}
                 </button>
               )}
               {step !== 'success' && (
                 <div className="rounded-xl bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-900 ring-1 ring-amber-200">
-                  รวม: ฿{(step === 3 ? grandTotal : subtotalPrice).toLocaleString()}
+                  {copy.header.totalPrefix} ฿{(step === 3 ? grandTotal : subtotalPrice).toLocaleString()}
                 </div>
               )}
             </div>
@@ -1290,135 +1600,341 @@ export function CustomerPortal() {
         </header>
       )}
 
-      {/* VIEW 0: SINGLE-SCREEN KIOSK WELCOME SCREEN */}
+      {/* VIEW 0: BALANCED 2-COLUMN KIOSK LANDING WITH POSTER PROMOTION */}
       {step === 'landing' && (
-        <main className="mx-auto grid min-h-screen max-w-7xl items-center gap-6 px-5 py-5 lg:h-screen lg:grid-cols-12 lg:gap-8 lg:px-10 lg:py-6">
-          {/* Left: Brand, Prices, Single CTA Button & Scannable LINE QR */}
-          <div className="flex flex-col justify-center space-y-4 lg:col-span-6">
-            <div className="flex items-center gap-3">
-              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-amber-700 text-white shadow-sm">
-                <Flame className="h-6 w-6" />
-              </div>
-              <div>
-                <div className="text-base font-extrabold text-stone-900">{catalog.shopName}</div>
-                <div className="text-xs font-medium text-amber-800">{catalog.boothInfo}</div>
-              </div>
-            </div>
+        <>
+          {/* Subtle decorative concentric NFC arcs in top-right background */}
+          <div className="pointer-events-none absolute -right-24 -top-24 hidden h-96 w-96 rounded-full border border-dashed border-[#DFCBB3]/70 lg:block" />
+          <div className="pointer-events-none absolute -right-10 -top-10 hidden h-64 w-64 rounded-full border border-[#DFCBB3]/50 lg:block" />
 
-            <div>
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-3 py-1 text-[11px] font-bold text-amber-900">
-                <Sparkles className="h-3.5 w-3.5" />
-                ออกแบบเองง่ายๆ ใน 3 ขั้นตอน • รอรับได้ทันที
-              </span>
-              <h1 className="mt-2.5 text-2xl font-extrabold leading-snug text-stone-900 sm:text-3xl xl:text-4xl">
-                {catalog.shopTagline}
-              </h1>
-              <p className="mt-2 text-xs leading-relaxed text-stone-600 sm:text-sm">
-                เลือกรูปถ่าย วาดการ์ตูน เซ็นชื่อสด หรือใส่ข้อความได้เองบนจอ แล้วส่งเข้าคิวเครื่องเลเซอร์ทันที
-              </p>
-            </div>
-
-            {/* Compact 3-Product Price Strip */}
-            <div className="grid grid-cols-3 gap-2.5">
-              <div className="rounded-2xl border border-stone-200 bg-white p-3 shadow-2xs">
-                <div className="text-[11px] font-semibold text-stone-500">พวงกุญแจไม้</div>
-                <div className="mt-0.5 text-lg font-extrabold text-stone-900 sm:text-xl">฿{catalog.keychainPrice}</div>
-                <div className="text-[10px] text-stone-400">เลือกได้ 5 ทรง</div>
-              </div>
-              <div className="relative rounded-2xl border-2 border-amber-600 bg-amber-50/70 p-3 shadow-xs">
-                <span className="absolute -top-2.5 right-2 rounded-full bg-amber-700 px-2 py-0.5 text-[9px] font-bold text-white">
-                  ขายดี
-                </span>
-                <div className="text-[11px] font-bold text-amber-900">พวงกุญแจ + NFC</div>
-                <div className="mt-0.5 text-lg font-extrabold text-amber-800 sm:text-xl">
-                  ฿{catalog.keychainPrice + catalog.nfcAddonPrice}
+          <main className="relative mx-auto grid min-h-dvh w-full items-center gap-5 px-5 py-3 lg:h-dvh lg:grid-cols-12 lg:gap-6 lg:px-7 lg:py-4 xl:gap-8 xl:px-10 xl:py-5">
+            {/* LEFT: Brand, Language Switcher, Poster Hero, 3-Price Strip, Big CTA & LINE QR */}
+            <div className="flex flex-col justify-center space-y-3 lg:col-span-6 xl:space-y-4 2xl:space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[#2B1D14] text-amber-200 shadow-sm xl:h-12 xl:w-12">
+                    <Flame className="h-5 w-5 xl:h-6 xl:w-6" />
+                  </div>
+                  <div>
+                    <div className="text-sm font-extrabold text-[#2B1D14] sm:text-base xl:text-lg">
+                      {catalog.shopName}
+                    </div>
+                    <div className="text-[11px] font-medium text-[#9E4F1B] xl:text-sm">
+                      {lang === 'th' ? catalog.boothInfo : copy.landing.boothLine}
+                    </div>
+                  </div>
                 </div>
-                <div className="text-[10px] text-amber-700">แตะมือถือเปิดลิงก์</div>
+                {renderLanguageSwitcher(true)}
               </div>
-              <div className="rounded-2xl border border-stone-200 bg-white p-3 shadow-2xs">
-                <div className="text-[11px] font-semibold text-stone-500">ที่รองแก้วไม้</div>
-                <div className="mt-0.5 text-lg font-extrabold text-stone-900 sm:text-xl">฿{catalog.coasterPrice}</div>
-                <div className="text-[10px] text-stone-400">หลุมกลม 9 ซม.</div>
+
+              <div
+                className="min-h-[112px] sm:min-h-[120px] xl:min-h-[148px]"
+                onMouseEnter={() => setLandingPaused(true)}
+                onMouseLeave={() => setLandingPaused(false)}
+              >
+                <div key={lang} className="animate-lang-swap">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-[#9E4F1B] xl:text-xs">
+                      <span>⚡</span>
+                      <span>{copy.landing.nfcSpotlightPill}</span>
+                    </span>
+                    <span className="inline-flex items-center rounded-full border border-[#E5D3BC] bg-white px-2.5 py-0.5 text-[11px] font-bold text-[#5A4232] xl:text-xs">
+                      {copy.landing.freeBackLogoPill}
+                    </span>
+                  </div>
+                  <h1 className="mt-1.5 text-2xl font-black leading-[1.08] tracking-tight text-[#2B1D14] sm:text-3xl xl:text-[44px] 2xl:text-[52px]">
+                    {copy.landing.heroTitleLead}{' '}
+                    <span className="text-[#C96A2B]">{copy.landing.heroTitleAccent}</span>
+                  </h1>
+                  <div className="mt-1 text-sm font-extrabold text-[#4A3222] xl:text-lg 2xl:text-xl">
+                    {copy.landing.heroSubHeadline}
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-xs leading-snug text-stone-600 xl:text-sm 2xl:text-base">
+                    {copy.landing.heroSubtitle}
+                  </p>
+                </div>
+              </div>
+
+              {/* Compact 3-Product Price Strip */}
+              <div className="grid grid-cols-3 gap-3">
+                <div className="rounded-2xl border border-stone-200 bg-white px-3.5 py-2.5 shadow-2xs xl:px-4 xl:py-3.5">
+                  <div
+                    key={`kc-t-${lang}`}
+                    className="animate-lang-swap text-[11px] font-semibold text-stone-500 xl:text-sm"
+                  >
+                    {copy.landing.keychainTitle}
+                  </div>
+                  <div className="mt-0.5 text-xl font-extrabold text-stone-900 xl:text-2xl 2xl:text-3xl">
+                    ฿{catalog.keychainPrice}
+                  </div>
+                  <div
+                    key={`kc-s-${lang}`}
+                    className="animate-lang-swap text-[10px] text-stone-400 xl:text-xs"
+                  >
+                    {copy.landing.keychainSub}
+                  </div>
+                </div>
+                <div className="relative rounded-2xl border-2 border-[#C96A2B] bg-amber-50/80 px-3.5 py-2.5 shadow-xs xl:px-4 xl:py-3.5">
+                  <span
+                    key={`nfc-b-${lang}`}
+                    className="animate-lang-swap absolute -top-2.5 right-2 rounded-full bg-[#C96A2B] px-2 py-0.5 text-[9px] font-bold text-white xl:text-[10px]"
+                  >
+                    {copy.landing.nfcBestSeller}
+                  </span>
+                  <div
+                    key={`nfc-t-${lang}`}
+                    className="animate-lang-swap text-[11px] font-bold text-[#6E3611] xl:text-sm"
+                  >
+                    {copy.landing.nfcCardTitle}
+                  </div>
+                  <div className="mt-0.5 text-xl font-extrabold text-[#A94E18] xl:text-2xl 2xl:text-3xl">
+                    ฿{nfcTotalPrice}
+                  </div>
+                  <div
+                    key={`nfc-s-${lang}`}
+                    className="animate-lang-swap text-[10px] text-[#9E4F1B] xl:text-xs"
+                  >
+                    {copy.landing.nfcCardSub}
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-stone-200 bg-white px-3.5 py-2.5 shadow-2xs xl:px-4 xl:py-3.5">
+                  <div
+                    key={`co-t-${lang}`}
+                    className="animate-lang-swap text-[11px] font-semibold text-stone-500 xl:text-sm"
+                  >
+                    {copy.landing.coasterTitle}
+                  </div>
+                  <div className="mt-0.5 text-xl font-extrabold text-stone-900 xl:text-2xl 2xl:text-3xl">
+                    ฿{catalog.coasterPrice}
+                  </div>
+                  <div
+                    key={`co-s-${lang}`}
+                    className="animate-lang-swap text-[10px] text-stone-400 xl:text-xs"
+                  >
+                    {copy.landing.coasterSub}
+                  </div>
+                </div>
+              </div>
+
+              {/* ONE Single Primary Tactile Button */}
+              <button
+                type="button"
+                onClick={() => startFromLanding('keychain', true)}
+                className="flex w-full items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-[#C96A2B] to-[#A94E18] px-6 py-3.5 text-base font-extrabold text-white shadow-lg transition hover:from-[#D67534] hover:to-[#B8571D] active:scale-[0.99] xl:py-4 xl:text-xl 2xl:py-5"
+              >
+                <span key={`cta-${lang}`} className="animate-lang-swap">
+                  {copy.landing.startCta}
+                </span>
+                <ArrowRight className="h-5 w-5 xl:h-6 xl:w-6" />
+              </button>
+
+              {/* Scannable Add LINE QR Code Card */}
+              <div className="flex items-center gap-3.5 rounded-2xl border border-emerald-200 bg-white p-3 shadow-xs xl:p-4">
+                <div className="flex h-[76px] w-[76px] shrink-0 items-center justify-center rounded-xl border border-emerald-200 bg-white p-1 xl:h-24 xl:w-24">
+                  {lineQrDataUrl ? (
+                    <img src={lineQrDataUrl} alt="QR Code Add LINE" className="h-full w-full object-contain" />
+                  ) : (
+                    <div className="h-full w-full rounded bg-stone-100" />
+                  )}
+                </div>
+                <div key={`line-${lang}`} className="animate-lang-swap min-w-0 flex-1">
+                  <span className="inline-flex items-center rounded-full bg-[#06C755] px-2.5 py-0.5 text-[10px] font-bold text-white xl:text-[11px]">
+                    {copy.landing.lineBadge}
+                  </span>
+                  <div className="mt-1 text-sm font-bold text-stone-900 xl:text-base">
+                    {copy.landing.lineTitle(lineIdDisplay)}
+                  </div>
+                  <p className="mt-0.5 text-xs text-stone-500 xl:text-sm">{copy.landing.lineSub}</p>
+                </div>
               </div>
             </div>
 
-            {/* ONE Single Primary Tactile Button */}
-            <button
-              type="button"
-              onClick={() => startFromLanding('keychain', true)}
-              className="flex w-full items-center justify-center gap-2.5 rounded-2xl bg-amber-700 px-6 py-4 text-base font-extrabold text-white shadow-lg transition hover:bg-amber-800 active:scale-[0.99] sm:text-lg"
+            {/* RIGHT: Full-Height 3-Card Photo Bento + Compact Floating Live NFC Profile Card */}
+            <div
+              className="grid gap-3 sm:grid-cols-2 lg:col-span-6 lg:h-[calc(100dvh-2rem)] lg:grid-rows-12 xl:h-[calc(100dvh-2.5rem)] xl:gap-4"
+              onMouseEnter={() => setLandingPaused(true)}
+              onMouseLeave={() => setLandingPaused(false)}
             >
-              แตะเพื่อเริ่มออกแบบเลย
-              <ArrowRight className="h-5 w-5" />
-            </button>
+              {/* Top Hero Bento Card: NFC Tap Photo + Floating Live Tap & Pop Card */}
+              <div className="relative min-h-[240px] overflow-hidden rounded-3xl border border-[#DFCBB3] bg-[#1B120C] shadow-md sm:col-span-2 lg:row-span-7 lg:min-h-0">
+                <img
+                  src={withUrlBase('/promo/nfc-keychain-tap.jpg')}
+                  alt={copy.landing.step1Title}
+                  className="absolute inset-0 h-full w-full object-cover opacity-90"
+                />
+                <div className="absolute inset-0 bg-gradient-to-r from-[#18100B]/75 via-[#18100B]/25 to-[#18100B]/85" />
+                <div className="absolute inset-0 bg-gradient-to-t from-[#18100B]/85 via-transparent to-[#18100B]/35" />
 
-            {/* Scannable Add LINE QR Code Card (no outbound click away from kiosk) */}
-            <div className="flex items-center gap-4 rounded-2xl border border-emerald-200 bg-white p-3.5 shadow-xs">
-              <div className="flex h-22 w-22 shrink-0 items-center justify-center rounded-xl border border-emerald-200 bg-white p-1">
-                {lineQrDataUrl ? (
-                  <img src={lineQrDataUrl} alt="QR Code Add LINE" className="h-full w-full object-contain" />
-                ) : (
-                  <div className="h-full w-full rounded bg-stone-100" />
-                )}
-              </div>
-              <div className="min-w-0 flex-1">
-                <span className="inline-flex items-center rounded-full bg-[#06C755] px-2.5 py-0.5 text-[10px] font-bold text-white">
-                  LINE • SCAN TO ADD
-                </span>
-                <div className="mt-1 text-sm font-bold text-stone-900">
-                  สแกน QR ด้วยมือถือเพื่อ Add LINE ร้าน ({lineIdDisplay})
+                {/* Left Side: Pulsing NFC Wave Pill + Caption */}
+                <div className="relative z-10 flex h-full flex-col justify-between p-4 sm:pr-[244px] xl:p-5 xl:pr-[295px] 2xl:pr-[325px]">
+                  <div className="flex items-center gap-2">
+                    <div className="relative flex h-8 w-8 shrink-0 items-center justify-center">
+                      <span className="animate-nfc-ripple absolute inset-0 rounded-full border-2 border-amber-300/75" />
+                      <span className="animate-nfc-ripple-delayed absolute inset-0 rounded-full border border-amber-200/50" />
+                      <span className="relative flex h-6 w-6 items-center justify-center rounded-full bg-[#C96A2B] text-white shadow-sm">
+                        <Wifi className="h-3.5 w-3.5" />
+                      </span>
+                    </div>
+                    <span
+                      key={`pop-${lang}`}
+                      className="animate-lang-swap rounded-full bg-[#C96A2B] px-2.5 py-1 text-[11px] font-extrabold text-white shadow-sm xl:text-xs"
+                    >
+                      ⚡ {copy.landing.popIn1s}
+                    </span>
+                  </div>
+
+                  <div key={`s1-${lang}`} className="animate-lang-swap max-w-xs text-white xl:max-w-sm">
+                    <div className="text-sm font-extrabold text-amber-100 sm:text-base xl:text-lg">
+                      {copy.landing.step1Title}
+                    </div>
+                    <div className="mt-0.5 text-[11px] font-medium text-stone-200 xl:text-xs">
+                      {copy.landing.step1Sub}
+                    </div>
+                  </div>
                 </div>
-                <p className="mt-0.5 text-[11px] text-stone-500">
-                  ส่งรูปถ่ายจากมือถือเข้าแชทร้าน หรือสอบถามคิวงานเพิ่มเติมได้ทันที
-                </p>
+
+                {/* Right Side: Sleek Compact Floating NFC Profile Card (content-sized, zero clipping) */}
+                <div className="absolute bottom-2.5 right-2.5 top-2.5 z-10 hidden w-[216px] flex-col justify-center sm:flex xl:right-3.5 xl:w-[265px] 2xl:w-[295px]">
+                  <div className="overflow-hidden rounded-2xl border border-white/25 bg-white/95 p-2.5 shadow-2xl backdrop-blur-md xl:p-3">
+                    <div className="flex items-center justify-between gap-1.5 rounded-xl bg-[#2B1D14] px-2 py-1 text-white">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <Wifi className="h-3 w-3 shrink-0 text-amber-300" />
+                        <span className="truncate text-[9px] font-bold">{copy.landing.phoneNotifTitle}</span>
+                      </div>
+                      <span className="shrink-0 rounded-full bg-[#C96A2B] px-1.5 py-0.5 text-[8px] font-extrabold text-white">
+                        {copy.landing.phoneNotifBadge}
+                      </span>
+                    </div>
+
+                    <div className="mt-1.5 flex items-center gap-2 px-0.5">
+                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-amber-200 bg-[#FBE8D3]">
+                        <svg viewBox="0 0 40 40" className="h-5 w-5">
+                          <circle cx="20" cy="21" r="10" fill="#FFD9C0" />
+                          <path d="M10 19c0-7 5-12 10-12s10 5 10 12c-2-4-5-6-10-6s-8 2-10 6z" fill="#3B2417" />
+                          <circle cx="16.5" cy="21" r="1.3" fill="#2B1D14" />
+                          <circle cx="23.5" cy="21" r="1.3" fill="#2B1D14" />
+                          <path d="M17.5 24.5c1.5 1.5 3.5 1.5 5 0" stroke="#2B1D14" strokeWidth="1.4" fill="none" strokeLinecap="round" />
+                        </svg>
+                      </div>
+                      <div className="min-w-0">
+                        <div
+                          key={`fpn-${lang}`}
+                          className="animate-lang-swap truncate text-[10.5px] font-extrabold text-stone-900"
+                        >
+                          {copy.landing.phoneProfileName}
+                        </div>
+                        <div className="truncate font-mono text-[8px] text-stone-500">woodcraft.nfc/pim</div>
+                      </div>
+                    </div>
+
+                    <div className="mt-1.5 space-y-1">
+                      {(
+                        [
+                          { id: 'facebook', label: 'Facebook', badge: 'f', color: 'bg-[#1877F2]' },
+                          { id: 'instagram', label: 'Instagram', badge: 'IG', color: 'bg-gradient-to-tr from-[#F58529] via-[#DD2A7B] to-[#8134AF]' },
+                          { id: 'tiktok', label: 'TikTok', badge: '♪', color: 'bg-stone-900' },
+                          { id: 'spotify', label: 'Spotify', badge: '♫', color: 'bg-[#1DB954]' },
+                        ] as const
+                      ).map((item) => {
+                        const isSelected = activeDemoSocial === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => setActiveDemoSocial(item.id)}
+                            className={`flex w-full items-center justify-between rounded-lg border px-2 py-0.5 text-left transition ${
+                              isSelected
+                                ? 'border-[#1877F2] bg-sky-50 ring-1 ring-[#1877F2]/30'
+                                : 'border-stone-200 bg-white hover:bg-stone-50'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`flex h-4 w-4 items-center justify-center rounded text-[9px] font-black text-white ${item.color}`}
+                              >
+                                {item.badge}
+                              </span>
+                              <span className="text-[10px] font-bold text-stone-900">{item.label}</span>
+                            </div>
+                            {isSelected ? (
+                              <span className="rounded-full bg-[#1877F2] px-1.5 py-0.5 text-[7.5px] font-extrabold text-white">
+                                {copy.landing.phoneTapPill}
+                              </span>
+                            ) : (
+                              <span className="text-[9.5px] text-stone-400">↗</span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div
+                      key={`fprev-${lang}-${activeDemoSocial}`}
+                      className="animate-lang-swap mt-1.5 flex items-center justify-between gap-1 rounded-lg border border-sky-200 bg-sky-50/90 px-2 py-1"
+                    >
+                      <span className="truncate text-[9px] font-bold text-sky-950">
+                        {activeSocialPreview.title}
+                      </span>
+                      <span className="shrink-0 rounded bg-sky-600 px-1.5 py-0.5 text-[7.5px] font-bold text-white">
+                        {activeSocialPreview.cta}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Bottom-Left Bento Card: Real Cartoon & Signature Keychains */}
+              <div className="relative min-h-[140px] overflow-hidden rounded-2xl border border-amber-200/80 bg-white shadow-xs lg:row-span-5 lg:min-h-0">
+                <img
+                  src={withUrlBase('/promo/hero-keychains.jpg')}
+                  alt={copy.landing.showcaseKeychainLabel}
+                  className="h-full w-full object-cover"
+                />
+                <span
+                  key={`b1t-${lang}`}
+                  className="animate-lang-swap absolute right-2.5 top-2.5 rounded-full bg-[#2B1D14]/85 px-2.5 py-0.5 text-[10px] font-bold text-amber-200 backdrop-blur-xs"
+                >
+                  {copy.landing.freeBackBadgeShort}
+                </span>
+                <span
+                  key={`b1b-${lang}`}
+                  className="animate-lang-swap absolute bottom-2.5 left-2.5 rounded-full bg-white/95 px-3 py-1 text-[11px] font-bold text-stone-900 shadow-xs backdrop-blur-xs"
+                >
+                  {copy.landing.showcaseKeychainLabel}
+                </span>
+              </div>
+
+              {/* Bottom-Right Bento Card: Recessed Wood Coaster */}
+              <div className="relative min-h-[140px] overflow-hidden rounded-2xl border border-amber-200/80 bg-white shadow-xs lg:row-span-5 lg:min-h-0">
+                <img
+                  src={withUrlBase('/promo/product-coaster-square.jpg')}
+                  alt={copy.landing.showcaseCoasterLabel}
+                  className="h-full w-full object-cover"
+                />
+                <span
+                  key={`b2t-${lang}`}
+                  className="animate-lang-swap absolute right-2.5 top-2.5 rounded-full bg-[#C96A2B]/90 px-2.5 py-0.5 text-[10px] font-bold text-white backdrop-blur-xs"
+                >
+                  {copy.landing.readyBadgeShort}
+                </span>
+                <span
+                  key={`b2b-${lang}`}
+                  className="animate-lang-swap absolute bottom-2.5 left-2.5 rounded-full bg-white/95 px-3 py-1 text-[11px] font-bold text-stone-900 shadow-xs backdrop-blur-xs"
+                >
+                  {copy.landing.showcaseCoasterLabel}
+                </span>
               </div>
             </div>
-          </div>
-
-          {/* Right: Viewport-Fitted Product Showcase Bento */}
-          <div className="grid h-80 grid-cols-2 grid-rows-3 gap-3 sm:h-96 lg:col-span-6 lg:h-[calc(100vh-4rem)] lg:max-h-[720px]">
-            <div className="relative col-span-2 row-span-2 overflow-hidden rounded-3xl border border-amber-200/70 bg-white shadow-sm">
-              <img
-                src={withUrlBase('/promo/hero-keychains.jpg')}
-                alt="พวงกุญแจไม้เลเซอร์การ์ตูน"
-                className="h-full w-full object-cover"
-              />
-              <span className="absolute bottom-3 left-3 rounded-full bg-white/90 px-3 py-1 text-xs font-bold text-stone-900 shadow-xs backdrop-blur-xs">
-                พวงกุญแจไม้การ์ตูน & ลายเซ็น
-              </span>
-            </div>
-
-            <div className="relative overflow-hidden rounded-2xl border border-amber-200/70 bg-white shadow-xs">
-              <img
-                src={withUrlBase('/promo/nfc-keychain-tap.jpg')}
-                alt="แตะชิป NFC กับมือถือ"
-                className="h-full w-full object-cover"
-              />
-              <span className="absolute bottom-2 left-2 rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-bold text-stone-900 shadow-xs">
-                แตะ NFC เปิดลิงก์
-              </span>
-            </div>
-
-            <div className="relative overflow-hidden rounded-2xl border border-amber-200/70 bg-white shadow-xs">
-              <img
-                src={withUrlBase('/promo/product-coaster-square.jpg')}
-                alt="ที่รองแก้วไม้หลุมวงกลม"
-                className="h-full w-full object-cover"
-              />
-              <span className="absolute bottom-2 left-2 rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-bold text-stone-900 shadow-xs">
-                ที่รองแก้วหลุมกลม
-              </span>
-            </div>
-          </div>
-        </main>
+          </main>
+        </>
       )}
 
       {/* STEP 1: CHOOSE PRODUCT & WOOD BLANK */}
       {step === 1 && (
-        <main className="mx-auto max-w-4xl space-y-6 px-4 py-8">
+        <main className="mx-auto w-full space-y-4 px-5 py-5 lg:px-8 lg:py-6">
           <div>
-            <h1 className="text-2xl font-bold text-stone-900">ขั้นตอนที่ 1: เลือกสินค้าและทรงแผ่นไม้</h1>
-            <p className="text-sm text-stone-500">เลือกประเภทสินค้า ทรงไม้ และตัวเลือก NFC ตามต้องการ</p>
+            <h1 className="text-2xl font-bold text-stone-900">{copy.step1.title}</h1>
+            <p className="text-sm text-stone-500">{copy.step1.subtitle}</p>
           </div>
 
           <div className="grid grid-cols-2 gap-3">
@@ -1436,8 +1952,10 @@ export function CustomerPortal() {
                     : 'border-stone-200 bg-white hover:bg-stone-50'
                 }`}
               >
-                <div className="text-sm font-bold text-stone-900">{catalog.keychainLabel}</div>
-                <div className="mt-1 text-xs text-stone-500">เริ่มต้น ฿{catalog.keychainPrice}</div>
+                <div className="text-sm font-bold text-stone-900">
+                  {getLocalizedCategoryLabel('keychain', catalog.keychainLabel, lang)}
+                </div>
+                <div className="mt-1 text-xs text-stone-500">{copy.step1.startingFrom(catalog.keychainPrice)}</div>
               </button>
             )}
             {catalog.enableCoasters && (
@@ -1454,16 +1972,18 @@ export function CustomerPortal() {
                     : 'border-stone-200 bg-white hover:bg-stone-50'
                 }`}
               >
-                <div className="text-sm font-bold text-stone-900">{catalog.coasterLabel}</div>
+                <div className="text-sm font-bold text-stone-900">
+                  {getLocalizedCategoryLabel('coaster', catalog.coasterLabel, lang)}
+                </div>
                 <div className="mt-1 text-xs text-stone-500">฿{catalog.coasterPrice}</div>
               </button>
             )}
           </div>
 
           {/* Presets Grid from Admin blankCatalog */}
-          <div className="rounded-2xl border border-stone-200 bg-white p-5">
-            <h2 className="mb-3 text-sm font-bold text-stone-800">เลือกรูปทรงแผ่นไม้และสต็อกคงเหลือ</h2>
-            <div className="grid gap-2.5 sm:grid-cols-2">
+          <div className="rounded-2xl border border-stone-200 bg-white p-4">
+            <h2 className="mb-3 text-sm font-bold text-stone-800">{copy.step1.shapesHeading}</h2>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {blankCatalog
                 .filter((b) => b.category === category && b.enabled)
                 .map((blank) => {
@@ -1478,8 +1998,12 @@ export function CustomerPortal() {
                         : catalog.keychainPrice;
                   const sizeText =
                     blank.category === 'coaster' && blank.innerCircleDiameterMm > 0
-                      ? `${(blank.widthMm / 10).toFixed(1)}×${(blank.heightMm / 10).toFixed(1)} ซม. • หลุม Ø ${(blank.innerCircleDiameterMm / 10).toFixed(1)} ซม.`
-                      : `${(blank.widthMm / 10).toFixed(1)}×${(blank.heightMm / 10).toFixed(1)} ซม.`;
+                      ? `${(blank.widthMm / 10).toFixed(1)}×${(blank.heightMm / 10).toFixed(1)} ${copy.step1.cmUnit} • ${copy.step1.recessLabel} ${(blank.innerCircleDiameterMm / 10).toFixed(1)} ${copy.step1.cmUnit}`
+                      : `${(blank.widthMm / 10).toFixed(1)}×${(blank.heightMm / 10).toFixed(1)} ${copy.step1.cmUnit}`;
+                  const displayLabel = getLocalizedBlankLabel(blank.id, blank.label, lang);
+                  const displaySub = preset?.subtitle
+                    ? getLocalizedPresetSubtitle(blank.id, preset.subtitle, lang)
+                    : '';
 
                   return (
                     <button
@@ -1497,10 +2021,10 @@ export function CustomerPortal() {
                     >
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-sm font-bold">{blank.label}</span>
+                          <span className="text-sm font-bold">{displayLabel}</span>
                           {soldOut ? (
                             <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-700">
-                              หมดชั่วคราว
+                              {copy.step1.soldOut}
                             </span>
                           ) : blank.stock > 0 ? (
                             <span
@@ -1510,17 +2034,17 @@ export function CustomerPortal() {
                                   : 'bg-emerald-100 text-emerald-800'
                               }`}
                             >
-                              เหลือ {blank.stock} ชิ้น
+                              {copy.step1.remaining(blank.stock)}
                             </span>
                           ) : (
                             <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
-                              พร้อมทำ
+                              {copy.step1.readyToMake}
                             </span>
                           )}
                         </div>
                         <div className="mt-0.5 text-xs text-stone-500">
                           {sizeText} • ฿{shapePrice}
-                          {preset?.subtitle ? ` (${preset.subtitle})` : ''}
+                          {displaySub ? ` (${displaySub})` : ''}
                         </div>
                       </div>
                       {active && !soldOut && <CheckCircle2 className="h-5 w-5 shrink-0 text-amber-700" />}
@@ -1533,7 +2057,7 @@ export function CustomerPortal() {
           {/* NFC Add-on (Keychain only) */}
           {category === 'keychain' && catalog.enableNfc && (
             <label
-              className={`flex items-center justify-between gap-4 rounded-2xl border-2 p-5 ${
+              className={`flex items-center justify-between gap-4 rounded-2xl border-2 p-4 ${
                 catalog.nfcStock === 0
                   ? 'cursor-not-allowed border-stone-200 bg-stone-100 opacity-65'
                   : 'cursor-pointer border-sky-200 bg-sky-50/70'
@@ -1545,20 +2069,18 @@ export function CustomerPortal() {
                 </div>
                 <div>
                   <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-sky-950">
-                    <span>ฝังชิป NFC อัจฉริยะ (+฿{catalog.nfcAddonPrice})</span>
+                    <span>{copy.step1.nfcAddonTitle(catalog.nfcAddonPrice)}</span>
                     {catalog.nfcStock === 0 ? (
                       <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-700">
-                        ชิป NFC หมดชั่วคราว
+                        {copy.step1.nfcSoldOut}
                       </span>
                     ) : catalog.nfcStock > 0 ? (
                       <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-800">
-                        เหลือ {catalog.nfcStock} ชิป
+                        {copy.step1.nfcRemaining(catalog.nfcStock)}
                       </span>
                     ) : null}
                   </div>
-                  <p className="mt-0.5 text-xs text-sky-800">
-                    แตะพวงกุญแจกับหลังมือถือเพื่อเปิด IG, LINE, เพลง Spotify หรือรูปความทรงจำได้ทันที
-                  </p>
+                  <p className="mt-0.5 text-xs text-sky-800">{copy.step1.nfcDesc}</p>
                 </div>
               </div>
               <input
@@ -1571,7 +2093,7 @@ export function CustomerPortal() {
             </label>
           )}
 
-          {/* Wood Tone */}
+          {/* Bottom Nav */}
           <div className="flex items-center justify-between pt-2">
             <button
               type="button"
@@ -1579,7 +2101,7 @@ export function CustomerPortal() {
               className="flex items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
             >
               <ArrowLeft className="h-4 w-4" />
-              กลับหน้าแรก
+              {copy.step1.backHome}
             </button>
             <button
               type="button"
@@ -1587,7 +2109,7 @@ export function CustomerPortal() {
               onClick={() => setStep(2)}
               className="flex items-center gap-2 rounded-xl bg-amber-700 px-6 py-3 text-sm font-bold text-white shadow-sm hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {selectedBlankSoldOut ? 'ทรงนี้หมดชั่วคราว กรุณาเลือกทรงอื่น' : `ถัดไป: ออกแบบลายเส้น (฿${unitPrice})`}
+              {selectedBlankSoldOut ? copy.step1.nextSoldOut : copy.step1.nextBtn(unitPrice)}
               <ArrowRight className="h-4 w-4" />
             </button>
           </div>
@@ -1596,9 +2118,9 @@ export function CustomerPortal() {
 
       {/* STEP 2: GUIDED CUSTOMIZER */}
       {step === 2 && (
-        <div className="mx-auto flex max-w-6xl flex-col gap-4 p-4 lg:flex-row">
+        <div className="mx-auto flex w-full flex-col gap-3 px-3 py-3 lg:h-[calc(100dvh-58px)] lg:flex-row lg:overflow-hidden lg:px-5">
           {/* Interactive Preview Canvas */}
-          <div className="flex flex-1 flex-col overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-xs">
+          <div className="flex min-h-[360px] flex-1 flex-col overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-xs lg:min-h-0">
             <KeychainCanvas
               wood={wood}
               layers={layers}
@@ -1606,6 +2128,7 @@ export function CustomerPortal() {
               viewMode="wood"
               imageCache={imageCacheRef.current}
               renderTick={renderTick}
+              lang={lang}
               onSelectLayer={handleSelectLayer}
               onUpdateLayer={(id, patch) =>
                 setLayers((prev) => prev.map((l) => (l.id === id ? ({ ...l, ...patch } as Layer) : l)))
@@ -1618,13 +2141,13 @@ export function CustomerPortal() {
           </div>
 
           {/* Simplified Customer Toolbox */}
-          <aside className="flex w-full shrink-0 flex-col rounded-2xl border border-stone-200 bg-white shadow-xs lg:w-96">
+          <aside className="flex min-h-0 w-full shrink-0 flex-col rounded-2xl border border-stone-200 bg-white shadow-xs lg:w-[390px] xl:w-[430px]">
             <div className="grid grid-cols-3 border-b border-stone-200 bg-stone-50 p-1">
               {(
                 [
-                  ['photo', 'รูป / การ์ตูน', <ImagePlus className="h-4 w-4" />],
-                  ['signature', 'เซ็นชื่อสด', <PenTool className="h-4 w-4" />],
-                  ['text', 'ชื่อ & ไอคอน', <Type className="h-4 w-4" />],
+                  ['photo', copy.step2.tabPhoto, <ImagePlus className="h-4 w-4" />],
+                  ['signature', copy.step2.tabSignature, <PenTool className="h-4 w-4" />],
+                  ['text', copy.step2.tabText, <Type className="h-4 w-4" />],
                 ] as const
               ).map(([id, label, icon]) => (
                 <button
@@ -1649,7 +2172,7 @@ export function CustomerPortal() {
                     {qrLoading ? (
                       <Loader2 className="h-5 w-5 animate-spin text-emerald-700" />
                     ) : qrSession?.qrDataUrl ? (
-                      <img src={qrSession.qrDataUrl} alt="QR ส่งรูปจากมือถือ" className="h-full w-full object-contain" />
+                      <img src={qrSession.qrDataUrl} alt={copy.step2.qrBadge} className="h-full w-full object-contain" />
                     ) : (
                       <QrCode className="h-7 w-7 text-stone-400" />
                     )}
@@ -1658,25 +2181,23 @@ export function CustomerPortal() {
                     <div className="flex items-center justify-between gap-1">
                       <span className="inline-flex items-center gap-1 rounded-full bg-emerald-700 px-2 py-0.5 text-[10px] font-bold text-white">
                         <Smartphone className="h-3 w-3" />
-                        สแกนส่งรูปจากมือถือ
+                        {copy.step2.qrBadge}
                       </span>
                       <button
                         type="button"
                         onClick={createQrUploadSession}
                         className="flex items-center gap-1 text-[10px] font-semibold text-emerald-800 hover:underline"
-                        title="สร้าง QR ใหม่"
+                        title={copy.step2.qrNewTitle}
                       >
                         <RefreshCw className="h-3 w-3" />
-                        QR ใหม่
+                        {copy.step2.qrNewBtn}
                       </button>
                     </div>
-                    <p className="mt-1 text-[11px] font-semibold leading-snug text-stone-800">
-                      เปิดกล้องมือถือสแกนเพื่อส่งรูปหรือลายเซ็นเข้าจอนี้ทันที (ไม่ต้องต่อสาย)
-                    </p>
-                    {qrReceivedToast && (
+                    <p className="mt-1 text-[11px] font-semibold leading-snug text-stone-800">{copy.step2.qrHint}</p>
+                    {qrReceivedNotice && (
                       <div className="mt-1.5 inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2 py-0.5 text-[10px] font-bold text-white">
                         <Check className="h-3 w-3" />
-                        {qrReceivedToast}
+                        {copy.step2.qrReceived}
                       </div>
                     )}
                   </div>
@@ -1691,7 +2212,7 @@ export function CustomerPortal() {
                     className="flex w-full items-center justify-center gap-2 rounded-xl border-2 border-dashed border-amber-400 bg-amber-50/50 py-3.5 text-xs font-bold text-amber-900 hover:bg-amber-50"
                   >
                     <Upload className="h-4 w-4" />
-                    อัปโหลดรูปของคุณ (คน / สัตว์เลี้ยง / โลโก้)
+                    {copy.step2.uploadPhotoBtn}
                   </button>
                   <input
                     ref={photoInputRef}
@@ -1706,7 +2227,7 @@ export function CustomerPortal() {
                       <div className="flex items-center justify-between gap-2">
                         <span className="flex items-center gap-1 font-bold text-stone-900">
                           <Sparkles className="h-3.5 w-3.5 text-amber-700" />
-                          แปลงภาพเป็นการ์ตูนอัตโนมัติ (AI)
+                          {copy.step2.aiTitle}
                         </span>
                         <span
                           className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
@@ -1715,7 +2236,7 @@ export function CustomerPortal() {
                               : 'bg-amber-100 text-amber-900'
                           }`}
                         >
-                          {catalog.aiAvailable ? 'AI การ์ตูนพร้อมใช้งาน' : 'รอตั้งค่า AI ที่หน้า Admin'}
+                          {catalog.aiAvailable ? copy.step2.aiReady : copy.step2.aiNotConfigured}
                         </span>
                       </div>
 
@@ -1723,18 +2244,19 @@ export function CustomerPortal() {
                         type="text"
                         value={aiHint}
                         onChange={(e) => setAiHint(e.target.value)}
-                        placeholder="คำสั่งเพิ่มเติมให้ AI (ไม่บังคับ) เช่น ใส่แว่น / ยิ้มกว้าง / วาดเฉพาะหน้า"
+                        placeholder={copy.step2.aiHintPlaceholder}
                         className="w-full rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-[11px] outline-none focus:border-amber-600"
                       />
 
                       {Object.keys(generatedStyleCache).length > 0 && (
                         <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800">
-                          เซฟภาพที่เจนไว้แล้ว — กดสลับดูสไตล์ที่เจนแล้วได้ฟรี ไม่เสียเครดิตเพิ่ม
+                          {copy.step2.aiCachedNotice}
                         </div>
                       )}
 
                       <div className="space-y-1.5">
-                        {catalog.styles.map((s) => {
+                        {catalog.styles.map((rawStyle) => {
+                          const s = getLocalizedStyle(rawStyle, lang);
                           const styleCacheKey = `${s.id}::${aiHint.trim()}`;
                           const isCached = Boolean(generatedStyleCache[styleCacheKey]);
                           const isActive = activeAiStyleKey === styleCacheKey && isCached;
@@ -1768,11 +2290,11 @@ export function CustomerPortal() {
                                   <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-700" />
                                 ) : isActive ? (
                                   <span className="shrink-0 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white">
-                                    ✓ กำลังใช้แบบนี้อยู่
+                                    {copy.step2.aiActivePill}
                                   </span>
                                 ) : isCached ? (
                                   <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
-                                    ✓ เจนแล้ว • กดสลับฟรี
+                                    {copy.step2.aiCachedPill}
                                   </span>
                                 ) : (
                                   <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
@@ -1783,9 +2305,7 @@ export function CustomerPortal() {
                               {isCached && !isLoading && (
                                 <div className="flex items-center justify-between border-t border-emerald-100 bg-white/75 px-3 py-1.5">
                                   <span className="text-[10px] text-emerald-700">
-                                    {rerollsRemaining > 0
-                                      ? 'ยังไม่ถูกใจ? ลองวาดใหม่ได้ 1 ครั้ง'
-                                      : 'เซฟภาพล่าสุดของรูปนี้ไว้แล้ว'}
+                                    {rerollsRemaining > 0 ? copy.step2.aiRerollReady : copy.step2.aiRerollDone}
                                   </span>
                                   {rerollsRemaining > 0 && (
                                     <button
@@ -1795,7 +2315,7 @@ export function CustomerPortal() {
                                       className="inline-flex items-center gap-1 rounded-md border border-stone-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-stone-700 hover:border-amber-500 hover:text-amber-800 disabled:opacity-50"
                                     >
                                       <RotateCcw className="h-2.5 w-2.5" />
-                                      วาดใหม่ (เหลือ {rerollsRemaining} ครั้ง)
+                                      {copy.step2.aiRerollBtn(rerollsRemaining)}
                                     </button>
                                   )}
                                 </div>
@@ -1809,13 +2329,13 @@ export function CustomerPortal() {
                   )}
 
                   <div className="space-y-2 rounded-xl bg-stone-50 p-3">
-                    <div className="font-bold text-stone-700">ปรับลายเส้นทันที (ไม่ต้องรอ AI):</div>
+                    <div className="font-bold text-stone-700">{copy.step2.instantTitle}</div>
                     <div className="grid grid-cols-3 gap-1.5">
                       {(
                         [
-                          ['sketch', 'สเก็ตช์รูปถ่าย'],
-                          ['threshold', 'โลโก้คมชัด'],
-                          ['stamp', 'ตรายางเข้ม'],
+                          ['sketch', copy.step2.instantModes.sketch],
+                          ['threshold', copy.step2.instantModes.threshold],
+                          ['stamp', copy.step2.instantModes.stamp],
                         ] as const
                       ).map(([mode, label]) => (
                         <button
@@ -1844,7 +2364,7 @@ export function CustomerPortal() {
                     className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-700 py-3 text-xs font-bold text-white hover:bg-amber-800"
                   >
                     <PenTool className="h-4 w-4" />
-                    เปิดกระดานเซ็นชื่อสดบนหน้าจอ
+                    {copy.step2.openSigPadBtn}
                   </button>
                   <button
                     type="button"
@@ -1852,7 +2372,7 @@ export function CustomerPortal() {
                     className="flex w-full items-center justify-center gap-2 rounded-xl border border-stone-300 bg-white py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
                   >
                     <Upload className="h-4 w-4" />
-                    อัปโหลดรูปลายเซ็นที่เขียนบนกระดาษ
+                    {copy.step2.uploadSigBtn}
                   </button>
                   <input
                     ref={sigInputRef}
@@ -1867,7 +2387,7 @@ export function CustomerPortal() {
               {designTab === 'text' && (
                 <div className="space-y-4">
                   <div>
-                    <label className="font-bold text-stone-800">เพิ่มชื่อ / ข้อความ</label>
+                    <label className="font-bold text-stone-800">{copy.step2.addTextLabel}</label>
                     <div className="mt-1.5 flex gap-2">
                       <input
                         type="text"
@@ -1876,7 +2396,7 @@ export function CustomerPortal() {
                         onKeyDown={(e) => {
                           if (e.key === 'Enter') handleAddText();
                         }}
-                        placeholder="พิมพ์ชื่อ เช่น Pim ♡"
+                        placeholder={copy.step2.textPlaceholder}
                         className="flex-1 rounded-xl border border-stone-300 px-3 py-2 outline-none focus:border-amber-600"
                       />
                       <button
@@ -1885,17 +2405,17 @@ export function CustomerPortal() {
                         className="flex items-center gap-1 rounded-xl bg-amber-700 px-3.5 font-bold text-white hover:bg-amber-800"
                       >
                         <Plus className="h-3.5 w-3.5" />
-                        เพิ่ม
+                        {copy.step2.addBtn}
                       </button>
                     </div>
                   </div>
 
                   <div>
                     <div className="flex items-center justify-between gap-1">
-                      <label className="font-bold text-stone-800">เลือกฟอนต์</label>
+                      <label className="font-bold text-stone-800">{copy.step2.fontLabel}</label>
                       {selectedLayer?.type === 'text' && (
                         <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
-                          กดเปลี่ยนฟอนต์ได้ทันที
+                          {copy.step2.fontQuickTip}
                         </span>
                       )}
                     </div>
@@ -1903,6 +2423,7 @@ export function CustomerPortal() {
                       {FONT_OPTIONS.map((f) => {
                         const activeFont =
                           selectedLayer?.type === 'text' ? selectedLayer.fontFamily : selectedFont;
+                        const locFont = getLocalizedFontOption(f, lang);
                         return (
                           <button
                             key={f.id}
@@ -1919,9 +2440,9 @@ export function CustomerPortal() {
                                 : 'border-stone-200 hover:bg-stone-50'
                             }`}
                           >
-                            <div className="truncate text-[10px] text-stone-500">{f.label}</div>
+                            <div className="truncate text-[10px] text-stone-500">{locFont.label}</div>
                             <div className="truncate text-sm" style={{ fontFamily: `"${f.fontFamily}", sans-serif` }}>
-                              {f.sample}
+                              {locFont.sample}
                             </div>
                           </button>
                         );
@@ -1932,14 +2453,14 @@ export function CustomerPortal() {
                   <div>
                     <label className="flex items-center gap-1 font-bold text-stone-800">
                       <Smile className="h-3.5 w-3.5 text-amber-600" />
-                      เพิ่มไอคอนน่ารัก
+                      {copy.step2.stickerLabel}
                     </label>
                     <div className="mt-1.5 grid grid-cols-5 gap-1.5">
                       {LASER_STICKERS.slice(0, 15).map((st) => (
                         <button
                           key={st.id}
                           type="button"
-                          title={st.label}
+                          title={getLocalizedStickerLabel(st.id, st.label, lang)}
                           onClick={() => handleAddSticker(st)}
                           className="flex items-center justify-center rounded-lg border border-stone-200 p-2 hover:border-amber-500 hover:bg-amber-50"
                         >
@@ -1964,7 +2485,9 @@ export function CustomerPortal() {
               {selectedLayer && (
                 <div className="space-y-2.5 rounded-xl border border-amber-200 bg-amber-50/70 p-3">
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-amber-950">กำลังเลือก: {selectedLayer.name}</span>
+                    <span className="font-bold text-amber-950">
+                      {copy.step2.selectedPrefix} {getLocalizedLayerDisplayName(selectedLayer, lang)}
+                    </span>
                     <button
                       type="button"
                       onClick={() => {
@@ -1974,13 +2497,15 @@ export function CustomerPortal() {
                       className="flex items-center gap-1 text-[11px] font-semibold text-rose-600 hover:underline"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
-                      ลบชิ้นนี้
+                      {copy.step2.deleteLayerBtn}
                     </button>
                   </div>
                   {selectedLayer.type === 'text' && (
                     <div className="space-y-2.5 border-t border-amber-200/80 pt-2">
                       <div>
-                        <label className="text-[10px] font-semibold text-stone-600">ข้อความบนไม้</label>
+                        <label className="text-[10px] font-semibold text-stone-600">
+                          {copy.step2.textOnWoodLabel}
+                        </label>
                         <input
                           type="text"
                           value={selectedLayer.text}
@@ -1991,44 +2516,50 @@ export function CustomerPortal() {
 
                       <div>
                         <div className="flex items-center justify-between text-[10px] font-semibold text-stone-600">
-                          <span>เปลี่ยนฟอนต์</span>
+                          <span>{copy.step2.changeFontLabel}</span>
                           <select
                             value={selectedLayer.fontFamily}
                             onChange={(e) => handleUpdateSelectedTextLayer({ fontFamily: e.target.value })}
                             className="max-w-44 rounded-lg border border-stone-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-stone-800 outline-none focus:border-amber-600"
                           >
-                            {FONT_OPTIONS.map((f) => (
-                              <option key={f.id} value={f.fontFamily}>
-                                {f.label}
-                              </option>
-                            ))}
+                            {FONT_OPTIONS.map((f) => {
+                              const locFont = getLocalizedFontOption(f, lang);
+                              return (
+                                <option key={f.id} value={f.fontFamily}>
+                                  {locFont.label}
+                                </option>
+                              );
+                            })}
                           </select>
                         </div>
                         <div className="mt-1.5 flex gap-1.5 overflow-x-auto pb-1">
-                          {FONT_OPTIONS.map((f) => (
-                            <button
-                              key={f.id}
-                              type="button"
-                              onClick={() => handleUpdateSelectedTextLayer({ fontFamily: f.fontFamily })}
-                              className={`shrink-0 rounded-lg border px-2.5 py-1 text-left transition ${
-                                selectedLayer.fontFamily === f.fontFamily
-                                  ? 'border-amber-600 bg-white font-bold text-amber-950 ring-1 ring-amber-400'
-                                  : 'border-stone-200 bg-white/70 text-stone-700 hover:bg-white'
-                              }`}
-                            >
-                              <div className="text-[9px] text-stone-500">{f.label.split(' ')[0]}</div>
-                              <div className="text-xs" style={{ fontFamily: `"${f.fontFamily}", sans-serif` }}>
-                                {selectedLayer.text || f.sample}
-                              </div>
-                            </button>
-                          ))}
+                          {FONT_OPTIONS.map((f) => {
+                            const locFont = getLocalizedFontOption(f, lang);
+                            return (
+                              <button
+                                key={f.id}
+                                type="button"
+                                onClick={() => handleUpdateSelectedTextLayer({ fontFamily: f.fontFamily })}
+                                className={`shrink-0 rounded-lg border px-2.5 py-1 text-left transition ${
+                                  selectedLayer.fontFamily === f.fontFamily
+                                    ? 'border-amber-600 bg-white font-bold text-amber-950 ring-1 ring-amber-400'
+                                    : 'border-stone-200 bg-white/70 text-stone-700 hover:bg-white'
+                                }`}
+                              >
+                                <div className="text-[9px] text-stone-500">{locFont.shortLabel}</div>
+                                <div className="text-xs" style={{ fontFamily: `"${f.fontFamily}", sans-serif` }}>
+                                  {selectedLayer.text || locFont.sample}
+                                </div>
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
 
                       <div className="grid grid-cols-2 gap-2">
                         <div>
                           <div className="flex justify-between text-[10px] text-stone-600">
-                            <span>ขนาดตัวอักษร</span>
+                            <span>{copy.step2.textSizeLabel}</span>
                             <span className="font-mono font-bold">{selectedLayer.fontSizeMm.toFixed(1)} mm</span>
                           </div>
                           <input
@@ -2043,9 +2574,11 @@ export function CustomerPortal() {
                         </div>
                         <div>
                           <div className="flex justify-between text-[10px] text-stone-600">
-                            <span>ดัดโค้งข้อความ</span>
+                            <span>{copy.step2.textCurveLabel}</span>
                             <span className="font-mono font-bold">
-                              {selectedLayer.arc === 0 ? 'ตรง' : `${selectedLayer.arc > 0 ? '+' : ''}${selectedLayer.arc}%`}
+                              {selectedLayer.arc === 0
+                                ? copy.step2.textStraight
+                                : `${selectedLayer.arc > 0 ? '+' : ''}${selectedLayer.arc}%`}
                             </span>
                           </div>
                           <input
@@ -2067,7 +2600,7 @@ export function CustomerPortal() {
                           onChange={(e) => handleUpdateSelectedTextLayer({ bold: e.target.checked })}
                           className="h-3.5 w-3.5 accent-amber-700"
                         />
-                        ตัวหนา (เส้นเข้มขึ้น)
+                        {copy.step2.textBoldLabel}
                       </label>
                     </div>
                   )}
@@ -2075,12 +2608,12 @@ export function CustomerPortal() {
                     <div className="space-y-2 border-t border-amber-200/80 pt-2">
                       <div className="flex items-center gap-1 text-[11px] font-bold text-amber-900">
                         <Sliders className="h-3.5 w-3.5" />
-                        ปรับความคมเข้มลายเส้น
+                        {copy.step2.adjustLineTitle}
                       </div>
                       {selectedLayer.processOptions.mode === 'signature' ? (
                         <div>
                           <div className="flex justify-between text-[10px] text-stone-600">
-                            <span>ความไวเส้นปากกา (Threshold)</span>
+                            <span>{copy.step2.sigSensitivityLabel}</span>
                             <span className="font-mono font-bold">{selectedLayer.processOptions.signatureSensitivity}</span>
                           </div>
                           <input
@@ -2097,7 +2630,7 @@ export function CustomerPortal() {
                       ) : (
                         <div>
                           <div className="flex justify-between text-[10px] text-stone-600">
-                            <span>ความเข้มลายเส้น</span>
+                            <span>{copy.step2.lineIntensityLabel}</span>
                             <span className="font-mono font-bold">{selectedLayer.processOptions.threshold}</span>
                           </div>
                           <input
@@ -2114,7 +2647,7 @@ export function CustomerPortal() {
                       )}
                       <div>
                         <div className="flex justify-between text-[10px] text-stone-600">
-                          <span>ความหนาเส้น</span>
+                          <span>{copy.step2.lineThicknessLabel}</span>
                           <span className="font-mono font-bold">
                             {selectedLayer.processOptions.lineWeight > 0
                               ? `+${selectedLayer.processOptions.lineWeight}`
@@ -2139,7 +2672,61 @@ export function CustomerPortal() {
               )}
             </div>
 
-            <div className="space-y-2 border-t border-stone-200 bg-stone-50 p-4">
+            <div className="space-y-2 border-t border-stone-200 bg-stone-50 p-3.5">
+              {resetNotice && (
+                <div className="flex items-center justify-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] font-bold text-emerald-800">
+                  <Check className="h-3.5 w-3.5" />
+                  <span>{copy.step2.resetDesignDone}</span>
+                </div>
+              )}
+
+              {confirmResetDesign ? (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-[11px]">
+                  <span className="font-bold text-rose-800">{copy.step2.resetDesignConfirm}</span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleResetCurrentDesign}
+                      className="rounded-lg bg-rose-600 px-2.5 py-1 font-bold text-white hover:bg-rose-700"
+                    >
+                      {copy.header.confirmYes}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmResetDesign(false)}
+                      className="rounded-lg bg-white px-2.5 py-1 font-semibold text-stone-600 ring-1 ring-stone-200 hover:bg-stone-50"
+                    >
+                      {copy.header.confirmCancel}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={layers.length === 0 && !sourcePhotoUrl}
+                    onClick={() => setConfirmResetDesign(true)}
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white py-2 text-xs font-semibold text-stone-700 transition hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-45"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    {copy.step2.resetDesignBtn}
+                  </button>
+                  {layers.length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResetNotice(false);
+                        seedInitialDesign();
+                      }}
+                      className="flex items-center justify-center gap-1 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      {copy.step2.loadDemoBtn}
+                    </button>
+                  )}
+                </div>
+              )}
+
               <button
                 type="button"
                 disabled={layers.length === 0}
@@ -2147,7 +2734,7 @@ export function CustomerPortal() {
                 className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
               >
                 <Plus className="h-3.5 w-3.5" />
-                ใส่ตะกร้า &amp; ออกแบบอีกแบบ{cartItems.length > 0 ? ` (มีแล้ว ${cartItems.length} แบบ)` : ''}
+                {copy.step2.addCartContinue(cartItems.length)}
               </button>
               <div className="flex items-center justify-between gap-2">
                 <button
@@ -2156,7 +2743,7 @@ export function CustomerPortal() {
                   className="flex items-center gap-1 rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
-                  เปลี่ยนทรง
+                  {copy.step2.changeShapeBtn}
                 </button>
                 <button
                   type="button"
@@ -2164,7 +2751,7 @@ export function CustomerPortal() {
                   onClick={goToStep3}
                   className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-amber-700 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-amber-800 disabled:opacity-50"
                 >
-                  ถัดไป: ยืนยันสั่งทำ{checkoutItems.length > 1 ? ` (${checkoutItems.length} แบบ)` : ''}
+                  {copy.step2.nextCheckoutBtn(checkoutItems.length)}
                   <ArrowRight className="h-4 w-4" />
                 </button>
               </div>
@@ -2175,18 +2762,16 @@ export function CustomerPortal() {
 
       {/* STEP 3: REVIEW & SUBMIT ORDER */}
       {step === 3 && (
-        <main className="mx-auto grid max-w-5xl gap-6 px-4 py-8 lg:grid-cols-12">
+        <main className="mx-auto grid w-full gap-5 px-5 py-5 lg:grid-cols-12 lg:px-8 lg:py-6">
           {/* LEFT: CART DESIGNS & SUMMARY */}
           <div className="space-y-4 lg:col-span-6">
             <div className="rounded-3xl border border-stone-200 bg-white p-5 shadow-xs">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-base font-bold text-stone-900">
-                    รายการในตะกร้า ({checkoutItems.length} แบบ)
+                    {copy.step3.cartHeading(checkoutItems.length)}
                   </h2>
-                  <p className="text-[11px] text-stone-500">
-                    ปรับจำนวนหรือเพิ่มลิงก์ชิป NFC ได้แยกตามแต่ละแบบ
-                  </p>
+                  <p className="text-[11px] text-stone-500">{copy.step3.cartSubheading}</p>
                 </div>
                 <button
                   type="button"
@@ -2194,13 +2779,13 @@ export function CustomerPortal() {
                   className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  เพิ่มแบบอื่นอีกชิ้น
+                  {copy.step3.addAnotherBtn}
                 </button>
               </div>
 
               {checkoutItems.length === 0 ? (
                 <div className="rounded-2xl border border-dashed border-stone-300 bg-stone-50 p-6 text-center text-xs text-stone-500">
-                  ยังไม่มีชิ้นงานในรายการ กรุณากลับไปออกแบบอย่างน้อย 1 ชิ้น
+                  {copy.step3.emptyCart}
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -2208,6 +2793,7 @@ export function CustomerPortal() {
                     const isActiveItem = item.id === '__active__';
                     const totalBytes = estimateTotalNtag213Bytes(item.nfcLinks);
                     const overBytes = totalBytes > NTAG213_MAX_BYTES;
+                    const displayShape = getLocalizedBlankLabel(item.shapeId, item.woodShape, lang);
 
                     const updateItemQty = (nextQty: number) => {
                       const clamped = Math.min(item.maxQty, Math.max(1, nextQty));
@@ -2236,7 +2822,7 @@ export function CustomerPortal() {
                       if (checkoutItems.length <= 1) return;
                       if (isActiveItem) {
                         setLayers([]);
-                        setNfcLinks([{ label: 'Instagram', url: '' }]);
+                        setNfcLinks([{ label: 'IG', url: '' }]);
                       } else {
                         setCartItems((prev) => prev.filter((row) => row.id !== item.id));
                       }
@@ -2250,7 +2836,7 @@ export function CustomerPortal() {
                         <div className="flex items-start gap-3">
                           <img
                             src={item.thumbnailDataUrl || item.mockupDataUrl}
-                            alt={item.woodShape}
+                            alt={displayShape}
                             className="h-20 w-20 shrink-0 rounded-xl border border-stone-200 bg-white object-contain p-1"
                           />
                           <div className="min-w-0 flex-1">
@@ -2258,20 +2844,20 @@ export function CustomerPortal() {
                               <div>
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   <span className="rounded-md bg-stone-200 px-1.5 py-0.5 text-[10px] font-bold text-stone-700">
-                                    แบบที่ {itemIdx + 1}
+                                    {copy.step3.designBadge(itemIdx + 1)}
                                   </span>
-                                  <span className="text-sm font-bold text-stone-900">{item.woodShape}</span>
+                                  <span className="text-sm font-bold text-stone-900">{displayShape}</span>
                                 </div>
                                 <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-stone-500">
-                                  <span>฿{item.unitPrice.toLocaleString()} / ชิ้น</span>
+                                  <span>{copy.step3.perPiece(item.unitPrice)}</span>
                                   <span>•</span>
                                   <span className={item.hasNfc ? 'font-semibold text-sky-700' : ''}>
-                                    {item.hasNfc ? 'มีชิป NFC' : 'ไม่มี NFC'}
+                                    {item.hasNfc ? copy.step3.withNfc : copy.step3.noNfc}
                                   </span>
                                 </div>
                                 {item.engravedText && (
                                   <div className="mt-0.5 truncate text-[11px] text-stone-500">
-                                    ข้อความ: "{item.engravedText}"
+                                    {copy.step3.engravedTextPrefix} "{item.engravedText}"
                                   </div>
                                 )}
                               </div>
@@ -2280,7 +2866,7 @@ export function CustomerPortal() {
                                   type="button"
                                   onClick={removeItem}
                                   className="rounded-lg p-1.5 text-stone-400 hover:bg-rose-50 hover:text-rose-600"
-                                  title="ลบแบบนี้ออกจากตะกร้า"
+                                  title={copy.step3.removeDesignTitle}
                                 >
                                   <Trash2 className="h-4 w-4" />
                                 </button>
@@ -2319,9 +2905,7 @@ export function CustomerPortal() {
                         {item.hasNfc && (
                           <div className="space-y-2 rounded-xl border border-sky-200 bg-sky-50/70 p-3">
                             <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] font-bold text-sky-950">
-                                ลิงก์ชิป NFC (NTAG213 • เพิ่มได้หลายลิงก์)
-                              </span>
+                              <span className="text-[11px] font-bold text-sky-950">{copy.step3.nfcLinksTitle}</span>
                               {item.nfcLinks.length < 10 && (
                                 <button
                                   type="button"
@@ -2338,7 +2922,7 @@ export function CustomerPortal() {
                                   className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-sky-700"
                                 >
                                   <Plus className="h-3 w-3" />
-                                  เพิ่มลิงก์
+                                  {copy.step3.addNfcLinkBtn}
                                 </button>
                               )}
                             </div>
@@ -2361,7 +2945,7 @@ export function CustomerPortal() {
                                     >
                                       {NFC_LABEL_PRESETS.map((preset) => (
                                         <option key={preset} value={preset}>
-                                          {preset}
+                                          {getLocalizedNfcPresetLabel(preset, lang)}
                                         </option>
                                       ))}
                                     </select>
@@ -2375,7 +2959,7 @@ export function CustomerPortal() {
                                           ),
                                         )
                                       }
-                                      placeholder="https://instagram.com/... หรือ LINE / Spotify"
+                                      placeholder={copy.step3.nfcUrlPlaceholder}
                                       className="min-w-0 flex-1 rounded-lg border border-sky-200 bg-white px-2.5 py-1.5 text-[11px] outline-none focus:border-sky-500"
                                     />
                                     {rowBytes > 0 && (
@@ -2390,7 +2974,7 @@ export function CustomerPortal() {
                                           updateItemLinks((prev) => prev.filter((_, i) => i !== linkIdx))
                                         }
                                         className="rounded-lg p-1 text-stone-400 hover:bg-rose-50 hover:text-rose-600"
-                                        title="ลบลิงก์นี้"
+                                        title={copy.step3.removeLinkTitle}
                                       >
                                         <Trash2 className="h-3.5 w-3.5" />
                                       </button>
@@ -2406,9 +2990,9 @@ export function CustomerPortal() {
                               }`}
                             >
                               <span>
-                                ความจุชิป NTAG213: <strong>{totalBytes}</strong> / {NTAG213_MAX_BYTES} bytes
+                                {copy.step3.nfcCapacityPrefix} <strong>{totalBytes}</strong> / {NTAG213_MAX_BYTES} bytes
                               </span>
-                              {overBytes && <span>เกิน 1 ชิป NTAG213 แนะนำย่อลิงก์หรือแยกหลายชิ้น</span>}
+                              {overBytes && <span>{copy.step3.nfcOverflowWarning}</span>}
                             </div>
                           </div>
                         )}
@@ -2422,19 +3006,21 @@ export function CustomerPortal() {
               <div className="mt-4 space-y-1.5 rounded-2xl bg-stone-50 p-4 text-xs">
                 <div className="flex justify-between text-stone-600">
                   <span>
-                    ค่าสินค้า ({checkoutItems.reduce((sum, i) => sum + i.quantity, 0)} ชิ้น •{' '}
-                    {checkoutItems.length} แบบ):
+                    {copy.step3.subtotalLabel(
+                      checkoutItems.reduce((sum, i) => sum + i.quantity, 0),
+                      checkoutItems.length,
+                    )}
                   </span>
                   <span className="font-semibold text-stone-900">฿{subtotalPrice.toLocaleString()}</span>
                 </div>
                 {deliveryMethod === 'shipping' && activeShippingFee > 0 && (
                   <div className="flex justify-between text-sky-800">
-                    <span>ค่าจัดส่งกลับบ้าน:</span>
+                    <span>{copy.step3.shippingLabel}</span>
                     <span className="font-semibold">+฿{activeShippingFee.toLocaleString()}</span>
                   </div>
                 )}
                 <div className="flex justify-between border-t border-stone-200 pt-2 text-base">
-                  <span className="font-bold text-stone-900">ยอดชำระรวมทั้งหมด:</span>
+                  <span className="font-bold text-stone-900">{copy.step3.grandTotalLabel}</span>
                   <span className="font-black text-amber-800">฿{grandTotal.toLocaleString()}</span>
                 </div>
               </div>
@@ -2446,28 +3032,28 @@ export function CustomerPortal() {
             onSubmit={handleSubmitOrder}
             className="space-y-4 rounded-3xl border border-stone-200 bg-white p-6 shadow-xs text-xs lg:col-span-6"
           >
-            <h1 className="text-xl font-bold text-stone-900">ขั้นตอนที่ 3: กรอกรายละเอียด & ชำระเงิน</h1>
+            <h1 className="text-xl font-bold text-stone-900">{copy.step3.formTitle}</h1>
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="font-bold text-stone-700">ชื่อของคุณลูกค้า *</label>
+                <label className="font-bold text-stone-700">{copy.step3.nameLabel}</label>
                 <input
                   type="text"
                   required
                   value={customerName}
                   onChange={(e) => setCustomerName(e.target.value)}
-                  placeholder="เช่น คุณพิม / น้องมิน"
+                  placeholder={copy.step3.namePlaceholder}
                   className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2.5 text-sm outline-none focus:border-amber-600"
                 />
               </div>
 
               <div>
-                <label className="font-bold text-stone-700">เบอร์โทร หรือ LINE ID</label>
+                <label className="font-bold text-stone-700">{copy.step3.contactLabel}</label>
                 <input
                   type="text"
                   value={contact}
                   onChange={(e) => setContact(e.target.value)}
-                  placeholder="เช่น 08x-xxx-xxxx หรือ @line"
+                  placeholder={copy.step3.contactPlaceholder}
                   className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2.5 text-sm outline-none focus:border-amber-600"
                 />
               </div>
@@ -2477,7 +3063,7 @@ export function CustomerPortal() {
             <div className="space-y-2 rounded-2xl border border-stone-200 bg-stone-50/70 p-3.5">
               <label className="flex items-center gap-1.5 font-bold text-stone-800">
                 <Truck className="h-4 w-4 text-amber-700" />
-                วิธีรับสินค้า
+                {copy.step3.deliveryLabel}
               </label>
 
               {catalog.enableShipping ? (
@@ -2491,8 +3077,8 @@ export function CustomerPortal() {
                         : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
                     }`}
                   >
-                    <div className="font-bold">รับที่บูธหน้าร้าน</div>
-                    <div className="text-[11px] text-stone-500">รอรับฟรี ไม่มีค่าจัดส่ง</div>
+                    <div className="font-bold">{copy.step3.pickupTitle}</div>
+                    <div className="text-[11px] text-stone-500">{copy.step3.pickupSub}</div>
                   </button>
                   <button
                     type="button"
@@ -2503,25 +3089,25 @@ export function CustomerPortal() {
                         : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
                     }`}
                   >
-                    <div className="font-bold">ส่งกลับบ้าน (+฿{catalog.shippingFee})</div>
-                    <div className="text-[11px] text-stone-500">จัดส่งพัสดุถึงหน้าบ้าน</div>
+                    <div className="font-bold">{copy.step3.shippingTitle(catalog.shippingFee)}</div>
+                    <div className="text-[11px] text-stone-500">{copy.step3.shippingSub}</div>
                   </button>
                 </div>
               ) : (
                 <div className="rounded-xl border border-stone-200 bg-white px-3 py-2 text-stone-700">
-                  รับสินค้าที่บูธหน้าร้าน (ฟรี)
+                  {copy.step3.pickupOnlyNote}
                 </div>
               )}
 
               {catalog.enableShipping && deliveryMethod === 'shipping' && (
                 <div className="pt-1">
-                  <label className="font-bold text-stone-700">ที่อยู่สำหรับจัดส่ง *</label>
+                  <label className="font-bold text-stone-700">{copy.step3.addressLabel}</label>
                   <textarea
                     required
                     rows={3}
                     value={shippingAddress}
                     onChange={(e) => setShippingAddress(e.target.value)}
-                    placeholder="ชื่อผู้รับ • เบอร์โทร • บ้านเลขที่ ถนน แขวง/ตำบล เขต/อำเภอ จังหวัด รหัสไปรษณีย์"
+                    placeholder={copy.step3.addressPlaceholder}
                     className="mt-1 w-full rounded-xl border border-sky-300 bg-white px-3 py-2 text-xs outline-none focus:border-sky-600"
                   />
                 </div>
@@ -2533,16 +3119,16 @@ export function CustomerPortal() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="flex items-center gap-1.5 font-bold text-stone-800">
                   <Wallet className="h-4 w-4 text-emerald-700" />
-                  วิธีชำระเงิน
+                  {copy.step3.paymentLabel}
                 </label>
                 <select
                   value={paymentStatus}
                   onChange={(e) => setPaymentStatus(e.target.value as PaymentStatus)}
                   className="rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-800"
                 >
-                  <option value="transfer">สแกนโอน / PromptPay</option>
-                  <option value="cash">เงินสดหน้าร้าน</option>
-                  <option value="unpaid">ชำระตอนรับของ</option>
+                  <option value="transfer">{copy.step3.paymentTransfer}</option>
+                  <option value="cash">{copy.step3.paymentCash}</option>
+                  <option value="unpaid">{copy.step3.paymentUnpaid}</option>
                 </select>
               </div>
 
@@ -2554,7 +3140,7 @@ export function CustomerPortal() {
                       <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-600 text-[11px] font-black text-white">
                         1
                       </span>
-                      สแกนโอนผ่าน PromptPay ยอดสุทธิ ฿{grandTotal.toLocaleString()}
+                      {copy.step3.promptPayStep1Title(grandTotal)}
                     </div>
                     <div className="flex flex-col items-center gap-3 rounded-xl border border-emerald-100 bg-emerald-50/40 p-3 sm:flex-row">
                       {promptPayQrDataUrl ? (
@@ -2562,8 +3148,8 @@ export function CustomerPortal() {
                           type="button"
                           onClick={() =>
                             setExpandedQrModal({
-                              title: 'สแกนจ่ายผ่าน PromptPay',
-                              subtitle: 'เปิดแอปธนาคารแล้วสแกน QR นี้เพื่อโอนเงิน',
+                              title: copy.step3.promptPayModalTitle,
+                              subtitle: copy.step3.promptPayModalSubtitle,
                               qrDataUrl: promptPayQrDataUrl,
                               amount: grandTotal,
                               accountName: catalog.promptPayName || undefined,
@@ -2571,7 +3157,7 @@ export function CustomerPortal() {
                             })
                           }
                           className="group relative shrink-0 rounded-2xl border border-stone-200 bg-white p-2 text-center transition hover:border-emerald-400 hover:shadow-sm"
-                          title="คลิกเพื่อขยาย QR เต็มจอ"
+                          title={copy.step3.expandQrTitle}
                         >
                           <img
                             src={promptPayQrDataUrl}
@@ -2580,39 +3166,37 @@ export function CustomerPortal() {
                           />
                           <span className="mt-1.5 inline-flex items-center justify-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-bold text-emerald-900 group-hover:bg-emerald-200">
                             <Maximize2 className="h-3 w-3" />
-                            ขยาย QR (฿{grandTotal.toLocaleString()})
+                            {copy.step3.expandQrAmount(grandTotal)}
                           </span>
                         </button>
                       ) : (
                         <div className="flex h-32 w-32 shrink-0 items-center justify-center rounded-2xl border border-dashed border-stone-300 bg-stone-50 p-3 text-center text-[11px] text-stone-500">
-                          สอบถาม QR พร้อมเพย์จากพนักงานที่บูธ
+                          {copy.step3.noPromptPayQr}
                         </div>
                       )}
 
                       <div className="min-w-0 flex-1 space-y-1">
-                        <div className="text-xs font-bold text-stone-900">
-                          เปิดแอปธนาคารสแกน QR เพื่อชำระเงิน
-                        </div>
+                        <div className="text-xs font-bold text-stone-900">{copy.step3.promptPayDesc}</div>
                         {catalog.promptPayName && (
                           <div className="text-[11px] text-stone-600">
-                            ชื่อบัญชี: <strong className="text-stone-900">{catalog.promptPayName}</strong>
+                            {copy.step3.accountNamePrefix}{' '}
+                            <strong className="text-stone-900">{catalog.promptPayName}</strong>
                           </div>
                         )}
                         {catalog.promptPayId && (
                           <div className="font-mono text-[11px] text-stone-600">
-                            พร้อมเพย์: <strong className="text-stone-900">{formatPromptPayIdDisplay(catalog.promptPayId)}</strong>
+                            {copy.step3.promptPayIdPrefix}{' '}
+                            <strong className="text-stone-900">{formatPromptPayIdDisplay(catalog.promptPayId)}</strong>
                           </div>
                         )}
-                        <p className="text-[11px] text-stone-500">
-                          หลังโอนสำเร็จ บันทึกภาพสลิปไว้แล้วแนบในขั้นที่ 2 ด้านล่าง
-                        </p>
+                        <p className="text-[11px] text-stone-500">{copy.step3.promptPayAfterTransfer}</p>
                         {promptPayQrDataUrl && (
                           <button
                             type="button"
                             onClick={() =>
                               setExpandedQrModal({
-                                title: 'สแกนจ่ายผ่าน PromptPay',
-                                subtitle: 'เปิดแอปธนาคารแล้วสแกน QR นี้เพื่อโอนเงิน',
+                                title: copy.step3.promptPayModalTitle,
+                                subtitle: copy.step3.promptPayModalSubtitle,
                                 qrDataUrl: promptPayQrDataUrl,
                                 amount: grandTotal,
                                 accountName: catalog.promptPayName || undefined,
@@ -2622,7 +3206,7 @@ export function CustomerPortal() {
                             className="mt-1 inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-900 hover:bg-emerald-100"
                           >
                             <Maximize2 className="h-3 w-3" />
-                            ขยาย QR เต็มจอ
+                            {copy.step3.expandQrFullBtn}
                           </button>
                         )}
                       </div>
@@ -2635,7 +3219,7 @@ export function CustomerPortal() {
                       <span className="flex h-5 w-5 items-center justify-center rounded-full bg-sky-600 text-[11px] font-black text-white">
                         2
                       </span>
-                      แนบสลิปโอนเงิน
+                      {copy.step3.slipStep2Title}
                     </div>
 
                     {/* QR Phone-to-Kiosk Slip Drop Card */}
@@ -2649,17 +3233,17 @@ export function CustomerPortal() {
                               type="button"
                               onClick={() =>
                                 setExpandedQrModal({
-                                  title: 'สแกนแนบสลิปโอนเงินจากมือถือ',
-                                  subtitle: 'เปิดกล้องมือถือสแกน QR นี้เพื่ออัปโหลดภาพสลิปเข้าหน้าจอทันที',
+                                  title: copy.step3.slipQrModalTitle,
+                                  subtitle: copy.step3.slipQrModalSubtitle,
                                   qrDataUrl: slipQrSession.qrDataUrl,
                                 })
                               }
                               className="h-full w-full cursor-zoom-in"
-                              title="คลิกเพื่อขยาย QR"
+                              title={copy.step3.expandQrTitle}
                             >
                               <img
                                 src={slipQrSession.qrDataUrl}
-                                alt="QR สแกนส่งสลิปจากมือถือ"
+                                alt={copy.step3.slipQrBadge}
                                 className="h-full w-full object-contain"
                               />
                             </button>
@@ -2671,25 +3255,25 @@ export function CustomerPortal() {
                           <div className="flex items-center justify-between gap-1">
                             <span className="inline-flex items-center gap-1 rounded-full bg-sky-700 px-2 py-0.5 text-[10px] font-bold text-white">
                               <Smartphone className="h-3 w-3" />
-                              สแกนแนบสลิปจากมือถือ
+                              {copy.step3.slipQrBadge}
                             </span>
                             <button
                               type="button"
                               onClick={createSlipQrUploadSession}
                               className="flex items-center gap-1 text-[10px] font-semibold text-sky-800 hover:underline"
-                              title="สร้าง QR แนบสลิปใหม่"
+                              title={copy.step3.slipQrNewTitle}
                             >
                               <RefreshCw className="h-3 w-3" />
-                              QR ใหม่
+                              {copy.step3.slipQrNewBtn}
                             </button>
                           </div>
                           <p className="mt-1 text-[11px] font-semibold leading-snug text-stone-800">
-                            โอนเสร็จแล้ว เปิดกล้องมือถือสแกน QR นี้เพื่อส่งรูปสลิปเข้าหน้าจอนี้ทันที
+                            {copy.step3.slipQrHint}
                           </p>
-                          {slipQrReceivedToast && (
+                          {slipQrReceivedNotice && (
                             <div className="mt-1.5 inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2 py-0.5 text-[10px] font-bold text-white">
                               <Check className="h-3 w-3" />
-                              {slipQrReceivedToast}
+                              {copy.step3.slipQrReceived}
                             </div>
                           )}
                         </div>
@@ -2727,7 +3311,7 @@ export function CustomerPortal() {
                         className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-[11px] font-bold text-white hover:bg-emerald-700"
                       >
                         <Receipt className="h-3.5 w-3.5" />
-                        {paymentSlipDataUrl ? 'เปลี่ยนรูปสลิป' : 'แนบสลิปจากเครื่องนี้'}
+                        {paymentSlipDataUrl ? copy.step3.changeSlipBtn : copy.step3.attachSlipBtn}
                       </button>
                       {paymentSlipDataUrl && (
                         <button
@@ -2735,7 +3319,7 @@ export function CustomerPortal() {
                           onClick={() => setPaymentSlipDataUrl('')}
                           className="rounded-xl border border-stone-300 px-2.5 py-2 text-[11px] font-semibold text-stone-600 hover:bg-stone-50"
                         >
-                          ลบรูปสลิป
+                          {copy.step3.removeSlipBtn}
                         </button>
                       )}
                     </div>
@@ -2744,11 +3328,11 @@ export function CustomerPortal() {
                       <div className="flex items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-2.5">
                         <img
                           src={paymentSlipDataUrl}
-                          alt="สลิปโอนเงิน"
+                          alt={copy.step3.slipStep2Title}
                           className="h-14 w-14 rounded-lg border border-emerald-200 bg-white object-cover"
                         />
                         <div className="text-[11px] font-semibold text-emerald-900">
-                          แนบสลิปเรียบร้อยแล้ว จะส่งให้แอดมินตรวจสอบพร้อมออเดอร์อัตโนมัติ
+                          {copy.step3.slipAttachedNote}
                         </div>
                       </div>
                     )}
@@ -2758,12 +3342,12 @@ export function CustomerPortal() {
             </div>
 
             <div>
-              <label className="font-bold text-stone-700">หมายเหตุถึงช่าง (ไม่บังคับ)</label>
+              <label className="font-bold text-stone-700">{copy.step3.notesLabel}</label>
               <input
                 type="text"
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
-                placeholder="เช่น ขอถุงของขวัญ / มารับอีก 15 นาที"
+                placeholder={copy.step3.notesPlaceholder}
                 className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 outline-none focus:border-amber-600"
               />
             </div>
@@ -2778,7 +3362,7 @@ export function CustomerPortal() {
                 onClick={() => setStep(layers.length > 0 ? 2 : 1)}
                 className="rounded-xl border border-stone-300 px-4 py-3 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
-                ← แก้แบบ
+                {copy.step3.backEditBtn}
               </button>
               <button
                 type="submit"
@@ -2786,7 +3370,7 @@ export function CustomerPortal() {
                 className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-amber-700 py-3 text-sm font-bold text-white shadow-sm hover:bg-amber-800 disabled:opacity-50"
               >
                 {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
-                ยืนยันส่งแบบสั่งทำ (฿{grandTotal.toLocaleString()})
+                {copy.step3.submitOrderBtn(grandTotal)}
               </button>
             </div>
           </form>
@@ -2800,17 +3384,15 @@ export function CustomerPortal() {
             <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-emerald-100 text-emerald-700">
               <CheckCircle2 className="h-8 w-8" />
             </div>
-            <h1 className="mt-3 text-2xl font-extrabold text-stone-900">ส่งแบบเข้าคิวเรียบร้อยแล้ว!</h1>
+            <h1 className="mt-3 text-2xl font-extrabold text-stone-900">{copy.receipt.title}</h1>
             <p className="mt-1 text-xs text-stone-500">
-              {receipt.deliveryMethod === 'shipping'
-                ? 'ร้านได้รับออเดอร์และที่อยู่จัดส่งแล้ว เตรียมผลิตและแจ้งเลขพัสดุให้ทราบครับ'
-                : 'แจ้งหมายเลขคิวด้านล่างกับพนักงานที่บูธได้เลยครับ'}
+              {receipt.deliveryMethod === 'shipping' ? copy.receipt.subtitleShipping : copy.receipt.subtitlePickup}
             </p>
 
             <div className="my-5 rounded-2xl bg-amber-50 px-4 py-4 ring-1 ring-amber-200">
               <div className="text-xs font-semibold text-amber-800">
-                หมายเลขคิวของคุณ
-                {receipt.queueNumbers.length > 1 ? ` (${receipt.queueNumbers.length} แบบ)` : ''}
+                {copy.receipt.queueLabel}
+                {receipt.queueNumbers.length > 1 ? copy.receipt.designsSuffix(receipt.queueNumbers.length) : ''}
               </div>
               <div className="mt-1.5 flex flex-wrap items-center justify-center gap-2">
                 {receipt.queueNumbers.map((q) => (
@@ -2838,10 +3420,12 @@ export function CustomerPortal() {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="font-mono font-bold text-amber-900">{item.queueNo}</span>
-                      <span className="truncate font-bold text-stone-900">{item.woodShape}</span>
+                      <span className="truncate font-bold text-stone-900">
+                        {item.shapeId ? getLocalizedBlankLabel(item.shapeId, item.woodShape, lang) : item.woodShape}
+                      </span>
                     </div>
                     <div className="text-[11px] text-stone-500">
-                      {item.quantity} ชิ้น {item.hasNfc ? '• มีชิป NFC' : ''}
+                      {copy.receipt.piecesText(item.quantity)} {item.hasNfc ? copy.receipt.withNfc : ''}
                     </div>
                   </div>
                   <div className="font-bold text-stone-900">฿{item.totalPrice.toLocaleString()}</div>
@@ -2851,24 +3435,25 @@ export function CustomerPortal() {
 
             <div className="space-y-1.5 rounded-2xl bg-stone-50 p-4 text-left text-xs">
               <div className="flex justify-between">
-                <span className="text-stone-500">ชื่อลูกค้า:</span>
+                <span className="text-stone-500">{copy.receipt.customerNameLabel}</span>
                 <span className="font-bold text-stone-900">{receipt.customerName}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-stone-500">วิธีรับสินค้า:</span>
+                <span className="text-stone-500">{copy.receipt.deliveryLabel}</span>
                 <span className="font-semibold text-stone-800">
                   {receipt.deliveryMethod === 'shipping'
-                    ? `ส่งกลับบ้าน (+฿${receipt.shippingFee.toLocaleString()})`
-                    : 'รับที่บูธหน้าร้าน'}
+                    ? copy.receipt.deliveryShipping(receipt.shippingFee)
+                    : copy.receipt.deliveryPickup}
                 </span>
               </div>
               {receipt.deliveryMethod === 'shipping' && receipt.shippingAddress && (
                 <div className="rounded-xl bg-white p-2.5 text-[11px] text-stone-600 ring-1 ring-stone-200">
-                  <strong className="text-stone-800">ที่อยู่จัดส่ง:</strong> {receipt.shippingAddress}
+                  <strong className="text-stone-800">{copy.receipt.shippingAddressLabel}</strong>{' '}
+                  {receipt.shippingAddress}
                 </div>
               )}
               <div className="flex justify-between border-t border-stone-200 pt-2 text-sm font-bold text-amber-800">
-                <span>ยอดรวมทั้งหมด:</span>
+                <span>{copy.receipt.grandTotalLabel}</span>
                 <span>฿{receipt.grandTotal.toLocaleString()}</span>
               </div>
             </div>
@@ -2879,14 +3464,14 @@ export function CustomerPortal() {
                 onClick={resetForNewOrder}
                 className="flex-1 rounded-xl bg-amber-700 py-3 text-xs font-bold text-white hover:bg-amber-800"
               >
-                ออกแบบชิ้นต่อไป
+                {copy.receipt.designNextBtn}
               </button>
               <button
                 type="button"
                 onClick={() => setStep('landing')}
                 className="rounded-xl border border-stone-300 px-4 py-3 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
-                กลับหน้าแรก
+                {copy.receipt.backHomeBtn}
               </button>
             </div>
           </div>
@@ -2895,9 +3480,10 @@ export function CustomerPortal() {
 
       <SignaturePadModal
         open={showSignaturePad}
+        lang={lang}
         onClose={() => setShowSignaturePad(false)}
         onConfirmSignature={(dataUrl) => {
-          addOrReplaceImageLayer(dataUrl, 'signature', 'threshold', 'ลายเซ็นสด', false);
+          addOrReplaceImageLayer(dataUrl, 'signature', 'threshold', copy.step2.defaultNames.liveSig, false);
         }}
       />
 
@@ -2922,7 +3508,7 @@ export function CustomerPortal() {
                 type="button"
                 onClick={() => setExpandedQrModal(null)}
                 className="rounded-xl p-1.5 text-stone-500 hover:bg-stone-100"
-                title="ปิดหน้าต่าง"
+                title={copy.step3.modalCloseBtn}
               >
                 <X className="h-5 w-5" />
               </button>
@@ -2931,7 +3517,7 @@ export function CustomerPortal() {
             <div className="flex flex-col items-center bg-stone-50 px-6 py-6 text-center">
               {typeof expandedQrModal.amount === 'number' && (
                 <div className="mb-3 rounded-full bg-emerald-100 px-4 py-1 text-sm font-black text-emerald-900">
-                  ยอดชำระ ฿{expandedQrModal.amount.toLocaleString()}
+                  {copy.step3.modalAmountBadge(expandedQrModal.amount)}
                 </div>
               )}
               <div className="rounded-3xl border border-stone-200 bg-white p-4 shadow-sm">
@@ -2945,12 +3531,13 @@ export function CustomerPortal() {
                 <div className="mt-4 space-y-0.5 text-xs text-stone-700">
                   {expandedQrModal.accountName && (
                     <div>
-                      ชื่อบัญชี: <strong className="text-stone-950">{expandedQrModal.accountName}</strong>
+                      {copy.step3.accountNamePrefix}{' '}
+                      <strong className="text-stone-950">{expandedQrModal.accountName}</strong>
                     </div>
                   )}
                   {expandedQrModal.promptPayId && (
                     <div className="font-mono">
-                      พร้อมเพย์:{' '}
+                      {copy.step3.promptPayIdPrefix}{' '}
                       <strong className="text-stone-950">
                         {formatPromptPayIdDisplay(expandedQrModal.promptPayId)}
                       </strong>
@@ -2963,7 +3550,7 @@ export function CustomerPortal() {
                 onClick={() => setExpandedQrModal(null)}
                 className="mt-5 w-full rounded-2xl bg-stone-900 py-2.5 text-xs font-bold text-white hover:bg-stone-800"
               >
-                ปิดหน้าต่าง QR
+                {copy.step3.modalCloseBtn}
               </button>
             </div>
           </div>

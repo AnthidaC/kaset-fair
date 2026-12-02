@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type { OrderDesignVariant, OrderItem } from '../types';
+import { withUrlBase } from '../utils/urlBase';
 
 interface OrderDesignBarProps {
   order: OrderItem;
@@ -257,7 +258,7 @@ export function OrderDesignBar({
             >
               {d.thumbnailDataUrl && (
                 <img
-                  src={d.thumbnailDataUrl}
+                  src={withUrlBase(d.thumbnailDataUrl)}
                   alt={d.label}
                   className="h-5 w-5 rounded border border-stone-200 bg-stone-50 object-contain"
                 />

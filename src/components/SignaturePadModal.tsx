@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Eraser, PenTool, Undo2, X } from 'lucide-react';
+import { CUSTOMER_COPY, type CustomerLang } from '../i18n/customerI18n';
 
 interface Point {
   x: number;
@@ -13,11 +14,13 @@ interface Stroke {
 
 interface SignaturePadModalProps {
   open: boolean;
+  lang?: CustomerLang;
   onClose: () => void;
   onConfirmSignature: (dataUrl: string) => void;
 }
 
-export function SignaturePadModal({ open, onClose, onConfirmSignature }: SignaturePadModalProps) {
+export function SignaturePadModal({ open, lang = 'th', onClose, onConfirmSignature }: SignaturePadModalProps) {
+  const copy = CUSTOMER_COPY[lang].signatureModal;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [strokes, setStrokes] = useState<Stroke[]>([]);
   const strokesRef = useRef<Stroke[]>([]);
@@ -213,8 +216,8 @@ export function SignaturePadModal({ open, onClose, onConfirmSignature }: Signatu
           <div className="flex items-center gap-2">
             <PenTool className="h-5 w-5 text-amber-700" />
             <div>
-              <h2 className="text-base font-bold text-stone-900">เซ็นชื่อ / วาดลายเส้นสดบนหน้าจอ</h2>
-              <p className="text-xs text-stone-500">ใช้นิ้ว ปากกาสไตลัส หรือเมาส์เซ็นบนพื้นที่สีขาวด้านล่างได้เลย</p>
+              <h2 className="text-base font-bold text-stone-900">{copy.title}</h2>
+              <p className="text-xs text-stone-500">{copy.subtitle}</p>
             </div>
           </div>
           <button
@@ -243,7 +246,9 @@ export function SignaturePadModal({ open, onClose, onConfirmSignature }: Signatu
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
-              <label className="text-xs font-medium text-stone-700">ขนาดหัวปากกา: {penWidth}px</label>
+              <label className="text-xs font-medium text-stone-700">
+                {copy.penSize} {penWidth}px
+              </label>
               <input
                 type="range"
                 min={3}
@@ -262,7 +267,7 @@ export function SignaturePadModal({ open, onClose, onConfirmSignature }: Signatu
                 className="flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-40"
               >
                 <Undo2 className="h-3.5 w-3.5" />
-                ย้อนกลับ
+                {copy.undo}
               </button>
               <button
                 type="button"
@@ -271,7 +276,7 @@ export function SignaturePadModal({ open, onClose, onConfirmSignature }: Signatu
                 className="flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-40"
               >
                 <Eraser className="h-3.5 w-3.5" />
-                ล้างกระดาน
+                {copy.clear}
               </button>
             </div>
           </div>
@@ -283,7 +288,7 @@ export function SignaturePadModal({ open, onClose, onConfirmSignature }: Signatu
             onClick={onClose}
             className="rounded-xl px-4 py-2 text-xs font-medium text-stone-600 hover:bg-stone-100"
           >
-            ยกเลิก
+            {copy.cancel}
           </button>
           <button
             type="button"
@@ -292,7 +297,7 @@ export function SignaturePadModal({ open, onClose, onConfirmSignature }: Signatu
             className="flex items-center gap-1.5 rounded-xl bg-amber-700 px-5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-amber-800 disabled:opacity-40"
           >
             <Check className="h-4 w-4" />
-            วางลายเซ็นลงพวงกุญแจ
+            {copy.confirm}
           </button>
         </div>
       </div>

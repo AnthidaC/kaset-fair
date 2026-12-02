@@ -21,27 +21,35 @@ import {
   type ExportSvgParams,
 } from './exportService.js';
 import {
+  cleanupOrderFiles,
   createOrder,
   createOrdersBatch,
   deleteOrder,
   deleteOrderDesign,
   fetchDriveFileDataUrl,
-  getOrderDesignJson,
-  getOrderLaserBwFile,
-  getOrderMockupFile,
-  getOrderPaymentSlipFile,
-  getOrderSvgFile,
+  formatStorageAwareError,
+  getOrderDesignJsonWithDriveFallback,
+  getOrderLaserBwFileWithDriveFallback,
+  getOrderMockupFileWithDriveFallback,
+  getOrderPaymentSlipFileWithDriveFallback,
+  getOrderSvgFileWithDriveFallback,
+  getOrderThumbFile,
+  getStorageStatus,
+  initOrdersStorage,
   listDriveOrderFilesForJig,
   listOrders,
   ordersToCsv,
   peekNextQueueNo,
   pullSettingsFromGoogleSheet,
   saveOrderDesign,
+  startStorageWatchdog,
   syncAllOrdersToSheet,
   syncSettingsToGoogleSheet,
+  testDriveUpload,
   testSheetWebhook,
   updateOrder,
   updateOrderDesignMeta,
+  type CleanupOrderFilesOptions,
   type CreateOrderInput,
   type RawOrderImageInput,
   type SaveOrderDesignInput,
@@ -148,7 +156,7 @@ appRouter.post('/api/settings', async (req, res) => {
     }
     res.json({ settings: updated, cloudSynced });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'บันทึกการตั้งค่าไม่สำเร็จ';
+    const message = formatStorageAwareError(error, 'บันทึกการตั้งค่าไม่สำเร็จ');
     res.status(400).json({ error: message });
   }
 });
@@ -309,7 +317,7 @@ appRouter.post('/api/orders', async (req, res) => {
     const result = await createOrder(body);
     res.json(result);
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'บันทึกออเดอร์ไม่สำเร็จ';
+    const message = formatStorageAwareError(error, 'บันทึกออเดอร์ไม่สำเร็จ');
     res.status(400).json({ error: message });
   }
 });
@@ -320,7 +328,7 @@ appRouter.post('/api/orders/batch', async (req, res) => {
     const result = await createOrdersBatch(body.items || []);
     res.json(result);
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'บันทึกหลายรายการไม่สำเร็จ';
+    const message = formatStorageAwareError(error, 'บันทึกหลายรายการไม่สำเร็จ');
     res.status(400).json({ error: message });
   }
 });
@@ -330,7 +338,7 @@ appRouter.patch('/api/orders/:id', async (req, res) => {
     const result = await updateOrder(req.params.id, req.body);
     res.json(result);
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'อัปเดตออเดอร์ไม่สำเร็จ';
+    const message = formatStorageAwareError(error, 'อัปเดตออเดอร์ไม่สำเร็จ');
     res.status(400).json({ error: message });
   }
 });
@@ -366,6 +374,49 @@ appRouter.post('/api/orders/test-sheet', async (req, res) => {
   }
 });
 
+appRouter.post('/api/orders/test-drive', async (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      webhookUrl?: string;
+      driveRootFolderId?: string;
+      driveRootFolderName?: string;
+    };
+    const result = await testDriveUpload(
+      body.webhookUrl,
+      body.driveRootFolderId,
+      body.driveRootFolderName,
+    );
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'ทดสอบ Google Drive ไม่สำเร็จ';
+    res.status(400).json({ ok: false, error: message, message });
+  }
+});
+
+appRouter.get('/api/storage/status', (_req, res) => {
+  try {
+    res.json(getStorageStatus());
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'ตรวจสอบพื้นที่เก็บข้อมูลไม่สำเร็จ';
+    res.status(500).json({ error: message });
+  }
+});
+
+appRouter.post('/api/storage/cleanup', async (req, res) => {
+  try {
+    const body = (req.body || {}) as CleanupOrderFilesOptions;
+    const result = await cleanupOrderFiles(body);
+    res.json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'ล้างไฟล์รูปออเดอร์ไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
+});
+
 appRouter.get('/api/orders/export-csv', (_req, res) => {
   const csv = ordersToCsv();
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -373,9 +424,9 @@ appRouter.get('/api/orders/export-csv', (_req, res) => {
   res.send(csv);
 });
 
-appRouter.get('/api/orders/:id/design', (req, res) => {
+appRouter.get('/api/orders/:id/design', async (req, res) => {
   try {
-    const design = getOrderDesignJson(req.params.id);
+    const design = await getOrderDesignJsonWithDriveFallback(req.params.id);
     res.json({ design });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'ไม่พบไฟล์ออกแบบ';
@@ -383,9 +434,9 @@ appRouter.get('/api/orders/:id/design', (req, res) => {
   }
 });
 
-appRouter.get('/api/orders/:id/svg', (req, res) => {
+appRouter.get('/api/orders/:id/svg', async (req, res) => {
   try {
-    const { path: svgPath, filename } = getOrderSvgFile(req.params.id);
+    const { path: svgPath, filename } = await getOrderSvgFileWithDriveFallback(req.params.id);
     res.download(svgPath, filename);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'ไม่พบไฟล์ SVG';
@@ -393,9 +444,9 @@ appRouter.get('/api/orders/:id/svg', (req, res) => {
   }
 });
 
-appRouter.get('/api/orders/:id/mockup', (req, res) => {
+appRouter.get('/api/orders/:id/mockup', async (req, res) => {
   try {
-    const mockupPath = getOrderMockupFile(req.params.id);
+    const mockupPath = await getOrderMockupFileWithDriveFallback(req.params.id);
     res.sendFile(mockupPath);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'ไม่พบภาพพรีวิว';
@@ -403,9 +454,20 @@ appRouter.get('/api/orders/:id/mockup', (req, res) => {
   }
 });
 
-appRouter.get('/api/orders/:id/laser-bw', (req, res) => {
+appRouter.get('/api/orders/:id/thumb', (req, res) => {
   try {
-    const bwPath = getOrderLaserBwFile(req.params.id);
+    const thumbPath = getOrderThumbFile(req.params.id);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(thumbPath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'ไม่พบภาพตัวอย่าง';
+    res.status(404).json({ error: message });
+  }
+});
+
+appRouter.get('/api/orders/:id/laser-bw', async (req, res) => {
+  try {
+    const bwPath = await getOrderLaserBwFileWithDriveFallback(req.params.id);
     res.sendFile(bwPath);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'ไม่พบภาพลายเส้นสำหรับยิงเลเซอร์';
@@ -413,9 +475,9 @@ appRouter.get('/api/orders/:id/laser-bw', (req, res) => {
   }
 });
 
-appRouter.get('/api/orders/:id/slip', (req, res) => {
+appRouter.get('/api/orders/:id/slip', async (req, res) => {
   try {
-    const slipPath = getOrderPaymentSlipFile(req.params.id);
+    const slipPath = await getOrderPaymentSlipFileWithDriveFallback(req.params.id);
     res.sendFile(slipPath);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'ไม่พบสลิปโอนเงิน';
@@ -430,7 +492,7 @@ appRouter.post('/api/orders/:id/designs', async (req, res) => {
     const result = await saveOrderDesign(req.params.id, body);
     res.json(result);
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'บันทึกแบบลงออเดอร์ไม่สำเร็จ';
+    const message = formatStorageAwareError(error, 'บันทึกแบบลงออเดอร์ไม่สำเร็จ');
     res.status(400).json({ error: message });
   }
 });
@@ -444,7 +506,7 @@ appRouter.put('/api/orders/:id/designs/:designId', async (req, res) => {
     });
     res.json(result);
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'อัปเดตแบบออกแบบไม่สำเร็จ';
+    const message = formatStorageAwareError(error, 'อัปเดตแบบออกแบบไม่สำเร็จ');
     res.status(400).json({ error: message });
   }
 });
@@ -470,9 +532,9 @@ appRouter.delete('/api/orders/:id/designs/:designId', async (req, res) => {
   }
 });
 
-appRouter.get('/api/orders/:id/designs/:designId/design', (req, res) => {
+appRouter.get('/api/orders/:id/designs/:designId/design', async (req, res) => {
   try {
-    const design = getOrderDesignJson(req.params.id, req.params.designId);
+    const design = await getOrderDesignJsonWithDriveFallback(req.params.id, req.params.designId);
     res.json({ design });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'ไม่พบไฟล์ออกแบบ';
@@ -480,9 +542,9 @@ appRouter.get('/api/orders/:id/designs/:designId/design', (req, res) => {
   }
 });
 
-appRouter.get('/api/orders/:id/designs/:designId/svg', (req, res) => {
+appRouter.get('/api/orders/:id/designs/:designId/svg', async (req, res) => {
   try {
-    const { path: svgPath, filename } = getOrderSvgFile(req.params.id, req.params.designId);
+    const { path: svgPath, filename } = await getOrderSvgFileWithDriveFallback(req.params.id, req.params.designId);
     res.download(svgPath, filename);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'ไม่พบไฟล์ SVG';
@@ -490,9 +552,9 @@ appRouter.get('/api/orders/:id/designs/:designId/svg', (req, res) => {
   }
 });
 
-appRouter.get('/api/orders/:id/designs/:designId/mockup', (req, res) => {
+appRouter.get('/api/orders/:id/designs/:designId/mockup', async (req, res) => {
   try {
-    const mockupPath = getOrderMockupFile(req.params.id, req.params.designId);
+    const mockupPath = await getOrderMockupFileWithDriveFallback(req.params.id, req.params.designId);
     res.sendFile(mockupPath);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'ไม่พบภาพพรีวิว';
@@ -500,9 +562,20 @@ appRouter.get('/api/orders/:id/designs/:designId/mockup', (req, res) => {
   }
 });
 
-appRouter.get('/api/orders/:id/designs/:designId/laser-bw', (req, res) => {
+appRouter.get('/api/orders/:id/designs/:designId/thumb', (req, res) => {
   try {
-    const bwPath = getOrderLaserBwFile(req.params.id, req.params.designId);
+    const thumbPath = getOrderThumbFile(req.params.id, req.params.designId);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(thumbPath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'ไม่พบภาพตัวอย่าง';
+    res.status(404).json({ error: message });
+  }
+});
+
+appRouter.get('/api/orders/:id/designs/:designId/laser-bw', async (req, res) => {
+  try {
+    const bwPath = await getOrderLaserBwFileWithDriveFallback(req.params.id, req.params.designId);
     res.sendFile(bwPath);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'ไม่พบภาพลายเส้นสำหรับยิงเลเซอร์';
@@ -812,7 +885,7 @@ appRouter.post('/api/public/orders', async (req, res) => {
       deliveryMethod,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'ส่งคำสั่งทำไม่สำเร็จ';
+    const message = formatStorageAwareError(error, 'ส่งคำสั่งทำไม่สำเร็จ');
     res.status(400).json({ error: message });
   }
 });
@@ -852,10 +925,16 @@ if (URL_BASE) {
 }
 app.use('/', appRouter);
 
+const migrationInfo = initOrdersStorage();
+startStorageWatchdog();
+
 app.listen(PORT, '0.0.0.0', () => {
   const lanUrls = getLanUrls(PORT);
   const basePathSuffix = URL_BASE || '/';
   console.log(`\n  WoodLaser Studio API running at: http://localhost:${PORT}${basePathSuffix}`);
+  console.log(
+    `  Orders storage ready:           ${migrationInfo.orderCount} orders (migrated ${migrationInfo.migratedThumbnails} thumbs, deduped ${migrationInfo.deduplicatedOrders} legacy dirs)`,
+  );
   if (URL_BASE) {
     console.log(`  URL_BASE active:                ${URL_BASE}`);
   }
