@@ -17,20 +17,35 @@ import {
   MessageCircle,
   Minus,
   Package,
+  Palette,
+  Percent,
   Plus,
   QrCode,
   RefreshCw,
   RotateCcw,
   Save,
+  Shield,
   Sparkles,
   Store,
   Tag,
+  Trash2,
   Truck,
   Upload,
   Wallet,
   Wifi,
 } from 'lucide-react';
-import type { AuthUserInfo, BlankCatalogItem, PublicSettings } from '../types';
+import { WOOD_TONES } from '../data/woodPresets';
+import type {
+  AuthUserInfo,
+  BlankBaseShape,
+  BlankCatalogItem,
+  FeatureFlags,
+  PackageEdition,
+  PublicSettings,
+  ShopAddonItem,
+  VolumeDiscountTier,
+  WoodToneId,
+} from '../types';
 import { fileToDataUrl, resizeImageForUpload } from '../utils/imageProcessing';
 import { buildPromptPayPayload, formatPromptPayIdDisplay } from '../utils/promptPay';
 import { withUrlBase } from '../utils/urlBase';
@@ -45,6 +60,30 @@ interface ShopSettingsPageProps {
   currentUser?: AuthUserInfo | null;
   onRefreshAuth?: () => Promise<void>;
 }
+
+const BUILT_IN_SHAPE_IDS = new Set([
+  'rounded-rect',
+  'rect-medium',
+  'oval',
+  'rounded-square',
+  'circle',
+  'heart',
+  'coaster-round',
+  'coaster-square',
+]);
+
+const FEATURE_FLAG_LABELS: Array<{ key: keyof FeatureFlags; label: string }> = [
+  { key: 'aiLineArt', label: 'แปลงภาพ AI (aiLineArt)' },
+  { key: 'nfcAddon', label: 'แท็ก NFC (nfcAddon)' },
+  { key: 'backLogo', label: 'โลโก้ด้านหลัง (backLogo)' },
+  { key: 'laserJig', label: 'จิ๊กเลเซอร์ (laserJig)' },
+  { key: 'googleSheetsSync', label: 'ซิงค์ Sheets/Drive' },
+  { key: 'bannerStudio', label: 'สตูดิโอแบนเนอร์' },
+  { key: 'customAddons', label: 'อุปกรณ์เสริม (Add-ons)' },
+  { key: 'whiteLabel', label: 'White-Label แบรนด์' },
+  { key: 's3Storage', label: 'S3 / Cloudflare R2' },
+  { key: 'shipping', label: 'จัดส่งพัสดุ (Shipping)' },
+];
 
 const SHAPE_HINTS: Record<string, string> = {
   'rounded-rect': 'ช่องจิ๊ก k1 (3×5 ซม.)',
@@ -175,6 +214,11 @@ export function ShopSettingsPage({
           defaultUnitPrice: form.keychainPrice + (form.enableNfc ? form.nfcAddonPrice : 0),
           defaultUnitCost: form.keychainCost + (form.enableNfc ? form.nfcChipCost : 0),
           blankCatalog: form.blankCatalog,
+          packageEdition: form.packageEdition,
+          featureFlagOverrides: form.featureFlagOverrides,
+          customAddons: form.customAddons,
+          volumeDiscounts: form.volumeDiscounts,
+          branding: form.branding,
         }),
       });
       const data = (await res.json()) as { settings?: PublicSettings; cloudSynced?: boolean; error?: string };
@@ -1114,6 +1158,37 @@ export function ShopSettingsPage({
               <button
                 type="button"
                 onClick={() => {
+                  const newId = `custom-${Date.now().toString(36).slice(-5)}`;
+                  const newItem: BlankCatalogItem = {
+                    id: newId,
+                    category: 'keychain',
+                    label: 'สินค้าใหม่ (Custom)',
+                    enabled: true,
+                    baseShape: 'rounded-rect',
+                    materialTone: 'maple',
+                    widthMm: 45,
+                    heightMm: 60,
+                    cornerRadiusMm: 6,
+                    innerCircleDiameterMm: 0,
+                    showHole: true,
+                    stock: 20,
+                    priceOverride: form.keychainPrice,
+                    costOverride: form.keychainCost,
+                  };
+                  setDirty(true);
+                  setForm((prev) =>
+                    prev ? { ...prev, blankCatalog: [...prev.blankCatalog, newItem] } : prev,
+                  );
+                  onShowToast('เพิ่มสินค้า/รูปทรงใหม่แล้ว (ตั้งค่าและกดบันทึก)');
+                }}
+                className="flex items-center gap-1 rounded-xl bg-amber-700 px-3 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-amber-800"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                เพิ่มสินค้า/รูปทรงใหม่
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   const jigShapes = new Set(['rounded-rect', 'rect-medium', 'circle', 'coaster-round', 'coaster-square']);
                   setDirty(true);
                   setForm((prev) =>
@@ -1189,19 +1264,38 @@ export function ShopSettingsPage({
                       )}
                     </div>
 
-                    <label className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-stone-700">
-                      <input
-                        type="checkbox"
-                        checked={item.enabled}
-                        onChange={(e) => updateBlankItem(item.id, { enabled: e.target.checked })}
-                        className="h-4 w-4 accent-amber-700"
-                      />
-                      {item.enabled ? 'เปิดขาย' : 'ซ่อน'}
-                    </label>
+                    <div className="flex items-center gap-2">
+                      {!BUILT_IN_SHAPE_IDS.has(item.id) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDirty(true);
+                            setForm((prev) =>
+                              prev
+                                ? { ...prev, blankCatalog: prev.blankCatalog.filter((b) => b.id !== item.id) }
+                                : prev,
+                            );
+                          }}
+                          className="rounded-lg border border-rose-200 bg-rose-50 p-1 text-rose-700 hover:bg-rose-100"
+                          title="ลบสินค้านี้"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <label className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-stone-700">
+                        <input
+                          type="checkbox"
+                          checked={item.enabled}
+                          onChange={(e) => updateBlankItem(item.id, { enabled: e.target.checked })}
+                          className="h-4 w-4 accent-amber-700"
+                        />
+                        {item.enabled ? 'เปิดขาย' : 'ซ่อน'}
+                      </label>
+                    </div>
                   </div>
 
-                  {/* Label + Custom Price */}
-                  <div className="mt-2.5 grid grid-cols-3 gap-2">
+                  {/* Label + Custom Price + Cost */}
+                  <div className="mt-2.5 grid grid-cols-4 gap-2">
                     <div className="col-span-2">
                       <label className="text-[10px] font-semibold text-stone-500">ชื่อแสดงในหน้าลูกค้า</label>
                       <input
@@ -1213,7 +1307,7 @@ export function ShopSettingsPage({
                     </div>
                     <div>
                       <label className="text-[10px] font-semibold text-stone-500">
-                        ราคาทรงนี้ ({effectiveBasePrice}฿)
+                        ราคา ({effectiveBasePrice}฿)
                       </label>
                       <input
                         type="number"
@@ -1229,7 +1323,88 @@ export function ShopSettingsPage({
                         className="mt-0.5 w-full rounded-lg border border-stone-300 px-2 py-1.5 text-xs outline-none focus:border-amber-600"
                       />
                     </div>
+                    <div>
+                      <label className="text-[10px] font-semibold text-stone-500">ต้นทุน (฿)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={item.costOverride ?? ''}
+                        placeholder="อัตโนมัติ"
+                        onChange={(e) => {
+                          const v = e.target.value.trim();
+                          updateBlankItem(item.id, {
+                            costOverride: v === '' ? null : Math.max(0, Number(v) || 0),
+                          });
+                        }}
+                        className="mt-0.5 w-full rounded-lg border border-stone-300 px-2 py-1.5 text-xs outline-none focus:border-amber-600"
+                      />
+                    </div>
                   </div>
+
+                  {/* Category / BaseShape / MaterialTone */}
+                  <div className="mt-2 grid grid-cols-3 gap-2 text-xs">
+                    <div>
+                      <label className="text-[10px] text-stone-500">หมวดสินค้า</label>
+                      <select
+                        value={item.category}
+                        onChange={(e) =>
+                          updateBlankItem(item.id, {
+                            category: e.target.value as 'keychain' | 'coaster',
+                          })
+                        }
+                        className="mt-0.5 w-full rounded-lg border border-stone-200 bg-white px-2 py-1 text-xs"
+                      >
+                        <option value="keychain">พวงกุญแจ</option>
+                        <option value="coaster">ที่รองแก้ว</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-stone-500">รูปทรงพื้นฐาน</label>
+                      <select
+                        value={item.baseShape || (item.id === 'circle' || item.id === 'coaster-round' ? 'circle' : item.id === 'heart' ? 'heart' : item.id === 'oval' ? 'oval' : 'rounded-rect')}
+                        onChange={(e) =>
+                          updateBlankItem(item.id, { baseShape: e.target.value as BlankBaseShape })
+                        }
+                        className="mt-0.5 w-full rounded-lg border border-stone-200 bg-white px-2 py-1 text-xs"
+                      >
+                        <option value="rounded-rect">สี่เหลี่ยมมุมมน</option>
+                        <option value="circle">วงกลม</option>
+                        <option value="oval">วงรี</option>
+                        <option value="heart">หัวใจ</option>
+                        <option value="coaster-square">จัตุรัส/สี่เหลี่ยมรองแก้ว</option>
+                        <option value="coaster-round">วงกลมรองแก้ว</option>
+                        <option value="custom-svg">Custom SVG Path</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-stone-500">วัสดุ / โทนสี</label>
+                      <select
+                        value={item.materialTone || 'maple'}
+                        onChange={(e) =>
+                          updateBlankItem(item.id, { materialTone: e.target.value as WoodToneId })
+                        }
+                        className="mt-0.5 w-full rounded-lg border border-stone-200 bg-white px-2 py-1 text-xs"
+                      >
+                        {(Object.keys(WOOD_TONES) as WoodToneId[]).map((t) => (
+                          <option key={t} value={t}>
+                            {WOOD_TONES[t].label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  {item.baseShape === 'custom-svg' && (
+                    <div className="mt-2">
+                      <label className="text-[10px] text-stone-500">SVG Path (กรอบ 0-100)</label>
+                      <input
+                        type="text"
+                        value={item.customSvgPath || ''}
+                        placeholder="M10 10 H90 V90 H10 Z"
+                        onChange={(e) => updateBlankItem(item.id, { customSvgPath: e.target.value })}
+                        className="mt-0.5 w-full rounded-lg border border-stone-200 px-2 py-1 font-mono text-[11px]"
+                      />
+                    </div>
+                  )}
 
                   {/* Dimensions */}
                   <div className="mt-2.5 grid grid-cols-4 gap-2 text-xs">
@@ -1375,6 +1550,512 @@ export function ShopSettingsPage({
                 </div>
               );
             })}
+          </div>
+        </section>
+
+        {/* SECTION 4A: PACKAGE EDITION & FEATURE FLAGS */}
+        <section className="rounded-2xl border border-stone-200 bg-white p-5 shadow-xs">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-violet-100 text-violet-800">
+                <Shield className="h-4 w-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-stone-900">4. แพ็กเกจเชิงพาณิชย์ & Feature Flags</h3>
+                <p className="text-[11px] text-stone-500">
+                  เปิด-ปิดโมดูลตามแพ็กเกจ (Starter / Pro / Enterprise / Custom) • Storage Driver ปัจจุบัน:{' '}
+                  <strong className="font-mono text-stone-800">{form.storageDriver || 'local'}</strong>
+                </p>
+              </div>
+            </div>
+            {form.packageLockedByEnv && (
+              <span className="rounded-full bg-amber-100 px-3 py-1 text-[11px] font-bold text-amber-900">
+                ล็อกแพ็กเกจด้วย APP_PACKAGE ใน .env
+              </span>
+            )}
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-4">
+            {(['starter', 'pro', 'enterprise', 'custom'] as PackageEdition[]).map((pkg) => (
+              <button
+                key={pkg}
+                type="button"
+                disabled={Boolean(form.packageLockedByEnv)}
+                onClick={() => updateField('packageEdition', pkg)}
+                className={`rounded-xl border-2 px-3 py-2 text-left text-xs transition ${
+                  (form.packageEdition || 'enterprise') === pkg
+                    ? 'border-violet-700 bg-violet-50 font-bold text-violet-950'
+                    : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
+                } disabled:cursor-not-allowed disabled:opacity-60`}
+              >
+                <div className="uppercase">{pkg}</div>
+              </button>
+            ))}
+          </div>
+
+          <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+            {FEATURE_FLAG_LABELS.map(({ key, label }) => {
+              const checked = form.featureFlagOverrides?.[key] ?? form.featureFlags?.[key] ?? true;
+              return (
+                <label
+                  key={key}
+                  className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-stone-200 bg-stone-50/70 px-3 py-2 text-[11px] font-medium text-stone-700"
+                >
+                  <span>{label}</span>
+                  <input
+                    type="checkbox"
+                    disabled={Boolean(form.packageLockedByEnv)}
+                    checked={Boolean(checked)}
+                    onChange={(e) => {
+                      setDirty(true);
+                      setForm((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              packageEdition: prev.packageEdition === 'custom' ? 'custom' : prev.packageEdition,
+                              featureFlagOverrides: {
+                                ...(prev.featureFlagOverrides || {}),
+                                [key]: e.target.checked,
+                              },
+                            }
+                          : prev,
+                      );
+                    }}
+                    className="h-4 w-4 accent-violet-700"
+                  />
+                </label>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* SECTION 4B: WHITE-LABEL BRANDING */}
+        <section className="rounded-2xl border border-stone-200 bg-white p-5 shadow-xs">
+          <div className="mb-4 flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-sky-100 text-sky-800">
+              <Palette className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-stone-900">5. White-Label Branding (ชื่อโปรแกรม โลโก้ และธีมสี)</h3>
+              <p className="text-[11px] text-stone-500">ปรับแบรนด์หน้าลูกค้า (/shop) และ Header สำหรับขายต่อหรือแฟรนไชส์</p>
+            </div>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-3">
+            <div>
+              <label className="text-xs font-semibold text-stone-700">ชื่อแบรนด์ / Title</label>
+              <input
+                type="text"
+                value={form.branding?.appTitle || ''}
+                placeholder="WoodLaser Studio"
+                onChange={(e) =>
+                  updateField('branding', {
+                    appTitle: e.target.value,
+                    logoDataUrl: form.branding?.logoDataUrl || '',
+                    primaryColor: form.branding?.primaryColor || '#b45309',
+                    accentColor: form.branding?.accentColor || '#d97706',
+                    footerText: form.branding?.footerText || '',
+                    hidePoweredBy: Boolean(form.branding?.hidePoweredBy),
+                  })
+                }
+                className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-xs outline-none focus:border-sky-600"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-semibold text-stone-700">สีหลัก (Primary Color)</label>
+              <div className="mt-1 flex items-center gap-2">
+                <input
+                  type="color"
+                  value={form.branding?.primaryColor || '#b45309'}
+                  onChange={(e) =>
+                    updateField('branding', {
+                      appTitle: form.branding?.appTitle || 'WoodLaser Studio',
+                      logoDataUrl: form.branding?.logoDataUrl || '',
+                      primaryColor: e.target.value,
+                      accentColor: form.branding?.accentColor || '#d97706',
+                      footerText: form.branding?.footerText || '',
+                      hidePoweredBy: Boolean(form.branding?.hidePoweredBy),
+                    })
+                  }
+                  className="h-9 w-12 cursor-pointer rounded-lg border border-stone-300 bg-white p-0.5"
+                />
+                <input
+                  type="text"
+                  value={form.branding?.primaryColor || '#b45309'}
+                  onChange={(e) =>
+                    updateField('branding', {
+                      appTitle: form.branding?.appTitle || 'WoodLaser Studio',
+                      logoDataUrl: form.branding?.logoDataUrl || '',
+                      primaryColor: e.target.value,
+                      accentColor: form.branding?.accentColor || '#d97706',
+                      footerText: form.branding?.footerText || '',
+                      hidePoweredBy: Boolean(form.branding?.hidePoweredBy),
+                    })
+                  }
+                  className="w-full rounded-xl border border-stone-300 px-3 py-2 font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="text-xs font-semibold text-stone-700">โลโก้ร้าน (Logo Image)</label>
+              <div className="mt-1 flex items-center gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-stone-300 bg-stone-50 px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100">
+                  <Upload className="h-3.5 w-3.5" />
+                  อัปโหลดโลโก้
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      const raw = await fileToDataUrl(file);
+                      const resized = await resizeImageForUpload(raw, 256).catch(() => raw);
+                      updateField('branding', {
+                        appTitle: form.branding?.appTitle || 'WoodLaser Studio',
+                        logoDataUrl: resized,
+                        primaryColor: form.branding?.primaryColor || '#b45309',
+                        accentColor: form.branding?.accentColor || '#d97706',
+                        footerText: form.branding?.footerText || '',
+                        hidePoweredBy: Boolean(form.branding?.hidePoweredBy),
+                      });
+                    }}
+                  />
+                </label>
+                {form.branding?.logoDataUrl && (
+                  <>
+                    <img
+                      src={form.branding.logoDataUrl}
+                      alt="Brand logo"
+                      className="h-9 w-9 rounded-lg border border-stone-200 object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateField('branding', {
+                          appTitle: form.branding?.appTitle || 'WoodLaser Studio',
+                          logoDataUrl: '',
+                          primaryColor: form.branding?.primaryColor || '#b45309',
+                          accentColor: form.branding?.accentColor || '#d97706',
+                          footerText: form.branding?.footerText || '',
+                          hidePoweredBy: Boolean(form.branding?.hidePoweredBy),
+                        })
+                      }
+                      className="text-xs font-semibold text-rose-700 hover:underline"
+                    >
+                      ลบโลโก้
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-3 grid gap-3 md:grid-cols-3">
+            <div className="md:col-span-2">
+              <label className="text-xs font-semibold text-stone-700">ข้อความท้ายหน้า (Footer Text)</label>
+              <input
+                type="text"
+                value={form.branding?.footerText || ''}
+                placeholder="เช่น Powered by YourShop • เปิดบริการทุกวัน"
+                onChange={(e) =>
+                  updateField('branding', {
+                    appTitle: form.branding?.appTitle || 'WoodLaser Studio',
+                    logoDataUrl: form.branding?.logoDataUrl || '',
+                    primaryColor: form.branding?.primaryColor || '#b45309',
+                    accentColor: form.branding?.accentColor || '#d97706',
+                    footerText: e.target.value,
+                    hidePoweredBy: Boolean(form.branding?.hidePoweredBy),
+                  })
+                }
+                className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 text-xs"
+              />
+            </div>
+            <label className="flex items-center gap-2 self-end rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs font-semibold text-stone-700">
+              <input
+                type="checkbox"
+                checked={Boolean(form.branding?.hidePoweredBy)}
+                onChange={(e) =>
+                  updateField('branding', {
+                    appTitle: form.branding?.appTitle || 'WoodLaser Studio',
+                    logoDataUrl: form.branding?.logoDataUrl || '',
+                    primaryColor: form.branding?.primaryColor || '#b45309',
+                    accentColor: form.branding?.accentColor || '#d97706',
+                    footerText: form.branding?.footerText || '',
+                    hidePoweredBy: e.target.checked,
+                  })
+                }
+                className="h-4 w-4 accent-sky-700"
+              />
+              ซ่อนป้าย Powered By
+            </label>
+          </div>
+        </section>
+
+        {/* SECTION 4C: CUSTOM ADD-ONS & VOLUME DISCOUNTS */}
+        <section className="rounded-2xl border border-stone-200 bg-white p-5 shadow-xs">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-100 text-emerald-800">
+                <Percent className="h-4 w-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-stone-900">6. อุปกรณ์เสริม (Add-ons) & โปรส่วนลดตามจำนวน</h3>
+                <p className="text-[11px] text-stone-500">
+                  Add-on มีระบบตัดสต็อก Atomic แยกรายการ ส่วนโปรส่วนลดคำนวณอัตโนมัติทั้งตะกร้าฝั่ง Server
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid gap-5 lg:grid-cols-2">
+            {/* Custom Add-ons */}
+            <div className="space-y-2.5 rounded-xl border border-stone-200 bg-stone-50/60 p-3.5">
+              <div className="flex items-center justify-between">
+                <h4 className="text-xs font-bold text-stone-800">อุปกรณ์เสริม (Custom Add-ons)</h4>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: ShopAddonItem = {
+                      id: `addon-${Date.now().toString(36).slice(-5)}`,
+                      label: 'กล่องของขวัญ / พวงคล้องพิเศษ',
+                      price: 29,
+                      cost: 10,
+                      stock: 30,
+                      enabled: true,
+                      appliesTo: 'all',
+                    };
+                    updateField('customAddons', [...(form.customAddons || []), next]);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-800"
+                >
+                  <Plus className="h-3 w-3" />
+                  เพิ่ม Add-on
+                </button>
+              </div>
+              {(form.customAddons || []).length === 0 && (
+                <p className="text-[11px] text-stone-500">ยังไม่มีอุปกรณ์เสริมเพิ่มเติม</p>
+              )}
+              {(form.customAddons || []).map((addon) => (
+                <div key={addon.id} className="rounded-xl border border-stone-200 bg-white p-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <input
+                      type="text"
+                      value={addon.label}
+                      onChange={(e) =>
+                        updateField(
+                          'customAddons',
+                          (form.customAddons || []).map((a) =>
+                            a.id === addon.id ? { ...a, label: e.target.value } : a,
+                          ),
+                        )
+                      }
+                      className="w-full rounded-lg border border-stone-300 px-2 py-1 text-xs font-semibold"
+                    />
+                    <label className="flex shrink-0 items-center gap-1 text-[11px]">
+                      <input
+                        type="checkbox"
+                        checked={addon.enabled}
+                        onChange={(e) =>
+                          updateField(
+                            'customAddons',
+                            (form.customAddons || []).map((a) =>
+                              a.id === addon.id ? { ...a, enabled: e.target.checked } : a,
+                            ),
+                          )
+                        }
+                        className="h-3.5 w-3.5 accent-emerald-700"
+                      />
+                      ขาย
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateField(
+                          'customAddons',
+                          (form.customAddons || []).filter((a) => a.id !== addon.id),
+                        )
+                      }
+                      className="rounded-lg border border-rose-200 bg-rose-50 p-1 text-rose-700 hover:bg-rose-100"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="mt-2 grid grid-cols-4 gap-2">
+                    <div>
+                      <label className="text-[10px] text-stone-500">ราคา (+฿)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={addon.price}
+                        onChange={(e) =>
+                          updateField(
+                            'customAddons',
+                            (form.customAddons || []).map((a) =>
+                              a.id === addon.id ? { ...a, price: Math.max(0, Number(e.target.value) || 0) } : a,
+                            ),
+                          )
+                        }
+                        className="mt-0.5 w-full rounded-lg border border-stone-200 px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-stone-500">ต้นทุน (฿)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={addon.cost}
+                        onChange={(e) =>
+                          updateField(
+                            'customAddons',
+                            (form.customAddons || []).map((a) =>
+                              a.id === addon.id ? { ...a, cost: Math.max(0, Number(e.target.value) || 0) } : a,
+                            ),
+                          )
+                        }
+                        className="mt-0.5 w-full rounded-lg border border-stone-200 px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-stone-500">สต็อก (-1=ไม่อั้น)</label>
+                      <input
+                        type="number"
+                        value={addon.stock}
+                        onChange={(e) =>
+                          updateField(
+                            'customAddons',
+                            (form.customAddons || []).map((a) =>
+                              a.id === addon.id ? { ...a, stock: Math.round(Number(e.target.value) || 0) } : a,
+                            ),
+                          )
+                        }
+                        className="mt-0.5 w-full rounded-lg border border-stone-200 px-2 py-1 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-stone-500">ใช้กับสินค้า</label>
+                      <select
+                        value={addon.appliesTo}
+                        onChange={(e) =>
+                          updateField(
+                            'customAddons',
+                            (form.customAddons || []).map((a) =>
+                              a.id === addon.id
+                                ? { ...a, appliesTo: e.target.value as ShopAddonItem['appliesTo'] }
+                                : a,
+                            ),
+                          )
+                        }
+                        className="mt-0.5 w-full rounded-lg border border-stone-200 bg-white px-2 py-1 text-xs"
+                      >
+                        <option value="all">ทั้งหมด</option>
+                        <option value="keychain">พวงกุญแจ</option>
+                        <option value="coaster">ที่รองแก้ว</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Volume Discounts */}
+            <div className="space-y-2.5 rounded-xl border border-stone-200 bg-stone-50/60 p-3.5">
+              <div className="flex items-center justify-between">
+                <h4 className="text-xs font-bold text-stone-800">โปรโมชั่นส่วนลดตามจำนวน (Volume Discounts)</h4>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: VolumeDiscountTier = {
+                      minQty: 5,
+                      discountPercent: 10,
+                      label: 'สั่ง 5 ชิ้นขึ้นไป ลด 10%',
+                    };
+                    updateField('volumeDiscounts', [...(form.volumeDiscounts || []), next]);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-700 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-800"
+                >
+                  <Plus className="h-3 w-3" />
+                  เพิ่มโปรส่วนลด
+                </button>
+              </div>
+              {(form.volumeDiscounts || []).length === 0 && (
+                <p className="text-[11px] text-stone-500">ยังไม่มีขั้นส่วนลดตามจำนวนสั่งซื้อ</p>
+              )}
+              {(form.volumeDiscounts || []).map((tier, idx) => (
+                <div key={idx} className="grid grid-cols-12 items-end gap-2 rounded-xl border border-stone-200 bg-white p-2.5 text-xs">
+                  <div className="col-span-3">
+                    <label className="text-[10px] text-stone-500">ขั้นต่ำ (ชิ้น)</label>
+                    <input
+                      type="number"
+                      min={2}
+                      value={tier.minQty}
+                      onChange={(e) =>
+                        updateField(
+                          'volumeDiscounts',
+                          (form.volumeDiscounts || []).map((t, i) =>
+                            i === idx ? { ...t, minQty: Math.max(2, Number(e.target.value) || 2) } : t,
+                          ),
+                        )
+                      }
+                      className="mt-0.5 w-full rounded-lg border border-stone-200 px-2 py-1 text-xs"
+                    />
+                  </div>
+                  <div className="col-span-3">
+                    <label className="text-[10px] text-stone-500">ลด (%)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={80}
+                      value={tier.discountPercent}
+                      onChange={(e) =>
+                        updateField(
+                          'volumeDiscounts',
+                          (form.volumeDiscounts || []).map((t, i) =>
+                            i === idx
+                              ? { ...t, discountPercent: Math.min(80, Math.max(1, Number(e.target.value) || 1)) }
+                              : t,
+                          ),
+                        )
+                      }
+                      className="mt-0.5 w-full rounded-lg border border-stone-200 px-2 py-1 text-xs"
+                    />
+                  </div>
+                  <div className="col-span-5">
+                    <label className="text-[10px] text-stone-500">ป้ายโปรโมชั่น</label>
+                    <input
+                      type="text"
+                      value={tier.label || ''}
+                      onChange={(e) =>
+                        updateField(
+                          'volumeDiscounts',
+                          (form.volumeDiscounts || []).map((t, i) =>
+                            i === idx ? { ...t, label: e.target.value } : t,
+                          ),
+                        )
+                      }
+                      className="mt-0.5 w-full rounded-lg border border-stone-200 px-2 py-1 text-xs"
+                    />
+                  </div>
+                  <div className="col-span-1 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateField(
+                          'volumeDiscounts',
+                          (form.volumeDiscounts || []).filter((_, i) => i !== idx),
+                        )
+                      }
+                      className="rounded-lg border border-rose-200 bg-rose-50 p-1.5 text-rose-700 hover:bg-rose-100"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         </section>
 

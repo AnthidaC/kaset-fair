@@ -138,7 +138,7 @@ async function readNextSseEvent(
 describe('Phase 2 MySQL Dialect & Configuration Unit Tests', () => {
   it('Generates MySQL-compatible DDL without CREATE INDEX IF NOT EXISTS', () => {
     const mysqlStmts = buildSchemaStatements('mysql');
-    assert.equal(mysqlStmts.length, 9);
+    assert.equal(mysqlStmts.length, 10);
     for (const stmt of mysqlStmts) {
       assert.equal(stmt.includes('CREATE INDEX IF NOT EXISTS'), false);
       assert.ok(stmt.includes('ENGINE=InnoDB'));

@@ -162,6 +162,42 @@ export const WOOD_TONES: Record<
     burnColor: '#261205',
     bevelEdge: '#5b391f',
   },
+  'acrylic-black': {
+    label: 'อะคริลิกดำเงา (เลเซอร์ขาว)',
+    baseLight: '#292524',
+    baseMid: '#1c1917',
+    baseDark: '#0c0a09',
+    grainColor: 'rgba(255, 255, 255, 0.04)',
+    burnColor: '#f5f5f4',
+    bevelEdge: '#44403c',
+  },
+  'acrylic-clear': {
+    label: 'อะคริลิกใส (เลเซอร์ขาวฝ้า)',
+    baseLight: '#f0f9ff',
+    baseMid: '#e0f2fe',
+    baseDark: '#bae6fd',
+    grainColor: 'rgba(255, 255, 255, 0.35)',
+    burnColor: '#64748b',
+    bevelEdge: '#7dd3fc',
+  },
+  'leather-tan': {
+    label: 'หนัง PU สีแทน (เลเซอร์น้ำตาลเข้ม)',
+    baseLight: '#c27b48',
+    baseMid: '#ab6636',
+    baseDark: '#8c4e24',
+    grainColor: 'rgba(69, 26, 3, 0.14)',
+    burnColor: '#3b1704',
+    bevelEdge: '#78350f',
+  },
+  'metal-silver': {
+    label: 'โลหะ/สแตนเลสเงิน (มาร์กดำ)',
+    baseLight: '#e4e4e7',
+    baseMid: '#d4d4d8',
+    baseDark: '#a1a1aa',
+    grainColor: 'rgba(63, 63, 70, 0.10)',
+    burnColor: '#18181b',
+    bevelEdge: '#71717a',
+  },
 };
 
 export function createDefaultWoodConfig(): WoodConfig {
@@ -213,6 +249,8 @@ export function createWoodConfigFromShapeLabel(
   if (matchedBlank) {
     return {
       shape: matchedBlank.id,
+      baseShape: matchedBlank.baseShape,
+      customSvgPath: matchedBlank.customSvgPath,
       widthMm: matchedBlank.widthMm,
       heightMm: matchedBlank.heightMm,
       cornerRadiusMm: matchedBlank.cornerRadiusMm,
@@ -220,7 +258,7 @@ export function createWoodConfigFromShapeLabel(
       holeDiameterMm: 3.2,
       holeTopOffsetMm: 4.2,
       innerCircleDiameterMm: matchedBlank.innerCircleDiameterMm,
-      tone: 'beech',
+      tone: matchedBlank.materialTone ?? 'beech',
     };
   }
 
@@ -261,17 +299,35 @@ export function createWoodConfigFromShapeLabel(
   return createDefaultWoodConfig();
 }
 
+function scaleNormalizedSvgPath(d: string, widthMm: number, heightMm: number): string {
+  const sx = widthMm / 100;
+  const sy = heightMm / 100;
+  let expectX = true;
+  return d.replace(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi, (numStr) => {
+    const val = Number(numStr);
+    if (!Number.isFinite(val)) return numStr;
+    const scaled = expectX ? val * sx : val * sy;
+    expectX = !expectX;
+    return scaled.toFixed(3);
+  });
+}
+
 export function getWoodSvgOutlinePath(wood: WoodConfig): string {
   const w = wood.widthMm;
   const h = wood.heightMm;
+  const effectiveShape = wood.baseShape ?? wood.shape;
 
-  if (wood.shape === 'oval' || wood.shape === 'circle' || wood.shape === 'coaster-round') {
+  if (effectiveShape === 'custom-svg' && wood.customSvgPath?.trim()) {
+    return scaleNormalizedSvgPath(wood.customSvgPath.trim(), w, h);
+  }
+
+  if (effectiveShape === 'oval' || effectiveShape === 'circle' || effectiveShape === 'coaster-round') {
     const rx = w / 2;
     const ry = h / 2;
     return `M ${rx} 0 A ${rx} ${ry} 0 1 0 ${rx} ${h} A ${rx} ${ry} 0 1 0 ${rx} 0 Z`;
   }
 
-  if (wood.shape === 'heart') {
+  if (effectiveShape === 'heart') {
     const p = (nx: number, ny: number) => `${(nx * w).toFixed(3)} ${(ny * h).toFixed(3)}`;
     return [
       `M ${p(0.5, 0.22)}`,
@@ -302,7 +358,8 @@ export function getWoodSvgOutlinePath(wood: WoodConfig): string {
 
 export function getWoodHoleGeometry(wood: WoodConfig): { x: number; y: number; r: number } | null {
   if (!wood.showHole || wood.holeDiameterMm <= 0) return null;
-  const y = wood.shape === 'heart' ? Math.max(wood.holeTopOffsetMm + 3.5, wood.heightMm * 0.26) : wood.holeTopOffsetMm;
+  const effectiveShape = wood.baseShape ?? wood.shape;
+  const y = effectiveShape === 'heart' ? Math.max(wood.holeTopOffsetMm + 3.5, wood.heightMm * 0.26) : wood.holeTopOffsetMm;
   return {
     x: wood.widthMm / 2,
     y,
@@ -326,13 +383,26 @@ export function createWoodPath2D(wood: WoodConfig, pxPerMm: number): Path2D {
   const w = wood.widthMm * pxPerMm;
   const h = wood.heightMm * pxPerMm;
   const path = new Path2D();
+  const effectiveShape = wood.baseShape ?? wood.shape;
 
-  if (wood.shape === 'oval' || wood.shape === 'circle' || wood.shape === 'coaster-round') {
+  if (effectiveShape === 'custom-svg' && wood.customSvgPath?.trim()) {
+    try {
+      const raw = new Path2D(wood.customSvgPath.trim());
+      if (typeof DOMMatrix !== 'undefined') {
+        path.addPath(raw, new DOMMatrix().scale(w / 100, h / 100));
+        return path;
+      }
+    } catch {
+      // fall through to rounded-rect if invalid SVG path
+    }
+  }
+
+  if (effectiveShape === 'oval' || effectiveShape === 'circle' || effectiveShape === 'coaster-round') {
     path.ellipse(w / 2, h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
     return path;
   }
 
-  if (wood.shape === 'heart') {
+  if (effectiveShape === 'heart') {
     path.moveTo(w * 0.5, h * 0.22);
     path.bezierCurveTo(w * 0.38, h * 0.02, w * 0.04, h * 0.04, w * 0.04, h * 0.34);
     path.bezierCurveTo(w * 0.04, h * 0.58, w * 0.28, h * 0.78, w * 0.5, h * 0.96);

@@ -102,6 +102,23 @@ export function buildSchemaStatements(driver: DbDriver): string[] {
         expires_at BIGINT NOT NULL,
         INDEX idx_upload_sessions_exp (expires_at)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS order_assets (
+        id VARCHAR(64) PRIMARY KEY,
+        order_id VARCHAR(64) NOT NULL,
+        design_id VARCHAR(64) NULL,
+        asset_kind VARCHAR(32) NOT NULL,
+        storage_driver VARCHAR(24) NOT NULL,
+        storage_key VARCHAR(512) NOT NULL,
+        mime_type VARCHAR(64) NOT NULL,
+        size_bytes BIGINT NOT NULL,
+        sha256 VARCHAR(64) NOT NULL,
+        cloud_url TEXT NULL,
+        expires_at VARCHAR(40) NULL,
+        created_at VARCHAR(40) NOT NULL,
+        INDEX idx_order_assets_order (order_id),
+        INDEX idx_order_assets_exp (expires_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     ];
   }
 
@@ -205,6 +222,23 @@ export function buildSchemaStatements(driver: DbDriver): string[] {
       expires_at INTEGER NOT NULL
     )`,
     `CREATE INDEX IF NOT EXISTS idx_upload_sessions_exp ON upload_sessions (expires_at)`,
+
+    `CREATE TABLE IF NOT EXISTS order_assets (
+      id TEXT PRIMARY KEY,
+      order_id TEXT NOT NULL,
+      design_id TEXT,
+      asset_kind TEXT NOT NULL,
+      storage_driver TEXT NOT NULL,
+      storage_key TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,
+      cloud_url TEXT,
+      expires_at TEXT,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_order_assets_order ON order_assets (order_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_order_assets_exp ON order_assets (expires_at)`,
   ];
 }
 

@@ -36,12 +36,14 @@ import { FONT_OPTIONS } from '../data/fonts';
 import { LASER_STICKERS, type LaserSticker } from '../data/stickers';
 import {
   createDefaultWoodConfig,
+  createWoodConfigFromShapeLabel,
   getWoodHoleGeometry,
   getWoodInnerCircleGeometry,
   getWoodSvgOutlinePath,
   WOOD_PRESETS,
 } from '../data/woodPresets';
 import type {
+  AnyShapeId,
   DeliveryMethod,
   ImageLayer,
   ImageProcessMode,
@@ -53,7 +55,6 @@ import type {
   StickerLayer,
   TextLayer,
   WoodConfig,
-  WoodShapeId,
 } from '../types';
 import {
   NFC_LABEL_PRESETS,
@@ -97,12 +98,13 @@ type DesignSubTab = 'photo' | 'signature' | 'text';
 interface CartDesignItem {
   id: string;
   category: 'keychain' | 'coaster';
-  shapeId: WoodShapeId;
+  shapeId: AnyShapeId;
   woodShape: string;
   wood: WoodConfig;
   layers: Layer[];
   hasNfc: boolean;
   nfcLinks: NfcLinkItem[];
+  selectedAddonIds: string[];
   quantity: number;
   maxQty: number;
   unitPrice: number;
@@ -125,7 +127,7 @@ interface CartDesignItem {
 interface SubmittedReceiptItem {
   id: string;
   queueNo: string;
-  shapeId?: WoodShapeId;
+  shapeId?: AnyShapeId;
   woodShape: string;
   hasNfc: boolean;
   quantity: number;
@@ -278,6 +280,7 @@ export function CustomerPortal() {
   const [category, setCategory] = useState<'keychain' | 'coaster'>('keychain');
   const [wood, setWood] = useState<WoodConfig>(() => createDefaultWoodConfig());
   const [hasNfc, setHasNfc] = useState(true);
+  const [selectedAddonIds, setSelectedAddonIds] = useState<string[]>([]);
   const [layers, setLayers] = useState<Layer[]>([]);
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
 
@@ -528,30 +531,44 @@ export function CustomerPortal() {
   const activeBlank = blankCatalog.find((b) => b.id === wood.shape);
   const nfcAllowed = category === 'keychain' && catalog.enableNfc && catalog.nfcStock !== 0;
   const effectiveHasNfc = nfcAllowed && hasNfc;
+  const availableAddons = (
+    catalog.featureFlags?.customAddons === false ? [] : catalog.customAddons || []
+  ).filter((a) => a.enabled && (a.appliesTo === 'all' || a.appliesTo === category));
+  const activeSelectedAddons = availableAddons.filter(
+    (a) => selectedAddonIds.includes(a.id) && a.stock !== 0,
+  );
+  const addonsUnitPrice = activeSelectedAddons.reduce((sum, a) => sum + a.price, 0);
   const baseUnitPrice =
     activeBlank && typeof activeBlank.priceOverride === 'number'
       ? activeBlank.priceOverride
       : category === 'coaster'
         ? catalog.coasterPrice
         : catalog.keychainPrice;
-  const unitPrice = baseUnitPrice + (effectiveHasNfc ? catalog.nfcAddonPrice : 0);
+  const unitPrice = baseUnitPrice + (effectiveHasNfc ? catalog.nfcAddonPrice : 0) + addonsUnitPrice;
   const maxOrderQty = Math.max(
     1,
     Math.min(
       50,
       activeBlank && activeBlank.stock > 0 ? activeBlank.stock : 50,
       effectiveHasNfc && catalog.nfcStock > 0 ? catalog.nfcStock : 50,
+      ...activeSelectedAddons.map((a) => (a.stock > 0 ? a.stock : 50)),
     ),
   );
   const selectedBlankSoldOut = Boolean(activeBlank && activeBlank.stock === 0) || Boolean(activeBlank && !activeBlank.enabled);
 
   function applyWoodPreset(presetId: string) {
     const preset = WOOD_PRESETS.find((p) => p.id === presetId);
-    if (!preset) return;
     const catBlank = blankCatalog.find((b) => b.id === presetId);
+    if (!preset && !catBlank) return;
+    const baseCfg =
+      preset?.defaultConfig ??
+      createWoodConfigFromShapeLabel(catBlank!.id, blankCatalog);
+    const nextCategory = preset?.category ?? catBlank!.category;
     const nextWood: WoodConfig = {
       ...wood,
-      ...preset.defaultConfig,
+      ...baseCfg,
+      shape: presetId,
+      tone: catBlank?.materialTone ?? (preset ? wood.tone : (baseCfg as WoodConfig).tone),
       ...(catBlank
         ? {
             widthMm: catBlank.widthMm,
@@ -559,6 +576,8 @@ export function CustomerPortal() {
             cornerRadiusMm: catBlank.cornerRadiusMm,
             innerCircleDiameterMm: catBlank.innerCircleDiameterMm,
             showHole: catBlank.showHole,
+            baseShape: catBlank.baseShape ?? baseCfg.baseShape,
+            customSvgPath: catBlank.customSvgPath ?? baseCfg.customSvgPath,
           }
         : {}),
     };
@@ -596,8 +615,8 @@ export function CustomerPortal() {
       );
     }
 
-    setCategory(preset.category);
-    if (preset.category === 'coaster') setHasNfc(false);
+    setCategory(nextCategory);
+    if (nextCategory === 'coaster') setHasNfc(false);
     setWood(nextWood);
   }
 
@@ -635,11 +654,15 @@ export function CustomerPortal() {
     const defWood = createDefaultWoodConfig();
     setCategory(nextCategory);
     setHasNfc(nextCategory === 'keychain' && catalog.enableNfc && catalog.nfcStock !== 0);
+    setSelectedAddonIds([]);
     setWood(
       target
         ? {
             ...defWood,
             shape: target.id,
+            tone: target.materialTone ?? defWood.tone,
+            baseShape: target.baseShape ?? defWood.baseShape,
+            customSvgPath: target.customSvgPath,
             widthMm: target.widthMm,
             heightMm: target.heightMm,
             cornerRadiusMm: target.cornerRadiusMm,
@@ -1113,6 +1136,7 @@ export function CustomerPortal() {
       layers: [...layers],
       hasNfc: effectiveHasNfc,
       nfcLinks: nfcLinks.map((l) => ({ ...l })),
+      selectedAddonIds: activeSelectedAddons.map((a) => a.id),
       quantity,
       maxQty: maxOrderQty,
       unitPrice,
@@ -1161,6 +1185,7 @@ export function CustomerPortal() {
           layers,
           hasNfc: effectiveHasNfc,
           nfcLinks,
+          selectedAddonIds: activeSelectedAddons.map((a) => a.id),
           quantity,
           maxQty: maxOrderQty,
           unitPrice,
@@ -1191,8 +1216,15 @@ export function CustomerPortal() {
 
   const checkoutItems: CartDesignItem[] = activeCartDraft ? [...cartItems, activeCartDraft] : cartItems;
   const subtotalPrice = checkoutItems.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
+  const totalOrderQty = checkoutItems.reduce((sum, item) => sum + item.quantity, 0);
+  const activeVolumeTier = (catalog.volumeDiscounts || [])
+    .filter((t) => totalOrderQty >= t.minQty && t.discountPercent > 0)
+    .sort((a, b) => b.minQty - a.minQty)[0] ?? null;
+  const discountAmount = activeVolumeTier
+    ? Math.round((subtotalPrice * activeVolumeTier.discountPercent) / 100)
+    : 0;
   const activeShippingFee = catalog.enableShipping && deliveryMethod === 'shipping' ? catalog.shippingFee : 0;
-  const grandTotal = subtotalPrice + activeShippingFee;
+  const grandTotal = Math.max(0, subtotalPrice - discountAmount) + activeShippingFee;
 
   useEffect(() => {
     if (step !== 3 || paymentStatus !== 'transfer') {
@@ -1280,6 +1312,7 @@ export function CustomerPortal() {
               hasNfc: item.hasNfc,
               nfcLinks: cleanedNfc,
               nfcLink: formatNfcLinksSummary(cleanedNfc),
+              selectedAddonIds: item.selectedAddonIds,
               quantity: item.quantity,
               thumbnailDataUrl: item.thumbnailDataUrl,
               mockupDataUrl: item.mockupDataUrl,
@@ -1602,11 +1635,24 @@ export function CustomerPortal() {
               onClick={() => setStep('landing')}
               className="flex items-center gap-2.5 text-left"
             >
-              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-amber-700 text-white shadow-xs">
-                <Flame className="h-4 w-4" />
-              </div>
+              {catalog.branding?.logoDataUrl ? (
+                <img
+                  src={catalog.branding.logoDataUrl}
+                  alt={catalog.branding.appTitle || catalog.shopName}
+                  className="h-8 w-8 rounded-xl object-cover shadow-xs"
+                />
+              ) : (
+                <div
+                  className="flex h-8 w-8 items-center justify-center rounded-xl text-white shadow-xs"
+                  style={{ backgroundColor: catalog.branding?.primaryColor || '#b45309' }}
+                >
+                  <Flame className="h-4 w-4" />
+                </div>
+              )}
               <div>
-                <div className="text-sm font-bold text-stone-900">{catalog.shopName}</div>
+                <div className="text-sm font-bold text-stone-900">
+                  {catalog.branding?.appTitle || catalog.shopName}
+                </div>
                 <div className="text-[11px] text-stone-500">
                   {lang === 'th' ? catalog.boothInfo : copy.landing.boothLine}
                 </div>
@@ -1703,12 +1749,23 @@ export function CustomerPortal() {
             <div className="flex flex-col justify-center space-y-3 lg:col-span-6 xl:space-y-4 2xl:space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[#2B1D14] text-amber-200 shadow-sm xl:h-12 xl:w-12">
-                    <Flame className="h-5 w-5 xl:h-6 xl:w-6" />
-                  </div>
+                  {catalog.branding?.logoDataUrl ? (
+                    <img
+                      src={catalog.branding.logoDataUrl}
+                      alt={catalog.branding.appTitle || catalog.shopName}
+                      className="h-10 w-10 shrink-0 rounded-2xl object-cover shadow-sm xl:h-12 xl:w-12"
+                    />
+                  ) : (
+                    <div
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl text-amber-200 shadow-sm xl:h-12 xl:w-12"
+                      style={{ backgroundColor: catalog.branding?.primaryColor || '#2B1D14' }}
+                    >
+                      <Flame className="h-5 w-5 xl:h-6 xl:w-6" />
+                    </div>
+                  )}
                   <div>
                     <div className="text-sm font-extrabold text-[#2B1D14] sm:text-base xl:text-lg">
-                      {catalog.shopName}
+                      {catalog.branding?.appTitle || catalog.shopName}
                     </div>
                     <div className="text-[11px] font-medium text-[#9E4F1B] xl:text-sm">
                       {lang === 'th' ? catalog.boothInfo : copy.landing.boothLine}
@@ -2182,6 +2239,67 @@ export function CustomerPortal() {
                 className="h-5 w-5 accent-sky-600"
               />
             </label>
+          )}
+
+          {/* Custom Add-ons (Package feature) */}
+          {availableAddons.length > 0 && (
+            <div className="rounded-2xl border border-stone-200 bg-white p-4">
+              <div className="mb-2.5 flex items-center justify-between">
+                <h3 className="text-sm font-bold text-stone-800">อุปกรณ์เสริม / แพ็กเกจเพิ่มเติม</h3>
+                <span className="text-[11px] text-stone-500">เลือกเพิ่มได้หลายรายการ</span>
+              </div>
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {availableAddons.map((addon) => {
+                  const checked = selectedAddonIds.includes(addon.id);
+                  const addonSoldOut = addon.stock === 0;
+                  return (
+                    <label
+                      key={addon.id}
+                      className={`flex items-center justify-between gap-3 rounded-xl border-2 px-3.5 py-2.5 text-xs transition ${
+                        addonSoldOut
+                          ? 'cursor-not-allowed border-stone-200 bg-stone-100 opacity-60'
+                          : checked
+                            ? 'cursor-pointer border-amber-600 bg-amber-50 text-amber-950'
+                            : 'cursor-pointer border-stone-200 bg-white hover:bg-stone-50'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 font-bold text-stone-900">
+                          <span>{addon.label}</span>
+                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                            +฿{addon.price}
+                          </span>
+                          {addonSoldOut ? (
+                            <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-700">
+                              หมดชั่วคราว
+                            </span>
+                          ) : addon.stock > 0 ? (
+                            <span className="text-[10px] font-medium text-stone-500">
+                              เหลือ {addon.stock}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        disabled={addonSoldOut}
+                        checked={checked && !addonSoldOut}
+                        onChange={(e) =>
+                          setSelectedAddonIds((prev) =>
+                            e.target.checked
+                              ? prev.includes(addon.id)
+                                ? prev
+                                : [...prev, addon.id]
+                              : prev.filter((id) => id !== addon.id),
+                          )
+                        }
+                        className="h-4 w-4 accent-amber-700"
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
           )}
 
           {/* Bottom Nav */}
@@ -3098,12 +3216,20 @@ export function CustomerPortal() {
                 <div className="flex justify-between text-stone-600">
                   <span>
                     {copy.step3.subtotalLabel(
-                      checkoutItems.reduce((sum, i) => sum + i.quantity, 0),
+                      totalOrderQty,
                       checkoutItems.length,
                     )}
                   </span>
                   <span className="font-semibold text-stone-900">฿{subtotalPrice.toLocaleString()}</span>
                 </div>
+                {discountAmount > 0 && activeVolumeTier && (
+                  <div className="flex justify-between text-emerald-700">
+                    <span>
+                      ส่วนลดจำนวน ({activeVolumeTier.label || `-${activeVolumeTier.discountPercent}%`})
+                    </span>
+                    <span className="font-semibold">-฿{discountAmount.toLocaleString()}</span>
+                  </div>
+                )}
                 {deliveryMethod === 'shipping' && activeShippingFee > 0 && (
                   <div className="flex justify-between text-sky-800">
                     <span>{copy.step3.shippingLabel}</span>
@@ -3646,6 +3772,11 @@ export function CustomerPortal() {
             </div>
           </div>
         </div>
+      )}
+      {catalog.branding?.footerText && step !== 'landing' && (
+        <footer className="border-t border-amber-200/60 bg-white/70 px-4 py-2.5 text-center text-[11px] text-stone-500">
+          {catalog.branding.footerText}
+        </footer>
       )}
     </div>
   );

@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { getWoodHoleGeometry, getWoodSvgOutlinePath } from '../data/woodPresets';
 import type {
+  AnyShapeId,
   BackLogoAsset,
   BackLogoConfig,
   BackLogoProcessOptions,
@@ -33,7 +34,6 @@ import type {
   PendingBackLogoJigBatch,
   PendingBackLogoJigItem,
   PublicSettings,
-  WoodShapeId,
   WoodToneId,
 } from '../types';
 import {
@@ -287,7 +287,7 @@ export function BackLogoPage({ settings, onShowToast, onSendBatchToJig }: BackLo
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
 
-  const [selectedShapeId, setSelectedShapeId] = useState<WoodShapeId>('rounded-rect');
+  const [selectedShapeId, setSelectedShapeId] = useState<AnyShapeId>('rounded-rect');
   const [activeVariant, setActiveVariant] = useState<BackLogoVariant>('with-nfc');
   const [previewMode, setPreviewMode] = useState<'wood' | 'laser'>('wood');
   const woodTone: WoodToneId = 'beech';
@@ -443,9 +443,9 @@ export function BackLogoPage({ settings, onShowToast, onSendBatchToJig }: BackLo
       const remaining = (prev.logoLibrary ?? []).filter((a) => a.id !== assetId);
       const nextActive =
         prev.activeLogoId === assetId ? remaining[0] : remaining.find((a) => a.id === prev.activeLogoId) || remaining[0];
-      const cleanMap = (m: Record<WoodShapeId, BackLogoSizeLayout>) => {
+      const cleanMap = (m: Record<string, BackLogoSizeLayout>) => {
         const out = { ...m };
-        for (const k of Object.keys(out) as WoodShapeId[]) {
+        for (const k of Object.keys(out)) {
           const lay = out[k];
           if (!lay) continue;
           const patch: Partial<BackLogoSizeLayout> = {};
@@ -527,11 +527,11 @@ export function BackLogoPage({ settings, onShowToast, onSendBatchToJig }: BackLo
     [activeLayoutsMap, activeVariant, config.defaultNfcDiameterMm],
   );
 
-  const updateLayout = (shapeId: WoodShapeId, patch: Partial<BackLogoSizeLayout>) => {
+  const updateLayout = (shapeId: AnyShapeId, patch: Partial<BackLogoSizeLayout>) => {
     setDirty(true);
     setConfig((prev) => {
       const mapKey = activeVariant === 'no-nfc' ? 'noNfcLayouts' : 'layouts';
-      const currentMap = prev[mapKey] ?? ({} as Record<WoodShapeId, BackLogoSizeLayout>);
+      const currentMap = prev[mapKey] ?? ({} as Record<string, BackLogoSizeLayout>);
       const blank = blanks.find((b) => b.id === shapeId) || blanks[0];
       const currentLayout =
         currentMap[shapeId] ||
@@ -554,7 +554,7 @@ export function BackLogoPage({ settings, onShowToast, onSendBatchToJig }: BackLo
     const dia = Math.max(8, Math.min(60, Number(config.defaultNfcDiameterMm) || 25));
     setDirty(true);
     setConfig((prev) => {
-      const nextLayouts = { ...(prev.layouts ?? {}) } as Record<WoodShapeId, BackLogoSizeLayout>;
+      const nextLayouts = { ...(prev.layouts ?? {}) } as Record<string, BackLogoSizeLayout>;
       for (const blank of blanks) {
         const cur = nextLayouts[blank.id] || getDefaultBackLogoLayoutForBlank(blank, dia);
         nextLayouts[blank.id] = {
@@ -571,7 +571,7 @@ export function BackLogoPage({ settings, onShowToast, onSendBatchToJig }: BackLo
     const dia = Math.max(8, Math.min(60, Number(config.defaultNfcDiameterMm) || 25));
     setDirty(true);
     setConfig((prev) => {
-      const nextLayouts = { ...(prev.layouts ?? {}) } as Record<WoodShapeId, BackLogoSizeLayout>;
+      const nextLayouts = { ...(prev.layouts ?? {}) } as Record<string, BackLogoSizeLayout>;
       for (const blank of blanks) {
         const cur = nextLayouts[blank.id];
         const fresh = getDefaultBackLogoLayoutForBlank(blank, dia);
@@ -595,7 +595,7 @@ export function BackLogoPage({ settings, onShowToast, onSendBatchToJig }: BackLo
   const handleAutoCenterAllNoNfc = () => {
     setDirty(true);
     setConfig((prev) => {
-      const nextNoNfc = { ...(prev.noNfcLayouts ?? {}) } as Record<WoodShapeId, BackLogoSizeLayout>;
+      const nextNoNfc = { ...(prev.noNfcLayouts ?? {}) } as Record<string, BackLogoSizeLayout>;
       for (const blank of blanks) {
         const cur = nextNoNfc[blank.id];
         const fresh = getDefaultNoNfcLayoutForBlank(blank);
@@ -634,7 +634,7 @@ export function BackLogoPage({ settings, onShowToast, onSendBatchToJig }: BackLo
     }
   };
 
-  const handleUploadPerSizeCustomLogo = async (shapeId: WoodShapeId, file: File) => {
+  const handleUploadPerSizeCustomLogo = async (shapeId: AnyShapeId, file: File) => {
     try {
       const rawUrl = await fileToDataUrl(file);
       const processed = await processImageForLaser(rawUrl, {

@@ -1,5 +1,5 @@
 import { ClipboardList, Crosshair, ExternalLink, Eye, Flame, LayoutGrid, LogOut, MonitorPlay, PenTool, Settings2, SlidersHorizontal, Sparkles, Stamp, Store, User } from 'lucide-react';
-import type { AuthUserInfo, PublicSettings, UserRole, ViewMode } from '../types';
+import type { AuthUserInfo, FeatureFlags, PublicSettings, UserRole, ViewMode } from '../types';
 import { withUrlBase } from '../utils/urlBase';
 
 export type AppPage = 'studio' | 'orders' | 'banners' | 'store-settings' | 'back-logo' | 'jig';
@@ -10,10 +10,21 @@ const ROLE_SHORT: Record<UserRole, string> = {
   operator: 'ช่างเลเซอร์',
 };
 
-export function getAllowedPagesForRole(role?: UserRole): AppPage[] {
-  if (role === 'operator') return ['orders', 'back-logo', 'jig'];
-  if (role === 'staff') return ['studio', 'orders', 'banners', 'back-logo', 'jig'];
-  return ['studio', 'orders', 'banners', 'store-settings', 'back-logo', 'jig'];
+export function getAllowedPagesForRole(role?: UserRole, featureFlags?: FeatureFlags): AppPage[] {
+  let pages: AppPage[];
+  if (role === 'operator') pages = ['orders', 'back-logo', 'jig'];
+  else if (role === 'staff') pages = ['studio', 'orders', 'banners', 'back-logo', 'jig'];
+  else pages = ['studio', 'orders', 'banners', 'store-settings', 'back-logo', 'jig'];
+
+  if (featureFlags) {
+    pages = pages.filter((p) => {
+      if (p === 'banners' && !featureFlags.bannerStudio) return false;
+      if (p === 'back-logo' && !featureFlags.backLogo) return false;
+      if (p === 'jig' && !featureFlags.laserJig) return false;
+      return true;
+    });
+  }
+  return pages;
 }
 
 interface HeaderProps {
@@ -41,9 +52,16 @@ export function Header({
   currentUser,
   onLogout,
 }: HeaderProps) {
-  const allowedPages = getAllowedPagesForRole(currentUser?.role);
+  const allowedPages = getAllowedPagesForRole(currentUser?.role, settings?.featureFlags);
   const canUsePage = (p: AppPage) => allowedPages.includes(p);
   const isOwner = !currentUser || currentUser.role === 'owner';
+  const showSettingsBtn =
+    isOwner &&
+    (!settings?.featureFlags || settings.featureFlags.aiLineArt || settings.featureFlags.googleSheetsSync);
+  const branding = settings?.branding;
+  const brandTitle = branding?.appTitle || 'WoodLaser Studio';
+  const primaryColor = branding?.primaryColor || '#b45309';
+  const packageBadge = settings?.packageEdition ? settings.packageEdition.toUpperCase() : null;
   const aiReady = settings
     ? settings.provider === 'hf-kontext'
       ? true
@@ -58,13 +76,31 @@ export function Header({
     <header className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 bg-white px-4 py-2.5 shadow-xs">
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-700 text-amber-50 shadow-xs">
-            <Flame className="h-5 w-5" />
-          </div>
+          {branding?.logoDataUrl ? (
+            <img
+              src={branding.logoDataUrl}
+              alt={brandTitle}
+              className="h-9 w-9 rounded-xl object-cover shadow-xs"
+            />
+          ) : (
+            <div
+              className="flex h-9 w-9 items-center justify-center rounded-xl text-amber-50 shadow-xs"
+              style={{ backgroundColor: primaryColor }}
+            >
+              <Flame className="h-5 w-5" />
+            </div>
+          )}
           <div>
-            <h1 className="text-base font-bold leading-tight text-stone-900">WoodLaser Studio</h1>
+            <div className="flex items-center gap-1.5">
+              <h1 className="text-base font-bold leading-tight text-stone-900">{brandTitle}</h1>
+              {packageBadge && (
+                <span className="rounded-md bg-stone-100 px-1.5 py-0.5 text-[9px] font-bold uppercase text-stone-600">
+                  {packageBadge}
+                </span>
+              )}
+            </div>
             <p className="text-[11px] text-stone-500">
-              ออกแบบพวงกุญแจไม้เลเซอร์ • จดคิว Google Sheets • แบนเนอร์ร้าน
+              {branding?.footerText || 'ออกแบบพวงกุญแจไม้เลเซอร์ • จดคิว • จัดการสต็อก'}
             </p>
           </div>
         </div>
@@ -220,7 +256,7 @@ export function Header({
             โหมดโชว์ลูกค้า
           </button>
         )}
-        {isOwner && (
+        {showSettingsBtn && (
           <button
             type="button"
             onClick={onOpenSettings}

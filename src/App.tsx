@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AuthGate, emitAuthExpired } from './components/AuthGate';
 import { BackLogoPage } from './components/BackLogoPage';
 import { BannerStudio } from './components/BannerStudio';
@@ -154,8 +154,12 @@ interface AdminStudioAppProps {
 }
 
 function AdminStudioApp({ currentUser, onLogout, onRefreshAuth }: AdminStudioAppProps) {
-  const allowedPages = getAllowedPagesForRole(currentUser.role);
   const isOwner = currentUser.role === 'owner';
+  const [settings, setSettings] = useState<PublicSettings | null>(null);
+  const allowedPages = useMemo(
+    () => getAllowedPagesForRole(currentUser.role, settings?.featureFlags),
+    [currentUser.role, settings?.featureFlags],
+  );
   const [activePage, setActivePageState] = useState<AppPage>(() =>
     currentUser.role === 'operator' ? 'jig' : 'studio',
   );
@@ -173,6 +177,11 @@ function AdminStudioApp({ currentUser, onLogout, onRefreshAuth }: AdminStudioApp
       setActivePageState(allowedPages[0] ?? 'orders');
     }
   }, [activePage, allowedPages]);
+  useEffect(() => {
+    const primary = settings?.branding?.primaryColor || '#b45309';
+    document.documentElement.style.setProperty('--brand-primary', primary);
+    document.title = settings?.branding?.appTitle || 'WoodLaser Studio';
+  }, [settings?.branding]);
   const [pendingJigOrder, setPendingJigOrder] = useState<{
     order: OrderItem;
     designId?: string;
@@ -188,7 +197,6 @@ function AdminStudioApp({ currentUser, onLogout, onRefreshAuth }: AdminStudioApp
 
   const [sourcePhotoUrl, setSourcePhotoUrl] = useState<string | null>(null);
   const [styles, setStyles] = useState<StylePresetInfo[]>(FALLBACK_STYLES);
-  const [settings, setSettings] = useState<PublicSettings | null>(null);
   const [lanUrls, setLanUrls] = useState<string[]>([]);
 
   const [aiLoadingStyle, setAiLoadingStyle] = useState<string | null>(null);

@@ -32,6 +32,7 @@ import {
   type DiskSpaceInfo,
 } from './safeStorage.js';
 import { publishCatalogUpdated, publishOrdersChanged } from './sseService.js';
+import { storeOrderAssetBuffer, type OrderAssetKind } from './storageAdapter.js';
 
 export type OrderStatus = 'pending' | 'lasering' | 'nfc' | 'done' | 'cancelled';
 export type PaymentStatus = 'unpaid' | 'transfer' | 'cash';
@@ -98,6 +99,9 @@ export interface OrderItem {
   syncPending?: boolean;
   syncError?: string;
   filesCleanedAt?: string;
+  selectedAddons?: Array<{ id: string; label: string; price: number }>;
+  discountAmount?: number;
+  discountLabel?: string;
 }
 
 export interface SaveOrderDesignInput {
@@ -1501,7 +1505,7 @@ interface PreparedDiskAssets {
   initialDesigns?: OrderDesignVariant[];
 }
 
-function writeOrderDiskAssets(params: {
+async function writeOrderDiskAssetsAsync(params: {
   id: string;
   queueNo: string;
   customerName: string;
@@ -1512,9 +1516,10 @@ function writeOrderDiskAssets(params: {
   now: string;
   input: CreateOrderInput;
   tracedSvg: string | null;
-}): PreparedDiskAssets {
+}): Promise<PreparedDiskAssets> {
   const { id, queueNo, customerName, woodShape, styleType, engravedText, quantity, now, input, tracedSvg } = params;
   const filePrefix = `${queueNo}_${sanitizeCustomerFilePart(customerName)}`;
+  const saveFilesToDrive = getConfig().saveFilesToDrive;
 
   let hasDesignFile = false;
   let hasSvgFile = false;
@@ -1545,7 +1550,14 @@ function writeOrderDiskAssets(params: {
   let storedThumbUrl: string | undefined;
 
   if (parsedSlip) {
-    fs.writeFileSync(path.join(dir, `payment-slip.${parsedSlip.ext}`), parsedSlip.buffer);
+    await storeOrderAssetBuffer({
+      orderId: id,
+      assetKind: 'slip',
+      localPath: path.join(dir, `payment-slip.${parsedSlip.ext}`),
+      buffer: parsedSlip.buffer,
+      mimeType: parsedSlip.mimeType,
+      saveFilesToDrive,
+    });
     hasPaymentSlip = true;
   }
 
@@ -1555,22 +1567,54 @@ function writeOrderDiskAssets(params: {
 
     if (input.designSnapshot) {
       const jsonStr = JSON.stringify(input.designSnapshot);
-      fs.writeFileSync(path.join(variantDir, 'design.json'), jsonStr, 'utf8');
+      await storeOrderAssetBuffer({
+        orderId: id,
+        designId: initialDesignId,
+        assetKind: 'design_json',
+        localPath: path.join(variantDir, 'design.json'),
+        buffer: Buffer.from(jsonStr, 'utf8'),
+        mimeType: 'application/json',
+        saveFilesToDrive,
+      });
       hasDesignFile = true;
     }
     if (input.mockupDataUrl) {
       const cleanPng = input.mockupDataUrl.replace(/^data:image\/\w+;base64,/, '');
       const buf = Buffer.from(cleanPng, 'base64');
-      fs.writeFileSync(path.join(variantDir, 'mockup.png'), buf);
+      await storeOrderAssetBuffer({
+        orderId: id,
+        designId: initialDesignId,
+        assetKind: 'mockup',
+        localPath: path.join(variantDir, 'mockup.png'),
+        buffer: buf,
+        mimeType: 'image/png',
+        saveFilesToDrive,
+      });
     }
     if (input.laserSvgParams) {
       if (input.laserSvgParams.pngBase64) {
         const cleanBw = input.laserSvgParams.pngBase64.replace(/^data:image\/\w+;base64,/, '');
         const bwBuf = Buffer.from(cleanBw, 'base64');
-        fs.writeFileSync(path.join(variantDir, 'laser-bw.png'), bwBuf);
+        await storeOrderAssetBuffer({
+          orderId: id,
+          designId: initialDesignId,
+          assetKind: 'laser_bw',
+          localPath: path.join(variantDir, 'laser-bw.png'),
+          buffer: bwBuf,
+          mimeType: 'image/png',
+          saveFilesToDrive,
+        });
       }
       if (tracedSvg !== null) {
-        fs.writeFileSync(path.join(variantDir, 'laser.svg'), tracedSvg, 'utf8');
+        await storeOrderAssetBuffer({
+          orderId: id,
+          designId: initialDesignId,
+          assetKind: 'laser_svg',
+          localPath: path.join(variantDir, 'laser.svg'),
+          buffer: Buffer.from(tracedSvg, 'utf8'),
+          mimeType: 'image/svg+xml',
+          saveFilesToDrive,
+        });
         hasSvgFile = true;
       }
     }
@@ -1599,12 +1643,22 @@ function writeOrderDiskAssets(params: {
       if (!parsed) continue;
       idx += 1;
       const roleSlug = rawImg.role === 'signature' ? 'signature' : rawImg.role === 'secondary' ? 'secondary' : 'main';
+      const assetKind: OrderAssetKind =
+        roleSlug === 'signature' ? 'raw_signature' : roleSlug === 'secondary' ? 'raw_secondary' : 'raw_main';
       const labelSlug = rawImg.label ? sanitizeCustomerFilePart(rawImg.label).slice(0, 20) : '';
-      const fileName = `${filePrefix}_raw_${String(idx).padStart(2, '0')}_${roleSlug}${labelSlug && labelSlug !== roleSlug ? `_${labelSlug}` : ''}.${parsed.ext}`;
-      fs.writeFileSync(path.join(rawDir, fileName), parsed.buffer);
-      manifest.push({
-        fileName,
+      const baseFileName = `${filePrefix}_raw_${String(idx).padStart(2, '0')}_${roleSlug}${labelSlug && labelSlug !== roleSlug ? `_${labelSlug}` : ''}.${parsed.ext}`;
+      const stored = await storeOrderAssetBuffer({
+        orderId: id,
+        designId: initialDesignId,
+        assetKind,
+        localPath: path.join(rawDir, baseFileName),
+        buffer: parsed.buffer,
         mimeType: parsed.mimeType,
+        saveFilesToDrive,
+      });
+      manifest.push({
+        fileName: path.basename(stored.localPath),
+        mimeType: stored.mimeType,
         role: roleSlug,
         label: rawImg.label,
       });
@@ -1688,7 +1742,7 @@ export async function createOrder(
       const dir = safeOrderDir(id);
 
       try {
-        const assets = writeOrderDiskAssets({
+        const assets = await writeOrderDiskAssetsAsync({
           id,
           queueNo,
           customerName,
@@ -1840,6 +1894,7 @@ export interface PublicCheckoutItemInput {
   hasNfc?: boolean;
   nfcLink?: string;
   nfcLinks?: Array<{ label: string; url: string }>;
+  selectedAddonIds?: string[];
   quantity?: number;
   thumbnailDataUrl?: string;
   mockupDataUrl?: string;
@@ -1910,7 +1965,9 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
     }
 
     const shapeQtyMap = new Map<string, number>();
+    const addonQtyMap = new Map<string, number>();
     let totalNfcQty = 0;
+    let totalCartUnits = 0;
 
     const prepared = rawItems.map((item, idx) => {
       const blank = item.shapeId ? cfg.blankCatalog.find((b) => b.id === item.shapeId) : undefined;
@@ -1927,17 +1984,38 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
       }
 
       const quantity = Math.max(1, Math.min(99, Math.floor(Number(item.quantity) || 1)));
+      totalCartUnits += quantity;
       const shapeKey = blank?.id || item.shapeId || '';
       if (shapeKey) {
         shapeQtyMap.set(shapeKey, (shapeQtyMap.get(shapeKey) || 0) + quantity);
       }
 
+      const nfcEnabledForShop = cfg.enableNfc && initialCfg.featureFlags.nfcAddon;
       const hasNfc = category === 'keychain' ? Boolean(item.hasNfc) : false;
-      if (hasNfc && !cfg.enableNfc) {
+      if (hasNfc && !nfcEnabledForShop) {
         throw new Error('ขณะนี้ปิดตัวเลือกชิป NFC ชั่วคราว');
       }
       if (hasNfc) {
         totalNfcQty += quantity;
+      }
+
+      const selectedAddons: Array<{ id: string; label: string; price: number; cost: number }> = [];
+      if (initialCfg.featureFlags.customAddons && Array.isArray(item.selectedAddonIds)) {
+        const seenAddons = new Set<string>();
+        for (const rawAddonId of item.selectedAddonIds) {
+          const cleanId = typeof rawAddonId === 'string' ? rawAddonId.trim().toLowerCase() : '';
+          if (!cleanId || seenAddons.has(cleanId)) continue;
+          const addon = (cfg.customAddons || []).find((a) => a.id === cleanId);
+          if (!addon || !addon.enabled) {
+            throw new Error(`ตัวเลือกเสริม "${cleanId}" ปิดจำหน่ายชั่วคราว`);
+          }
+          if (addon.appliesTo !== 'all' && addon.appliesTo !== category) {
+            continue;
+          }
+          seenAddons.add(cleanId);
+          addonQtyMap.set(addon.id, (addonQtyMap.get(addon.id) || 0) + quantity);
+          selectedAddons.push({ id: addon.id, label: addon.label, price: addon.price, cost: addon.cost });
+        }
       }
 
       const basePrice =
@@ -1946,16 +2024,42 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
           : category === 'coaster'
             ? cfg.coasterPrice
             : cfg.keychainPrice;
-      const unitPrice = basePrice + (hasNfc ? cfg.nfcAddonPrice : 0);
-      const unitCost =
-        category === 'coaster' ? cfg.coasterCost : cfg.keychainCost + (hasNfc ? cfg.nfcChipCost : 0);
+      const baseCost =
+        blank && typeof blank.costOverride === 'number'
+          ? blank.costOverride
+          : category === 'coaster'
+            ? cfg.coasterCost
+            : cfg.keychainCost;
 
-      return { item, blank, category, quantity, hasNfc, unitPrice, unitCost, tracedSvg: tracedSvgs[idx] };
+      const addonsPrice = selectedAddons.reduce((s, a) => s + a.price, 0);
+      const addonsCost = selectedAddons.reduce((s, a) => s + a.cost, 0);
+      const unitPrice = basePrice + (hasNfc ? cfg.nfcAddonPrice : 0) + addonsPrice;
+      const unitCost = baseCost + (hasNfc ? cfg.nfcChipCost : 0) + addonsCost;
+
+      return {
+        item,
+        blank,
+        category,
+        quantity,
+        hasNfc,
+        selectedAddons,
+        unitPrice,
+        unitCost,
+        tracedSvg: tracedSvgs[idx],
+      };
     });
+
+    // Resolve matching volume discount tier from total cart units
+    const matchingDiscount = [...(cfg.volumeDiscounts || [])]
+      .filter((t) => t.minQty <= totalCartUnits && t.discountPercent > 0)
+      .sort((a, b) => b.minQty - a.minQty)[0] ?? null;
 
     // Lock all involved stock_items rows in deterministic alphabetical order
     const stockKeys = Array.from(shapeQtyMap.keys()).map((id) => `blank:${id}`);
     if (totalNfcQty > 0) stockKeys.push('addon:nfc');
+    for (const addonId of addonQtyMap.keys()) {
+      stockKeys.push(`addon:${addonId}`);
+    }
     stockKeys.sort();
 
     const lockedStocks = new Map<string, number>();
@@ -1978,8 +2082,8 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
         const label = blank?.label || shapeId;
         throw new Error(
           currentStock === 0
-            ? `ไม้รูปทรง "${label}" หมดชั่วคราว`
-            : `ไม้รูปทรง "${label}" เหลือเพียง ${currentStock} ชิ้น ไม่พอสำหรับยอดสั่งรวม ${totalNeeded} ชิ้น`,
+            ? `สินค้า "${label}" หมดชั่วคราว`
+            : `สินค้า "${label}" เหลือเพียง ${currentStock} ชิ้น ไม่พอสำหรับยอดสั่งรวม ${totalNeeded} ชิ้น`,
         );
       }
     }
@@ -1991,6 +2095,20 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
           ? 'ชิป NFC หมดชั่วคราว กรุณาสั่งแบบไม่มี NFC หรือเลือกแบบอื่น'
           : `ชิป NFC เหลือเพียง ${currentNfcStock} ชิ้น ไม่พอสำหรับยอดสั่งรวม ${totalNfcQty} ชิ้น`,
       );
+    }
+
+    for (const [addonId, totalNeeded] of addonQtyMap.entries()) {
+      const addon = (cfg.customAddons || []).find((a) => a.id === addonId);
+      const key = `addon:${addonId}`;
+      const currentStock = lockedStocks.has(key) ? lockedStocks.get(key)! : addon?.stock ?? -1;
+      if (currentStock >= 0 && currentStock < totalNeeded) {
+        const label = addon?.label || addonId;
+        throw new Error(
+          currentStock === 0
+            ? `ตัวเลือกเสริม "${label}" หมดชั่วคราว`
+            : `ตัวเลือกเสริม "${label}" เหลือเพียง ${currentStock} ชิ้น ไม่พอสำหรับยอดสั่งรวม ${totalNeeded} ชิ้น`,
+        );
+      }
     }
 
     // Reserve contiguous queue numbers atomically
@@ -2005,6 +2123,7 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
     // Build and write orders + stock deductions inside the SAME transaction
     const upsertStockSql = buildUpsertStockSql(tx.driver);
     const updatedStockMap = new Map<string, number>();
+    const updatedAddonStockMap = new Map<string, number>();
 
     for (const [shapeId, totalNeeded] of shapeQtyMap.entries()) {
       const key = `blank:${shapeId}`;
@@ -2051,15 +2170,45 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
       );
     }
 
-    if (updatedStockMap.size > 0 || nextNfcStock !== currentNfcStock) {
+    for (const [addonId, totalNeeded] of addonQtyMap.entries()) {
+      const key = `addon:${addonId}`;
+      const addon = (cfg.customAddons || []).find((a) => a.id === addonId);
+      const before = lockedStocks.has(key) ? lockedStocks.get(key)! : addon?.stock ?? -1;
+      if (before >= 0) {
+        const after = Math.max(0, before - totalNeeded);
+        updatedAddonStockMap.set(key, after);
+        await tx.execute(upsertStockSql, [key, after, now]);
+        await tx.execute(
+          `INSERT INTO stock_ledger (id, item_key, delta, balance_after, reason, order_id, actor, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            `led-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+            key,
+            -totalNeeded,
+            after,
+            'customer_order',
+            leadQueueNo,
+            customerName.slice(0, 60),
+            now,
+          ],
+        );
+      }
+    }
+
+    if (updatedStockMap.size > 0 || updatedAddonStockMap.size > 0 || nextNfcStock !== currentNfcStock) {
       const nextBlankCatalog = cfg.blankCatalog.map((b) => {
         const key = `blank:${b.id}`;
         return updatedStockMap.has(key) ? { ...b, stock: updatedStockMap.get(key)! } : b;
+      });
+      const nextCustomAddons = (cfg.customAddons || []).map((a) => {
+        const key = `addon:${a.id}`;
+        return updatedAddonStockMap.has(key) ? { ...a, stock: updatedAddonStockMap.get(key)! } : a;
       });
       const nextCfg: AppConfig = {
         ...cfg,
         nfcStock: nextNfcStock,
         blankCatalog: nextBlankCatalog,
+        customAddons: nextCustomAddons,
       };
       await tx.execute(buildUpsertKvSql(tx.driver), ['shop_settings', JSON.stringify(nextCfg), now]);
     }
@@ -2071,16 +2220,24 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
     }> = [];
 
     for (let idx = 0; idx < prepared.length; idx++) {
-      const { item, blank, category, quantity, hasNfc, unitPrice, unitCost, tracedSvg } = prepared[idx];
+      const { item, blank, category, quantity, hasNfc, selectedAddons, unitPrice, unitCost, tracedSvg } = prepared[idx];
       const isFirst = idx === 0;
       const queueNo = formatQueueNo(startSeq + idx);
       const orderGroup = prepared.length > 1 ? `${leadQueueNo} (${idx + 1}/${prepared.length})` : undefined;
       const id = `ord-${Date.now().toString(36)}-${idx}-${crypto.randomBytes(2).toString('hex')}`;
       const shippingFee = isFirst ? totalShippingFee : 0;
       const shippingAddress = deliveryMethod === 'shipping' ? body.shippingAddress?.trim() || '' : '';
-      const totalPrice = Number((quantity * unitPrice + shippingFee).toFixed(2));
+      const subtotal = quantity * unitPrice;
+      const discountAmount = matchingDiscount
+        ? Number(((subtotal * matchingDiscount.discountPercent) / 100).toFixed(2))
+        : 0;
+      const discountLabel = matchingDiscount
+        ? matchingDiscount.label || `ส่วนลดสั่งครบ ${matchingDiscount.minQty} ชิ้น (-${matchingDiscount.discountPercent}%)`
+        : undefined;
+      const netMerchandise = Math.max(0, subtotal - discountAmount);
+      const totalPrice = Number((netMerchandise + shippingFee).toFixed(2));
       const totalCost = Number((quantity * unitCost).toFixed(2));
-      const profit = Number((quantity * unitPrice - totalCost).toFixed(2));
+      const profit = Number((netMerchandise - totalCost).toFixed(2));
       const woodShape = item.woodShape || blank?.label || (category === 'coaster' ? 'ที่รองแก้วไม้' : 'พวงกุญแจไม้');
       const styleType = item.styleType || 'ออกแบบเองหน้าเว็บ';
       const engravedText = (item.engravedText || '').trim();
@@ -2091,6 +2248,11 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
 
       const hasDesignAssets = Boolean(item.designSnapshot || item.mockupDataUrl || item.laserSvgParams);
       const hasPaymentSlip = Boolean(isFirst && body.paymentSlipDataUrl);
+      const addonSummaryNote =
+        selectedAddons.length > 0
+          ? `[เสริม: ${selectedAddons.map((a) => `${a.label} (+${a.price}฿)`).join(', ')}]`
+          : '';
+      const mergedNotes = [addonSummaryNote, (body.notes || '').trim()].filter(Boolean).join(' ');
 
       const createInput: CreateOrderInput = {
         source: 'customer',
@@ -2108,7 +2270,7 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
         unitCost,
         paymentStatus: body.paymentStatus || 'unpaid',
         status: 'pending',
-        notes: body.notes,
+        notes: mergedNotes,
         deliveryMethod,
         shippingFee,
         shippingAddress,
@@ -2144,7 +2306,7 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
         profit,
         paymentStatus: body.paymentStatus || 'unpaid',
         status: 'pending',
-        notes: (body.notes || '').trim(),
+        notes: mergedNotes,
         deliveryMethod,
         shippingFee,
         shippingAddress,
@@ -2153,6 +2315,10 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
         hasDesignFile: Boolean(item.designSnapshot),
         hasSvgFile: Boolean(item.laserSvgParams && tracedSvg !== null),
         rawFileCount: Array.isArray(item.rawImages) ? item.rawImages.length : 0,
+        ...(selectedAddons.length > 0
+          ? { selectedAddons: selectedAddons.map((a) => ({ id: a.id, label: a.label, price: a.price })) }
+          : {}),
+        ...(discountAmount > 0 ? { discountAmount, discountLabel } : {}),
         ...(hasDesignAssets
           ? {
               designs: [
@@ -2182,6 +2348,7 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
     return {
       preparedRecords,
       updatedStockMap,
+      updatedAddonStockMap,
       nextNfcStock,
       totalShippingFee,
       hasSheetWebhook,
@@ -2190,14 +2357,18 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
   });
 
   // Step C: Post-commit memory cache sync, disk asset persistence, and SSE broadcast
-  syncStockCacheFromValues(committed.updatedStockMap, committed.nextNfcStock);
+  syncStockCacheFromValues(
+    committed.updatedStockMap,
+    committed.nextNfcStock,
+    committed.updatedAddonStockMap,
+  );
 
   const finalizedOrders: OrderItem[] = [];
   await ordersWriteQueue.runExclusive(async () => {
     for (const rec of committed.preparedRecords) {
       let finalOrder = rec.order;
       try {
-        const assets = writeOrderDiskAssets({
+        const assets = await writeOrderDiskAssetsAsync({
           id: rec.order.id,
           queueNo: rec.order.queueNo,
           customerName: rec.order.customerName,
@@ -2262,6 +2433,8 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
     deliveryMethod: order.deliveryMethod || 'pickup',
     orderGroup: order.orderGroup,
     status: order.status,
+    ...(order.selectedAddons ? { selectedAddons: order.selectedAddons } : {}),
+    ...(order.discountAmount ? { discountAmount: order.discountAmount, discountLabel: order.discountLabel } : {}),
   }));
 
   const grandTotal = Number(createdOrders.reduce((sum, o) => sum + o.totalPrice, 0).toFixed(2));

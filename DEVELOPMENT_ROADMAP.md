@@ -7,8 +7,8 @@
 ## สถานะความคืบหน้า (Progress Checklist)
 
 - [x] **Phase 1: Security Hardening, Hybrid Auth, RBAC, Audit Log & AI Guardrails** *(เสร็จแล้ว — Commit `5f84f9f`)*
-- [x] **Phase 2: Dual Database (`SQLite` ↔ `MySQL/XAMPP`), Concurrency & Real-time SSE** *(เสร็จแล้ว)*
-- [ ] **Phase 3: Flexible Product Catalog, Custom Add-ons & White-Label Engine**
+- [x] **Phase 2: Dual Database (`SQLite` ↔ `MySQL/XAMPP`), Concurrency & Real-time SSE** *(เสร็จแล้ว — Commit `4db082d`)*
+- [x] **Phase 3: Flexible Product Catalog, Storage Adapter, Packages & White-Label Engine** *(เสร็จแล้ว)*
 - [ ] **Phase 4: Commercial POS, Slip Verification, Packaging & Licensing**
 - [ ] **Phase 5: QA, Automated Load/Concurrency Testing, Backup & PDPA**
 - [ ] **Phase 6: Laser Execution Engine, Dynamic Jig & Safety Interlocks** *(พัฒนาหลังสุด)*
@@ -72,19 +72,21 @@
 
 ---
 
-### Phase 3: Flexible Product Catalog, Custom Add-ons & White-Label Engine
-*เป้าหมาย: ปลดล็อกข้อจำกัดที่ Hardcode สำหรับงานเกษตรแฟร์ ให้ร้านค้านำไปปรับขายสินค้าเลเซอร์ได้ทุกประเภท*
+### Phase 3: Flexible Product Catalog, Storage Adapter, Packages & White-Label Engine ✅ *(เสร็จแล้ว)*
+*เป้าหมาย: ปลดล็อกข้อจำกัดที่ Hardcode สำหรับงานเกษตรแฟร์ จัดการไฟล์รูปภาพแบบมืออาชีพ และแบ่งขายเป็นแพ็กเกจสำเร็จรูป*
 
-1. **Dynamic Product & Shape Catalog**:
-   - ยกเลิกการล็อก `WoodShapeId` 8 แบบตายตัว → แอดมินสร้าง/แก้ไข/ลบสินค้าและรูปทรงเองได้ไม่จำกัด
-   - กำหนดขนาด กว้าง×สูง (มม.), ขอบปลอดภัย (Safe Margin), รูห่วง, วัสดุ/พื้นผิวพรีวิว (ไม้บีช, ไม้วอลนัท, อะคริลิก, หนัง, สแตนเลส) หรือ **อัปโหลด SVG Outline เฉพาะทรงเองได้**
-2. **Flexible Add-ons & Pricing Engine**:
-   - สร้างตัวเลือกเสริม (Add-ons) เองได้ เช่น ชิป NFC, ยิงโลโก้หลัง, กล่องของขวัญ, ห่วงพิเศษ พร้อมกำหนดราคา ต้นทุน และตัดสต็อกแยก
-   - รองรับส่วนลดตามจำนวน (Tiered Pricing) และโค้ดส่วนลด (Coupon)
-3. **White-Label Branding & Theme/i18n Customizer**:
-   - เปลี่ยนโลโก้ร้าน, สีธีมหลัก/รอง, รูปแบนเนอร์ Landing Page, ข้อความหน้าบูธ และแก้ไขชุดคำแปล (TH/EN/CN) จากหน้า Admin โดยตรง
-4. **Modular Feature Flags**:
-   - เปิด/ปิดโมดูลอิสระ (AI Line Art, NFC, Shipping, Back Logo, Google Sheets, Laser Jig) เพื่อแบ่งขายเป็นแพ็กเกจ (Starter / Pro / Enterprise) ได้ทันที
+1. **Pluggable Storage Adapter & `order_assets` Table** (`server/storageAdapter.ts`, `server/db/schema.ts`, `server/ordersService.ts`):
+   - ตาราง `order_assets` บันทึก metadata ของทุกไฟล์งาน (`raw_main`, `raw_secondary`, `raw_signature`, `slip`, `mockup`, `laser_bw`, `laser_svg`, `thumb`, `design_json`) พร้อม SHA-256 และวันหมดอายุ `expiresAt` (`RAW_ASSET_RETENTION_DAYS`)
+   - บีบอัดรูปอัปโหลดลูกค้า (`raw_*`) และสลิปโอนเงิน (`slip`) เป็น **WebP (`<=1600px`, quality 85)** อัตโนมัติ ส่วนไฟล์สำหรับยิงเลเซอร์ (`laser_bw`, `laser_svg`) คงไว้แบบ **Lossless 100%**
+   - รองรับ `STORAGE_DRIVER=local | local+drive | s3` (ลงนาม AWS SigV4 สำหรับ Cloudflare R2 / AWS S3 / MinIO โดยไม่พึ่ง SDK ภายนอก) และ Endpoint `GET /api/orders/:id/assets`
+2. **Modular Package & Feature Flags Engine** (`server/packageConfig.ts`, `server/index.ts`, `src/components/Header.tsx`):
+   - แยกแพ็กเกจ `APP_PACKAGE=starter | pro | enterprise | custom` พร้อม Middleware `requireFeature(...)` ป้องกัน Backend API (`403 FEATURE_DISABLED`) และซ่อนเมนู/UI ตามแพ็กเกจ
+3. **Dynamic Product & Shape Catalog** (`src/types.ts`, `src/data/woodPresets.ts`, `src/components/ShopSettingsPage.tsx`, `src/components/CustomerPortal.tsx`):
+   - แอดมินสร้าง/ลบ/แก้ไขสินค้าและรูปทรงใหม่ได้ไม่จำกัดนอกเหนือจาก 8 ทรงมาตรฐาน กำหนดขนาด, ต้นทุน (`costOverride`), รูปทรงพื้นฐาน (`baseShape` / `custom-svg`), และวัสดุ/โทนสี 7 แบบ (ไม้ 3 สี, อะคริลิกดำ/ใส, หนัง, โลหะ)
+4. **Custom Add-ons & Server-Authoritative Volume Discounts** (`server/config.ts`, `server/ordersService.ts`):
+   - เพิ่ม Add-ons เองได้พร้อมระบบตัดสต็อก Atomic ใน Transaction (`stock_items` + `stock_ledger`) และการคำนวณส่วนลดตามจำนวนทั้งตะกร้าฝั่ง Server
+5. **White-Label Branding Customizer** (`src/components/ShopSettingsPage.tsx`, `src/components/Header.tsx`, `src/components/CustomerPortal.tsx`):
+   - ปรับชื่อแอป, โลโก้ร้าน, สีธีมหลัก (`--brand-primary`), และ Footer Text จากหน้า Admin ได้ทันที
 
 ---
 

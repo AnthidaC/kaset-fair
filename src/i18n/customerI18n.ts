@@ -193,18 +193,18 @@ const NFC_PRESET_TRANSLATIONS: Record<Exclude<CustomerLang, 'th'>, Record<string
   },
 };
 
-export function getLocalizedBlankLabel(shapeId: WoodShapeId, fallbackLabel: string, lang: CustomerLang): string {
+export function getLocalizedBlankLabel(shapeId: string, fallbackLabel: string, lang: CustomerLang): string {
   if (lang === 'th') return fallbackLabel;
-  return BLANK_LABELS[lang][shapeId] ?? fallbackLabel;
+  return BLANK_LABELS[lang][shapeId as WoodShapeId] ?? fallbackLabel;
 }
 
 export function getLocalizedPresetSubtitle(
-  shapeId: WoodShapeId,
+  shapeId: string,
   fallbackSubtitle: string,
   lang: CustomerLang,
 ): string {
   if (lang === 'th') return fallbackSubtitle;
-  return PRESET_SUBTITLES[lang][shapeId] ?? fallbackSubtitle;
+  return PRESET_SUBTITLES[lang][shapeId as WoodShapeId] ?? fallbackSubtitle;
 }
 
 export function getLocalizedStyle(

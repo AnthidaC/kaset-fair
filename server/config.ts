@@ -1,13 +1,23 @@
 import dotenv from 'dotenv';
 import { buildUpsertKvSql, buildUpsertStockSql, getDb, isDbReady } from './db/database.js';
+import {
+  isPackageLockedByEnv,
+  normalizePackageEdition,
+  registerFeatureFlagsGetter,
+  resolveEffectiveFeatureFlags,
+  resolvePackageEdition,
+  type FeatureFlags,
+  type PackageEdition,
+} from './packageConfig.js';
 import { resolveDataPath } from './runtimePaths.js';
 import { atomicWriteFileSync, readJsonWithBackupFallback } from './safeStorage.js';
+import { resolveStorageDriver, type StorageDriver } from './storageAdapter.js';
 
 dotenv.config();
 
 export type AiProvider = 'hf-kontext' | 'fal-kontext' | 'gemini' | 'openai';
 
-export type WoodShapeId =
+export type BuiltInWoodShapeId =
   | 'rounded-rect'
   | 'rect-medium'
   | 'oval'
@@ -16,6 +26,61 @@ export type WoodShapeId =
   | 'heart'
   | 'coaster-square'
   | 'coaster-round';
+
+export type WoodShapeId = BuiltInWoodShapeId | (string & {});
+
+export type BlankBaseShape =
+  | 'rounded-rect'
+  | 'oval'
+  | 'circle'
+  | 'heart'
+  | 'coaster-square'
+  | 'coaster-round'
+  | 'custom-svg';
+
+export type WoodToneId =
+  | 'beech'
+  | 'maple'
+  | 'walnut'
+  | 'acrylic-black'
+  | 'acrylic-clear'
+  | 'leather-tan'
+  | 'metal-silver';
+
+export interface ShopAddonItem {
+  id: string;
+  label: string;
+  description?: string;
+  price: number;
+  cost: number;
+  stock: number;
+  enabled: boolean;
+  appliesTo: 'all' | 'keychain' | 'coaster';
+}
+
+export interface VolumeDiscountTier {
+  minQty: number;
+  discountPercent: number;
+  label?: string;
+}
+
+export interface ShopBrandingConfig {
+  appTitle: string;
+  logoDataUrl: string;
+  primaryColor: string;
+  accentColor: string;
+  footerText: string;
+  hidePoweredBy: boolean;
+}
+
+export const DEFAULT_BRANDING: ShopBrandingConfig = {
+  appTitle: 'WoodLaser Studio',
+  logoDataUrl: '',
+  primaryColor: '#b45309',
+  accentColor: '#047857',
+  footerText: '',
+  hidePoweredBy: false,
+};
 
 export interface BlankCatalogItem {
   id: WoodShapeId;
@@ -29,6 +94,10 @@ export interface BlankCatalogItem {
   showHole: boolean;
   stock: number; // -1 = unlimited, 0 = sold out, >0 = remaining pieces
   priceOverride: number | null;
+  costOverride?: number | null;
+  baseShape?: BlankBaseShape;
+  customSvgPath?: string;
+  materialTone?: WoodToneId;
 }
 
 export const DEFAULT_BLANK_CATALOG: BlankCatalogItem[] = [
@@ -183,6 +252,12 @@ export interface AppConfig {
   promptPayName: string;
   promptPayCustomQrDataUrl: string;
   blankCatalog: BlankCatalogItem[];
+  packageEdition: PackageEdition;
+  featureFlagOverrides: Partial<FeatureFlags>;
+  featureFlags: FeatureFlags;
+  customAddons: ShopAddonItem[];
+  volumeDiscounts: VolumeDiscountTier[];
+  branding: ShopBrandingConfig;
 }
 
 export interface PublicSettings {
@@ -233,6 +308,14 @@ export interface PublicSettings {
   promptPayName: string;
   promptPayCustomQrDataUrl: string;
   blankCatalog: BlankCatalogItem[];
+  packageEdition: PackageEdition;
+  packageLockedByEnv: boolean;
+  featureFlags: FeatureFlags;
+  featureFlagOverrides: Partial<FeatureFlags>;
+  storageDriver: StorageDriver;
+  customAddons: ShopAddonItem[];
+  volumeDiscounts: VolumeDiscountTier[];
+  branding: ShopBrandingConfig;
 }
 
 const CONFIG_PATH = resolveDataPath(['server', 'local-config.json'], ['local-config.json']);
@@ -302,10 +385,19 @@ export async function initConfigFromDb(): Promise<void> {
     ? normalizeStock(stockMap.get('addon:nfc'), resolved.nfcStock)
     : resolved.nfcStock;
 
+  const syncedAddons = resolved.customAddons.map((addon) => {
+    const key = `addon:${addon.id}`;
+    if (stockMap.has(key)) {
+      return { ...addon, stock: normalizeStock(stockMap.get(key), addon.stock) };
+    }
+    return addon;
+  });
+
   const finalResolved: AppConfig = {
     ...resolved,
     nfcStock: syncedNfcStock,
     blankCatalog: syncedBlankCatalog,
+    customAddons: syncedAddons,
   };
 
   await db.transaction(async (tx) => {
@@ -321,12 +413,22 @@ export async function initConfigFromDb(): Promise<void> {
     if (!stockMap.has('addon:nfc')) {
       await tx.execute(upsertStockSql, ['addon:nfc', finalResolved.nfcStock, now]);
     }
+    for (const addon of finalResolved.customAddons) {
+      const key = `addon:${addon.id}`;
+      if (!stockMap.has(key)) {
+        await tx.execute(upsertStockSql, [key, addon.stock, now]);
+      }
+    }
   });
 
   configCache = finalResolved;
 }
 
-export function syncStockCacheFromValues(blankStocks: Map<string, number>, nfcStock: number): void {
+export function syncStockCacheFromValues(
+  blankStocks: Map<string, number>,
+  nfcStock: number,
+  addonStocks?: Map<string, number>,
+): void {
   const current = getConfig();
   const nextCatalog = current.blankCatalog.map((item) => {
     const key = `blank:${item.id}`;
@@ -335,10 +437,18 @@ export function syncStockCacheFromValues(blankStocks: Map<string, number>, nfcSt
     }
     return item;
   });
+  const nextAddons = current.customAddons.map((addon) => {
+    const key = `addon:${addon.id}`;
+    if (addonStocks && addonStocks.has(key)) {
+      return { ...addon, stock: normalizeStock(addonStocks.get(key), addon.stock) };
+    }
+    return addon;
+  });
   configCache = {
     ...current,
     nfcStock: normalizeStock(nfcStock, current.nfcStock),
     blankCatalog: nextCatalog,
+    customAddons: nextAddons,
   };
 }
 
@@ -408,8 +518,23 @@ export function getConfig(): AppConfig {
     promptPayCustomQrDataUrl:
       typeof file.promptPayCustomQrDataUrl === 'string' ? file.promptPayCustomQrDataUrl : '',
     blankCatalog: normalizeBlankCatalog(file.blankCatalog),
+    ...(() => {
+      const packageEdition = resolvePackageEdition(file.packageEdition);
+      const featureFlagOverrides = normalizeFeatureFlagOverrides(file.featureFlagOverrides);
+      const featureFlags = resolveEffectiveFeatureFlags(packageEdition, featureFlagOverrides);
+      return {
+        packageEdition,
+        featureFlagOverrides,
+        featureFlags,
+      };
+    })(),
+    customAddons: normalizeCustomAddons(file.customAddons),
+    volumeDiscounts: normalizeVolumeDiscounts(file.volumeDiscounts),
+    branding: normalizeBranding(file.branding),
   };
 }
+
+registerFeatureFlagsGetter(() => getConfig().featureFlags);
 
 function normalizeStock(val: unknown, fallback: number): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
@@ -417,44 +542,188 @@ function normalizeStock(val: unknown, fallback: number): number {
   return Math.floor(val);
 }
 
+const VALID_BASE_SHAPES = new Set<BlankBaseShape>([
+  'rounded-rect',
+  'oval',
+  'circle',
+  'heart',
+  'coaster-square',
+  'coaster-round',
+  'custom-svg',
+]);
+
+const VALID_MATERIAL_TONES = new Set<WoodToneId>([
+  'beech',
+  'maple',
+  'walnut',
+  'acrylic-black',
+  'acrylic-clear',
+  'leather-tan',
+  'metal-silver',
+]);
+
+function normalizeBlankItemFields(patch: Partial<BlankCatalogItem>, def?: BlankCatalogItem): BlankCatalogItem {
+  const id = (patch.id || def?.id || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  const category = patch.category === 'coaster' ? 'coaster' : patch.category === 'keychain' ? 'keychain' : (def?.category ?? 'keychain');
+  const priceOverride =
+    patch.priceOverride === null
+      ? null
+      : typeof patch.priceOverride === 'number' && Number.isFinite(patch.priceOverride) && patch.priceOverride >= 0
+        ? patch.priceOverride
+        : (def?.priceOverride ?? null);
+  const costOverride =
+    patch.costOverride === null
+      ? null
+      : typeof patch.costOverride === 'number' && Number.isFinite(patch.costOverride) && patch.costOverride >= 0
+        ? patch.costOverride
+        : (def?.costOverride ?? null);
+  const baseShape =
+    patch.baseShape && VALID_BASE_SHAPES.has(patch.baseShape)
+      ? patch.baseShape
+      : def?.baseShape;
+  const materialTone =
+    patch.materialTone && VALID_MATERIAL_TONES.has(patch.materialTone)
+      ? patch.materialTone
+      : def?.materialTone;
+  const customSvgPath =
+    typeof patch.customSvgPath === 'string' ? patch.customSvgPath.trim() : def?.customSvgPath;
+
+  return {
+    id,
+    category,
+    label: typeof patch.label === 'string' && patch.label.trim() ? patch.label.trim() : (def?.label || id),
+    enabled: typeof patch.enabled === 'boolean' ? patch.enabled : (def?.enabled ?? true),
+    widthMm: typeof patch.widthMm === 'number' && patch.widthMm >= 10 ? patch.widthMm : (def?.widthMm ?? 35),
+    heightMm: typeof patch.heightMm === 'number' && patch.heightMm >= 10 ? patch.heightMm : (def?.heightMm ?? 45),
+    cornerRadiusMm:
+      typeof patch.cornerRadiusMm === 'number' && patch.cornerRadiusMm >= 0
+        ? patch.cornerRadiusMm
+        : (def?.cornerRadiusMm ?? 6),
+    innerCircleDiameterMm:
+      typeof patch.innerCircleDiameterMm === 'number' && patch.innerCircleDiameterMm >= 0
+        ? patch.innerCircleDiameterMm
+        : (def?.innerCircleDiameterMm ?? (category === 'coaster' ? 80 : 0)),
+    showHole: typeof patch.showHole === 'boolean' ? patch.showHole : (def?.showHole ?? false),
+    stock: normalizeStock(patch.stock, def?.stock ?? 50),
+    priceOverride,
+    ...(costOverride !== null && costOverride !== undefined ? { costOverride } : {}),
+    ...(baseShape ? { baseShape } : {}),
+    ...(customSvgPath ? { customSvgPath } : {}),
+    ...(materialTone ? { materialTone } : {}),
+  };
+}
+
 function normalizeBlankCatalog(raw: unknown, base: BlankCatalogItem[] = DEFAULT_BLANK_CATALOG): BlankCatalogItem[] {
   const inputList = Array.isArray(raw) ? raw : [];
   const byId = new Map<string, Partial<BlankCatalogItem>>();
   for (const item of inputList) {
     if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string') {
-      byId.set((item as { id: string }).id, item as Partial<BlankCatalogItem>);
+      const id = (item as { id: string }).id.trim().toLowerCase();
+      if (id) byId.set(id, item as Partial<BlankCatalogItem>);
     }
   }
 
-  return base.map((def) => {
-    const patch = byId.get(def.id);
-    if (!patch) return { ...def };
-    const priceOverride =
-      patch.priceOverride === null
-        ? null
-        : typeof patch.priceOverride === 'number' && Number.isFinite(patch.priceOverride) && patch.priceOverride >= 0
-          ? patch.priceOverride
-          : def.priceOverride;
-    return {
-      id: def.id,
-      category: patch.category === 'coaster' ? 'coaster' : patch.category === 'keychain' ? 'keychain' : def.category,
-      label: typeof patch.label === 'string' && patch.label.trim() ? patch.label.trim() : def.label,
-      enabled: typeof patch.enabled === 'boolean' ? patch.enabled : def.enabled,
-      widthMm: typeof patch.widthMm === 'number' && patch.widthMm >= 10 ? patch.widthMm : def.widthMm,
-      heightMm: typeof patch.heightMm === 'number' && patch.heightMm >= 10 ? patch.heightMm : def.heightMm,
-      cornerRadiusMm:
-        typeof patch.cornerRadiusMm === 'number' && patch.cornerRadiusMm >= 0
-          ? patch.cornerRadiusMm
-          : def.cornerRadiusMm,
-      innerCircleDiameterMm:
-        typeof patch.innerCircleDiameterMm === 'number' && patch.innerCircleDiameterMm >= 0
-          ? patch.innerCircleDiameterMm
-          : def.innerCircleDiameterMm,
-      showHole: typeof patch.showHole === 'boolean' ? patch.showHole : def.showHole,
-      stock: normalizeStock(patch.stock, def.stock),
-      priceOverride,
-    };
+  const builtInIds = new Set(DEFAULT_BLANK_CATALOG.map((d) => d.id));
+  const result: BlankCatalogItem[] = DEFAULT_BLANK_CATALOG.map((def) => {
+    const patch = byId.get(def.id) ?? base.find((b) => b.id === def.id);
+    return patch ? normalizeBlankItemFields(patch, def) : { ...def };
   });
+
+  // Preserve user-created custom products/shapes
+  const customSource = inputList.length > 0 ? inputList : base;
+  const seenCustom = new Set<string>();
+  for (const item of customSource) {
+    if (!item || typeof item !== 'object' || typeof (item as { id?: unknown }).id !== 'string') continue;
+    const rawId = (item as { id: string }).id.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    if (rawId.length < 2 || rawId.length > 48 || builtInIds.has(rawId) || seenCustom.has(rawId)) continue;
+    seenCustom.add(rawId);
+    result.push(normalizeBlankItemFields({ ...(item as Partial<BlankCatalogItem>), id: rawId }));
+  }
+
+  return result;
+}
+
+function normalizeFeatureFlagOverrides(raw: unknown): Partial<FeatureFlags> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const allowed: Array<keyof FeatureFlags> = [
+    'aiLineArt',
+    'nfcAddon',
+    'backLogo',
+    'laserJig',
+    'googleSheetsSync',
+    'bannerStudio',
+    'customAddons',
+    'whiteLabel',
+    's3Storage',
+    'shipping',
+  ];
+  const out: Partial<FeatureFlags> = {};
+  for (const key of allowed) {
+    if (typeof obj[key] === 'boolean') {
+      out[key] = obj[key] as boolean;
+    }
+  }
+  return out;
+}
+
+function normalizeCustomAddons(raw: unknown): ShopAddonItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ShopAddonItem[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<ShopAddonItem>;
+    const cleanId = typeof obj.id === 'string' ? obj.id.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') : '';
+    if (cleanId.length < 2 || cleanId.length > 48 || cleanId === 'nfc' || seen.has(cleanId)) continue;
+    seen.add(cleanId);
+    const label = typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : cleanId;
+    out.push({
+      id: cleanId,
+      label,
+      ...(typeof obj.description === 'string' && obj.description.trim()
+        ? { description: obj.description.trim() }
+        : {}),
+      price: typeof obj.price === 'number' && Number.isFinite(obj.price) && obj.price >= 0 ? obj.price : 0,
+      cost: typeof obj.cost === 'number' && Number.isFinite(obj.cost) && obj.cost >= 0 ? obj.cost : 0,
+      stock: normalizeStock(obj.stock, -1),
+      enabled: typeof obj.enabled === 'boolean' ? obj.enabled : true,
+      appliesTo: obj.appliesTo === 'keychain' || obj.appliesTo === 'coaster' ? obj.appliesTo : 'all',
+    });
+  }
+  return out;
+}
+
+function normalizeVolumeDiscounts(raw: unknown): VolumeDiscountTier[] {
+  if (!Array.isArray(raw)) return [];
+  const byQty = new Map<number, VolumeDiscountTier>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<VolumeDiscountTier>;
+    const minQty = Math.floor(Number(obj.minQty) || 0);
+    const discountPercent = Math.min(90, Math.max(0, Number(obj.discountPercent) || 0));
+    if (minQty < 2 || discountPercent <= 0) continue;
+    byQty.set(minQty, {
+      minQty,
+      discountPercent,
+      ...(typeof obj.label === 'string' && obj.label.trim() ? { label: obj.label.trim() } : {}),
+    });
+  }
+  return Array.from(byQty.values()).sort((a, b) => a.minQty - b.minQty);
+}
+
+function normalizeBranding(raw: unknown, fallback: ShopBrandingConfig = DEFAULT_BRANDING): ShopBrandingConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...fallback };
+  const obj = raw as Partial<ShopBrandingConfig>;
+  const isHex = (v: unknown) => typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v.trim());
+  return {
+    appTitle: typeof obj.appTitle === 'string' && obj.appTitle.trim() ? obj.appTitle.trim().slice(0, 60) : fallback.appTitle,
+    logoDataUrl: typeof obj.logoDataUrl === 'string' ? obj.logoDataUrl.trim() : fallback.logoDataUrl,
+    primaryColor: isHex(obj.primaryColor) ? obj.primaryColor!.trim() : fallback.primaryColor,
+    accentColor: isHex(obj.accentColor) ? obj.accentColor!.trim() : fallback.accentColor,
+    footerText: typeof obj.footerText === 'string' ? obj.footerText.trim().slice(0, 140) : fallback.footerText,
+    hidePoweredBy: typeof obj.hidePoweredBy === 'boolean' ? obj.hidePoweredBy : fallback.hidePoweredBy,
+  };
 }
 
 export function getPublicSettings(): PublicSettings {
@@ -507,6 +776,14 @@ export function getPublicSettings(): PublicSettings {
     promptPayName: cfg.promptPayName,
     promptPayCustomQrDataUrl: cfg.promptPayCustomQrDataUrl,
     blankCatalog: cfg.blankCatalog,
+    packageEdition: cfg.packageEdition,
+    packageLockedByEnv: isPackageLockedByEnv(),
+    featureFlags: cfg.featureFlags,
+    featureFlagOverrides: cfg.featureFlagOverrides,
+    storageDriver: resolveStorageDriver(cfg.saveFilesToDrive),
+    customAddons: cfg.customAddons,
+    volumeDiscounts: cfg.volumeDiscounts,
+    branding: cfg.branding,
   };
 }
 
@@ -558,6 +835,11 @@ export interface SettingsUpdatePayload {
   promptPayName?: string;
   promptPayCustomQrDataUrl?: string;
   blankCatalog?: BlankCatalogItem[];
+  packageEdition?: PackageEdition;
+  featureFlagOverrides?: Partial<FeatureFlags>;
+  customAddons?: ShopAddonItem[];
+  volumeDiscounts?: VolumeDiscountTier[];
+  branding?: Partial<ShopBrandingConfig>;
 }
 
 function numOrCurrent(val: unknown, current: number): number {
@@ -634,11 +916,24 @@ export function getPortableSettingsSnapshot(): SettingsUpdatePayload {
     defaultUnitPrice: cfg.defaultUnitPrice,
     defaultUnitCost: cfg.defaultUnitCost,
     blankCatalog: cfg.blankCatalog,
+    packageEdition: cfg.packageEdition,
+    featureFlagOverrides: cfg.featureFlagOverrides,
+    customAddons: cfg.customAddons,
+    volumeDiscounts: cfg.volumeDiscounts,
+    branding: cfg.branding,
   };
 }
 
 function computeNextConfig(update: SettingsUpdatePayload): AppConfig {
   const current = getConfig();
+  const nextEdition = isPackageLockedByEnv()
+    ? current.packageEdition
+    : normalizePackageEdition(update.packageEdition) ?? current.packageEdition;
+  const nextOverrides =
+    update.featureFlagOverrides !== undefined
+      ? normalizeFeatureFlagOverrides(update.featureFlagOverrides)
+      : current.featureFlagOverrides;
+  const nextFlags = resolveEffectiveFeatureFlags(nextEdition, nextOverrides);
   return {
     provider:
       update.provider === 'hf-kontext' ||
@@ -742,8 +1037,18 @@ function computeNextConfig(update: SettingsUpdatePayload): AppConfig {
         : current.promptPayCustomQrDataUrl,
     blankCatalog:
       update.blankCatalog !== undefined
-        ? normalizeBlankCatalog(update.blankCatalog, current.blankCatalog)
+        ? normalizeBlankCatalog(update.blankCatalog, DEFAULT_BLANK_CATALOG)
         : current.blankCatalog,
+    packageEdition: nextEdition,
+    featureFlagOverrides: nextOverrides,
+    featureFlags: nextFlags,
+    customAddons:
+      update.customAddons !== undefined ? normalizeCustomAddons(update.customAddons) : current.customAddons,
+    volumeDiscounts:
+      update.volumeDiscounts !== undefined
+        ? normalizeVolumeDiscounts(update.volumeDiscounts)
+        : current.volumeDiscounts,
+    branding: update.branding !== undefined ? normalizeBranding(update.branding, current.branding) : current.branding,
   };
 }
 
@@ -758,6 +1063,9 @@ async function persistAppConfigToDb(next: AppConfig): Promise<void> {
       await tx.execute(upsertStockSql, [`blank:${item.id}`, item.stock, now]);
     }
     await tx.execute(upsertStockSql, ['addon:nfc', next.nfcStock, now]);
+    for (const addon of next.customAddons) {
+      await tx.execute(upsertStockSql, [`addon:${addon.id}`, addon.stock, now]);
+    }
   });
 }
 

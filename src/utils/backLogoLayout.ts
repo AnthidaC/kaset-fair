@@ -35,7 +35,7 @@ export const JIG_SLOT_TO_SHAPE_ID: Record<string, WoodShapeId> = {
   b_k3l: 'circle',
 };
 
-export const SHAPE_ID_TO_JIG_SLOTS: Record<WoodShapeId, string[]> = {
+export const SHAPE_ID_TO_JIG_SLOTS: Record<string, string[]> = {
   'rounded-rect': ['k1l', 'k1r', 'b_k1l'],
   'rect-medium': ['k2l', 'k2r', 'b_k2l'],
   oval: [],
@@ -57,7 +57,7 @@ interface PresetBackGeometry {
   logoMaxHeightMm: number;
 }
 
-const PRESET_BACK_GEOMETRY: Record<WoodShapeId, PresetBackGeometry> = {
+const PRESET_BACK_GEOMETRY: Partial<Record<string, PresetBackGeometry>> = {
   'rounded-rect': {
     widthMm: 30,
     heightMm: 50,
@@ -249,7 +249,7 @@ interface PresetNoNfcGeometry {
   logoMaxHeightMm: number;
 }
 
-const PRESET_NO_NFC_GEOMETRY: Record<WoodShapeId, PresetNoNfcGeometry> = {
+const PRESET_NO_NFC_GEOMETRY: Partial<Record<string, PresetNoNfcGeometry>> = {
   'rounded-rect': { widthMm: 30, heightMm: 50, logoCenterXMm: 15, logoCenterYMm: 25.0, logoWidthMm: 22, logoMaxHeightMm: 22 },
   'rect-medium': { widthMm: 28.5, heightMm: 43.2, logoCenterXMm: 14.25, logoCenterYMm: 21.6, logoWidthMm: 20.5, logoMaxHeightMm: 20 },
   oval: { widthMm: 32, heightMm: 48, logoCenterXMm: 16, logoCenterYMm: 24.0, logoWidthMm: 22, logoMaxHeightMm: 22 },
@@ -262,8 +262,8 @@ const PRESET_NO_NFC_GEOMETRY: Record<WoodShapeId, PresetNoNfcGeometry> = {
 
 export function createDefaultBackLogoConfig(catalog?: BlankCatalogItem[]): BackLogoConfig {
   const blanks = catalog && catalog.length > 0 ? catalog : getFallbackBlankCatalog();
-  const layouts = {} as Record<WoodShapeId, BackLogoSizeLayout>;
-  const noNfcLayouts = {} as Record<WoodShapeId, BackLogoSizeLayout>;
+  const layouts: Record<string, BackLogoSizeLayout> = {};
+  const noNfcLayouts: Record<string, BackLogoSizeLayout> = {};
   for (const blank of blanks) {
     layouts[blank.id] = getDefaultBackLogoLayoutForBlank(blank, 25);
     noNfcLayouts[blank.id] = getDefaultNoNfcLayoutForBlank(blank);
@@ -354,10 +354,10 @@ export function getDefaultLayoutForVariant(
 export function getLayoutsForVariant(
   config: BackLogoConfig,
   variant: BackLogoVariant,
-): Record<WoodShapeId, BackLogoSizeLayout> {
+): Record<string, BackLogoSizeLayout> {
   return (
     (variant === 'no-nfc' ? config?.noNfcLayouts : config?.layouts) ??
-    ({} as Record<WoodShapeId, BackLogoSizeLayout>)
+    ({} as Record<string, BackLogoSizeLayout>)
   );
 }
 
@@ -382,11 +382,11 @@ export function normalizeBackLogoConfigClient(
 
   for (const blank of blanks) {
     const defWithNfc = getDefaultBackLogoLayoutForBlank(blank, defaultNfcDia);
-    const patchWithNfc = (rawLayouts as Partial<Record<WoodShapeId, Partial<BackLogoSizeLayout>>>)[blank.id];
+    const patchWithNfc = (rawLayouts as Partial<Record<string, Partial<BackLogoSizeLayout>>>)[blank.id];
     layouts[blank.id] = patchWithNfc ? { ...defWithNfc, ...patchWithNfc, shapeId: blank.id } : defWithNfc;
 
-    const defNoNfc = base.noNfcLayouts[blank.id];
-    const patchNoNfc = (rawNoNfcLayouts as Partial<Record<WoodShapeId, Partial<BackLogoSizeLayout>>>)[blank.id];
+    const defNoNfc = base.noNfcLayouts[blank.id] ?? getDefaultNoNfcLayoutForBlank(blank);
+    const patchNoNfc = (rawNoNfcLayouts as Partial<Record<string, Partial<BackLogoSizeLayout>>>)[blank.id];
     noNfcLayouts[blank.id] = patchNoNfc
       ? { ...defNoNfc, ...patchNoNfc, shapeId: blank.id, nfcEnabled: false, engraveNfcGuideRing: false }
       : defNoNfc;

@@ -7,10 +7,88 @@ export type WoodShapeId =
   | 'heart'
   | 'coaster-square'
   | 'coaster-round';
-export type WoodToneId = 'beech' | 'maple' | 'walnut';
+
+export type AnyShapeId = WoodShapeId | (string & {});
+
+export type BlankBaseShape =
+  | 'rounded-rect'
+  | 'oval'
+  | 'circle'
+  | 'heart'
+  | 'coaster-square'
+  | 'coaster-round'
+  | 'custom-svg';
+
+export type WoodToneId =
+  | 'beech'
+  | 'maple'
+  | 'walnut'
+  | 'acrylic-black'
+  | 'acrylic-clear'
+  | 'leather-tan'
+  | 'metal-silver';
+
+export type PackageEdition = 'starter' | 'pro' | 'enterprise' | 'custom';
+export type StorageDriver = 'local' | 'local+drive' | 's3';
+
+export interface FeatureFlags {
+  aiLineArt: boolean;
+  nfcAddon: boolean;
+  backLogo: boolean;
+  laserJig: boolean;
+  googleSheetsSync: boolean;
+  bannerStudio: boolean;
+  customAddons: boolean;
+  whiteLabel: boolean;
+  s3Storage: boolean;
+  shipping: boolean;
+}
+
+export interface ShopAddonItem {
+  id: string;
+  label: string;
+  description?: string;
+  price: number;
+  cost: number;
+  stock: number; // -1 = unlimited, 0 = sold out, >0 = remaining
+  enabled: boolean;
+  appliesTo: 'all' | 'keychain' | 'coaster';
+}
+
+export interface VolumeDiscountTier {
+  minQty: number;
+  discountPercent: number;
+  label?: string;
+}
+
+export interface ShopBrandingConfig {
+  appTitle: string;
+  logoDataUrl: string;
+  primaryColor: string;
+  accentColor: string;
+  footerText: string;
+  hidePoweredBy: boolean;
+}
+
+export interface OrderAssetRecord {
+  id: string;
+  orderId: string;
+  designId?: string;
+  assetKind: string;
+  storageDriver: StorageDriver;
+  storageKey: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  cloudUrl?: string;
+  expiresAt?: string;
+  createdAt: string;
+}
 
 export interface WoodConfig {
-  shape: WoodShapeId;
+  shape: AnyShapeId;
+  baseShape?: BlankBaseShape;
+  customSvgPath?: string;
   widthMm: number;
   heightMm: number;
   cornerRadiusMm: number;
@@ -92,7 +170,7 @@ export interface StylePresetInfo {
 }
 
 export interface BlankCatalogItem {
-  id: WoodShapeId;
+  id: AnyShapeId;
   category: 'keychain' | 'coaster';
   label: string;
   enabled: boolean;
@@ -103,6 +181,10 @@ export interface BlankCatalogItem {
   showHole: boolean;
   stock: number; // -1 = unlimited, 0 = sold out, >0 = pieces left
   priceOverride: number | null;
+  costOverride?: number | null;
+  baseShape?: BlankBaseShape;
+  customSvgPath?: string;
+  materialTone?: WoodToneId;
 }
 
 export type AiProviderId = 'hf-kontext' | 'fal-kontext' | 'gemini' | 'openai';
@@ -155,6 +237,14 @@ export interface PublicSettings {
   promptPayName: string;
   promptPayCustomQrDataUrl: string;
   blankCatalog: BlankCatalogItem[];
+  packageEdition?: PackageEdition;
+  packageLockedByEnv?: boolean;
+  featureFlags?: FeatureFlags;
+  featureFlagOverrides?: Partial<FeatureFlags>;
+  storageDriver?: StorageDriver;
+  customAddons?: ShopAddonItem[];
+  volumeDiscounts?: VolumeDiscountTier[];
+  branding?: ShopBrandingConfig;
 }
 
 export interface PublicCatalogResponse {
@@ -181,6 +271,11 @@ export interface PublicCatalogResponse {
   promptPayId: string;
   promptPayName: string;
   promptPayCustomQrDataUrl: string;
+  packageEdition?: PackageEdition;
+  featureFlags?: FeatureFlags;
+  customAddons?: ShopAddonItem[];
+  volumeDiscounts?: VolumeDiscountTier[];
+  branding?: ShopBrandingConfig;
   lanUrls?: string[];
   styles: Array<{
     id: StyleId;
@@ -264,6 +359,9 @@ export interface OrderItem {
   syncPending?: boolean;
   syncError?: string;
   filesCleanedAt?: string;
+  selectedAddons?: Array<{ id: string; label: string; price: number }>;
+  discountAmount?: number;
+  discountLabel?: string;
 }
 
 export interface StorageStatusResponse {
@@ -296,6 +394,12 @@ export interface StorageStatusResponse {
     freedBytes: number;
     tier: 'synced-only' | 'all-completed';
   } | null;
+  assets?: {
+    storageDriver: StorageDriver;
+    assetCount: number;
+    totalAssetBytes: number;
+    byKind: Record<string, { count: number; bytes: number }>;
+  };
 }
 
 export interface OrderSummary {
@@ -359,7 +463,7 @@ export interface SecondaryBackLogoPlacement {
 }
 
 export interface BackLogoSizeLayout {
-  shapeId: WoodShapeId;
+  shapeId: AnyShapeId;
   enabled: boolean;
   nfcEnabled: boolean;
   nfcDiameterMm: number;
@@ -392,8 +496,8 @@ export interface BackLogoConfig {
   logoLibrary: BackLogoAsset[];
   activeLogoId: string;
   defaultNfcDiameterMm: number;
-  layouts: Record<WoodShapeId, BackLogoSizeLayout>;
-  noNfcLayouts: Record<WoodShapeId, BackLogoSizeLayout>;
+  layouts: Record<string, BackLogoSizeLayout>;
+  noNfcLayouts: Record<string, BackLogoSizeLayout>;
   updatedAt: string;
 }
 

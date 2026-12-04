@@ -103,6 +103,8 @@ import {
   subscribeUploadEvents,
 } from './sseService.js';
 import { buildPublicAppUrl, getUrlBase, resolveDataPath } from './runtimePaths.js';
+import { requireFeature } from './packageConfig.js';
+import { getAssetStorageSummary, listOrderAssets } from './storageAdapter.js';
 
 function resolvePort(): number {
   const portArgIdx = process.argv.indexOf('--port');
@@ -502,7 +504,7 @@ appRouter.post('/api/settings', requireRole('owner'), async (req, res) => {
     });
     publishCatalogUpdated('settings_updated');
     let cloudSynced = false;
-    if (getConfig().sheetWebhookUrl) {
+    if (getConfig().sheetWebhookUrl && getConfig().featureFlags.googleSheetsSync) {
       const sync = await syncSettingsToGoogleSheet().catch(() => ({ ok: false }));
       cloudSynced = sync.ok;
     }
@@ -513,7 +515,7 @@ appRouter.post('/api/settings', requireRole('owner'), async (req, res) => {
   }
 });
 
-appRouter.post('/api/settings/push-sheet', requireRole('owner'), async (_req, res) => {
+appRouter.post('/api/settings/push-sheet', requireRole('owner'), requireFeature('googleSheetsSync'), async (_req, res) => {
   try {
     const result = await syncSettingsToGoogleSheet();
     if (!result.ok) {
@@ -527,7 +529,7 @@ appRouter.post('/api/settings/push-sheet', requireRole('owner'), async (_req, re
   }
 });
 
-appRouter.post('/api/settings/pull-sheet', requireRole('owner'), async (_req, res) => {
+appRouter.post('/api/settings/pull-sheet', requireRole('owner'), requireFeature('googleSheetsSync'), async (_req, res) => {
   try {
     const result = await pullSettingsFromGoogleSheet();
     res.json(result);
@@ -549,6 +551,7 @@ appRouter.post('/api/settings/test', requireRole('owner'), async (_req, res) => 
 
 appRouter.post(
   '/api/ai/convert',
+  requireFeature('aiLineArt'),
   (req, res, next) => {
     if (!req.authUser && !getConfig().enableCustomerAi) {
       res.status(403).json({
@@ -607,7 +610,7 @@ appRouter.post('/api/export/svg', requireRole('owner', 'staff', 'operator'), asy
   }
 });
 
-appRouter.get('/api/admin/back-logo', requireRole('owner', 'staff', 'operator'), (_req, res) => {
+appRouter.get('/api/admin/back-logo', requireRole('owner', 'staff', 'operator'), requireFeature('backLogo'), (_req, res) => {
   try {
     res.json({ config: getBackLogoConfig() });
   } catch (error) {
@@ -616,7 +619,7 @@ appRouter.get('/api/admin/back-logo', requireRole('owner', 'staff', 'operator'),
   }
 });
 
-appRouter.post('/api/admin/back-logo', requireRole('owner', 'staff'), (req, res) => {
+appRouter.post('/api/admin/back-logo', requireRole('owner', 'staff'), requireFeature('backLogo'), (req, res) => {
   try {
     const body = req.body as Partial<BackLogoConfig>;
     const config = saveBackLogoConfig(body || {});
@@ -627,7 +630,7 @@ appRouter.post('/api/admin/back-logo', requireRole('owner', 'staff'), (req, res)
   }
 });
 
-appRouter.post('/api/export/back-logo-sheet-svg', requireRole('owner', 'staff', 'operator'), async (req, res) => {
+appRouter.post('/api/export/back-logo-sheet-svg', requireRole('owner', 'staff', 'operator'), requireFeature('backLogo'), async (req, res) => {
   try {
     const body = req.body as { items?: BackLogoSheetItem[] };
     if (!body?.items || !Array.isArray(body.items) || body.items.length === 0) {
@@ -642,7 +645,7 @@ appRouter.post('/api/export/back-logo-sheet-svg', requireRole('owner', 'staff', 
   }
 });
 
-appRouter.post('/api/banners/save', requireRole('owner', 'staff'), (req, res) => {
+appRouter.post('/api/banners/save', requireRole('owner', 'staff'), requireFeature('bannerStudio'), (req, res) => {
   try {
     const body = req.body as { files?: Array<{ filename?: string; pngBase64?: string }> };
     const files = body?.files;
@@ -749,7 +752,7 @@ appRouter.delete('/api/orders/:id', requireRole('owner'), async (req, res) => {
   }
 });
 
-appRouter.post('/api/orders/sync-sheet', requireRole('owner', 'staff'), async (_req, res) => {
+appRouter.post('/api/orders/sync-sheet', requireRole('owner', 'staff'), requireFeature('googleSheetsSync'), async (_req, res) => {
   try {
     const result = await syncAllOrdersToSheet();
     res.json(result);
@@ -759,7 +762,7 @@ appRouter.post('/api/orders/sync-sheet', requireRole('owner', 'staff'), async (_
   }
 });
 
-appRouter.post('/api/orders/test-sheet', requireRole('owner'), async (req, res) => {
+appRouter.post('/api/orders/test-sheet', requireRole('owner'), requireFeature('googleSheetsSync'), async (req, res) => {
   try {
     const body = req.body as { webhookUrl?: string };
     const result = await testSheetWebhook(body?.webhookUrl);
@@ -770,7 +773,7 @@ appRouter.post('/api/orders/test-sheet', requireRole('owner'), async (req, res) 
   }
 });
 
-appRouter.post('/api/orders/test-drive', requireRole('owner'), async (req, res) => {
+appRouter.post('/api/orders/test-drive', requireRole('owner'), requireFeature('googleSheetsSync'), async (req, res) => {
   try {
     const body = (req.body || {}) as {
       webhookUrl?: string;
@@ -793,9 +796,11 @@ appRouter.post('/api/orders/test-drive', requireRole('owner'), async (req, res) 
   }
 });
 
-appRouter.get('/api/storage/status', requireRole('owner', 'staff'), (_req, res) => {
+appRouter.get('/api/storage/status', requireRole('owner', 'staff'), async (_req, res) => {
   try {
-    res.json(getStorageStatus());
+    const status = getStorageStatus();
+    const assets = await getAssetStorageSummary(getConfig().saveFilesToDrive);
+    res.json({ ...status, assets });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'ตรวจสอบพื้นที่เก็บข้อมูลไม่สำเร็จ';
     res.status(500).json({ error: message });
@@ -826,6 +831,16 @@ appRouter.get('/api/orders/export-csv', requireRole('owner', 'staff'), (_req, re
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="woodlaser-orders.csv"');
   res.send(csv);
+});
+
+appRouter.get('/api/orders/:id/assets', requireRole('owner', 'staff', 'operator'), async (req, res) => {
+  try {
+    const assets = await listOrderAssets(routeParam(req.params.id));
+    res.json({ assets });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'โหลดรายการไฟล์ออเดอร์ไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
 });
 
 appRouter.get('/api/orders/:id/design', requireRole('owner', 'staff', 'operator'), async (req, res) => {
@@ -1003,7 +1018,7 @@ appRouter.get('/api/orders/:id/designs/:designId/laser-bw', requireRole('owner',
   }
 });
 
-appRouter.get('/api/jig/drive-files', requireRole('owner', 'staff', 'operator'), async (_req, res) => {
+appRouter.get('/api/jig/drive-files', requireRole('owner', 'staff', 'operator'), requireFeature('laserJig'), async (_req, res) => {
   try {
     const result = await listDriveOrderFilesForJig();
     res.json(result);
@@ -1013,7 +1028,7 @@ appRouter.get('/api/jig/drive-files', requireRole('owner', 'staff', 'operator'),
   }
 });
 
-appRouter.post('/api/jig/drive-fetch', requireRole('owner', 'staff', 'operator'), async (req, res) => {
+appRouter.post('/api/jig/drive-fetch', requireRole('owner', 'staff', 'operator'), requireFeature('laserJig'), async (req, res) => {
   try {
     const body = req.body as { fileIdOrUrl?: string };
     const result = await fetchDriveFileDataUrl(body?.fileIdOrUrl || '');
@@ -1035,6 +1050,7 @@ appRouter.get('/api/public/catalog', (req, res) => {
         : cfg.provider === 'openai'
           ? Boolean(cfg.openaiApiKey.trim())
           : Boolean(cfg.geminiApiKey.trim());
+  const effectiveCustomerAi = Boolean(cfg.enableCustomerAi && cfg.featureFlags.aiLineArt);
   res.json({
     shopName: cfg.shopName,
     shopTagline: cfg.shopTagline,
@@ -1046,19 +1062,24 @@ appRouter.get('/api/public/catalog', (req, res) => {
     coasterLabel: cfg.coasterLabel,
     enableKeychains: cfg.enableKeychains,
     enableCoasters: cfg.enableCoasters,
-    enableNfc: cfg.enableNfc,
+    enableNfc: Boolean(cfg.enableNfc && cfg.featureFlags.nfcAddon),
     keychainPrice: cfg.keychainPrice,
     nfcAddonPrice: cfg.nfcAddonPrice,
     coasterPrice: cfg.coasterPrice,
     nfcStock: cfg.nfcStock,
     blankCatalog: cfg.blankCatalog,
-    enableCustomerAi: cfg.enableCustomerAi,
-    aiAvailable: Boolean(cfg.enableCustomerAi && hasActiveKey),
-    enableShipping: cfg.enableShipping,
+    enableCustomerAi: effectiveCustomerAi,
+    aiAvailable: Boolean(effectiveCustomerAi && hasActiveKey),
+    enableShipping: Boolean(cfg.enableShipping && cfg.featureFlags.shipping),
     shippingFee: cfg.shippingFee,
     promptPayId: cfg.promptPayId,
     promptPayName: cfg.promptPayName,
     promptPayCustomQrDataUrl: cfg.promptPayCustomQrDataUrl,
+    packageEdition: cfg.packageEdition,
+    featureFlags: cfg.featureFlags,
+    customAddons: cfg.featureFlags.customAddons ? cfg.customAddons.filter((a) => a.enabled) : [],
+    volumeDiscounts: cfg.volumeDiscounts,
+    branding: cfg.branding,
     ...(req.authUser ? { lanUrls: getLanUrls(PORT) } : {}),
     styles: STYLE_PRESETS.map((s) => ({
       id: s.id,
