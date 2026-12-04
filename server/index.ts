@@ -149,6 +149,31 @@ import {
   runPdpaRetentionPurge,
   startPdpaScheduler,
 } from './pdpaService.js';
+import { computeCalibrationMatrix, parseSvgJigSlots } from './laser/calibration.js';
+import { LaserSafetyError, virtualGrblManager } from './laser/drivers/virtualGrblDriver.js';
+import { compileJobGcode, compileSlotFramingGcode } from './laser/gcodeCompiler.js';
+import {
+  createLaserJob,
+  deleteJig,
+  deleteMachine,
+  deleteMaterial,
+  getJig,
+  getMachine,
+  getMaterial,
+  initLaserProfilesFromDb,
+  listJigs,
+  listLaserJobs,
+  listMachines,
+  listMaterials,
+  updateLaserJob,
+  upsertJig,
+  upsertMachine,
+  upsertMaterial,
+} from './laser/laserProfileService.js';
+import { exportJobToLightBurnLbrn2, writeToWatchFolder } from './laser/lbrn2Exporter.js';
+import { autoNestOrdersToJig } from './laser/nestingService.js';
+import { validateGcodeSafety } from './laser/safetyValidator.js';
+import type { LaserSlotAssignment } from './laser/types.js';
 
 function sendStorageError(res: express.Response, error: unknown, fallbackMsg: string): void {
   if (error instanceof StorageQuotaError) {
@@ -1127,6 +1152,615 @@ appRouter.post('/api/jig/drive-fetch', requireRole('owner', 'staff', 'operator')
   }
 });
 
+// Phase 6.1: Dynamic Jig, Machine Profiles, Safety Compiler, LightBurn .lbrn2 & Virtual GRBL Simulator
+const machineSchema = z.object({
+  id: z.string().max(64).optional(),
+  name: z.string().trim().min(1).max(160),
+  brand: z.string().trim().max(120).optional(),
+  machineType: z.enum(['diode_grbl', 'grblhal_net', 'co2_lightburn', 'xtool_export', 'fiber_galvo', 'virtual_sim']).optional(),
+  bedWidthMm: z.number().min(20).max(3000),
+  bedHeightMm: z.number().min(20).max(3000),
+  originCorner: z.enum(['bottom-left', 'top-left']).optional(),
+  wattageW: z.number().min(0.5).max(500).optional(),
+  sMaxCeiling: z.number().int().min(10).max(10000),
+  pointerMaxS: z.number().int().min(1).max(200).optional(),
+  maxFeedMmMin: z.number().int().min(100).max(60000).optional(),
+  requiresHoming: z.boolean().optional(),
+  bridgeUrl: z.string().max(255).optional(),
+  watchFolderPath: z.string().max(512).optional(),
+  connection: z.record(z.string(), z.unknown()).optional(),
+  isDefault: z.boolean().optional(),
+});
+
+const materialSchema = z.object({
+  id: z.string().max(64).optional(),
+  name: z.string().trim().min(1).max(160),
+  woodToneId: z.string().max(64).optional(),
+  machineType: z.enum(['diode_grbl', 'grblhal_net', 'co2_lightburn', 'xtool_export', 'fiber_galvo', 'virtual_sim']).optional(),
+  mode: z.enum(['raster', 'vector_engrave', 'cut']).optional(),
+  speedMmMin: z.number().int().min(50).max(60000),
+  powerPct: z.number().min(1).max(100),
+  passes: z.number().int().min(1).max(20).optional(),
+  dpi: z.number().int().min(72).max(1200).optional(),
+  airAssist: z.boolean().optional(),
+  lineIntervalMm: z.number().min(0.02).max(1).optional(),
+  overscanMm: z.number().min(0).max(20).optional(),
+  ditherMode: z.string().max(32).optional(),
+});
+
+const jigSlotSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  name: z.string().trim().min(1).max(120),
+  shape: z.enum(['rect', 'ellipse']),
+  x: z.number().min(-500).max(3000),
+  y: z.number().min(-500).max(3000),
+  w: z.number().min(2).max(3000),
+  h: z.number().min(2).max(3000),
+  rotation: z.number().min(-360).max(360).default(0),
+  compatibleShapes: z.array(z.string().max(80)).default([]),
+  enabled: z.boolean().default(true),
+});
+
+const jigSchema = z.object({
+  id: z.string().max(64).optional(),
+  name: z.string().trim().min(1).max(160),
+  machineId: z.string().max(64).optional(),
+  plateWidthMm: z.number().min(20).max(3000),
+  plateHeightMm: z.number().min(20).max(3000),
+  calibrationPoints: z
+    .array(
+      z.object({
+        refX: z.number(),
+        refY: z.number(),
+        measuredX: z.number(),
+        measuredY: z.number(),
+      }),
+    )
+    .optional(),
+  slots: z.array(jigSlotSchema),
+  referenceSvg: z.string().max(500000).optional(),
+  isDefault: z.boolean().optional(),
+});
+
+const slotAssignmentSchema = z.object({
+  slotId: z.string().min(1).max(64),
+  slotName: z.string().min(1).max(120),
+  orderId: z.string().min(1).max(64),
+  queueNo: z.string().min(1).max(32),
+  customerName: z.string().max(255),
+  designId: z.string().max(64).optional(),
+  designLabel: z.string().max(120).optional(),
+  woodShape: z.string().max(120),
+  rotate90: z.boolean().default(false),
+  widthMm: z.number().min(1).max(3000),
+  heightMm: z.number().min(1).max(3000),
+});
+
+async function loadSlotImageBuffers(assignments: LaserSlotAssignment[]): Promise<Map<string, Buffer>> {
+  const map = new Map<string, Buffer>();
+  for (const a of assignments) {
+    let filePath: string | null = null;
+    try {
+      filePath = await getOrderLaserBwFileWithDriveFallback(a.orderId, a.designId);
+    } catch {
+      try {
+        filePath = await getOrderMockupFileWithDriveFallback(a.orderId, a.designId);
+      } catch {
+        filePath = null;
+      }
+    }
+    if (filePath && fs.existsSync(filePath)) {
+      const buf = fs.readFileSync(filePath);
+      map.set(a.slotId, buf);
+      map.set(a.designId ? `${a.orderId}::${a.designId}` : a.orderId, buf);
+    }
+  }
+  return map;
+}
+
+appRouter.get('/api/laser/profiles', requireRole('owner', 'staff', 'operator'), requireFeature('laserJig'), async (_req, res) => {
+  try {
+    const [machines, materials, jigs] = await Promise.all([listMachines(), listMaterials(), listJigs()]);
+    res.json({ machines, materials, jigs });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'โหลดข้อมูลโปรไฟล์เลเซอร์ไม่สำเร็จ';
+    res.status(500).json({ error: message });
+  }
+});
+
+appRouter.post('/api/laser/machines', requireRole('owner'), requireFeature('laserJig'), async (req, res) => {
+  try {
+    const parsed = machineSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'ข้อมูลเครื่องเลเซอร์ไม่ถูกต้อง' });
+      return;
+    }
+    const machine = await upsertMachine(parsed.data);
+    recordAudit({
+      actorId: req.authUser!.id,
+      actorUsername: req.authUser!.username,
+      actorRole: req.authUser!.role,
+      action: 'laser.machine.save',
+      target: machine.id,
+      ip: req.ip,
+      detail: `${machine.name} (${machine.machineType}, sMax=${machine.sMaxCeiling})`,
+    });
+    res.json({ ok: true, machine });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'บันทึกโปรไฟล์เครื่องไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
+});
+
+appRouter.delete('/api/laser/machines/:id', requireRole('owner'), requireFeature('laserJig'), async (req, res) => {
+  const id = routeParam(req.params.id);
+  const ok = await deleteMachine(id);
+  if (!ok) {
+    res.status(404).json({ error: 'ไม่พบโปรไฟล์เครื่องนี้' });
+    return;
+  }
+  recordAudit({
+    actorId: req.authUser!.id,
+    actorUsername: req.authUser!.username,
+    actorRole: req.authUser!.role,
+    action: 'laser.machine.delete',
+    target: id,
+    ip: req.ip,
+  });
+  res.json({ ok: true });
+});
+
+appRouter.post('/api/laser/materials', requireRole('owner', 'staff'), requireFeature('laserJig'), async (req, res) => {
+  const parsed = materialSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'ข้อมูล Material Preset ไม่ถูกต้อง' });
+    return;
+  }
+  const material = await upsertMaterial(parsed.data);
+  res.json({ ok: true, material });
+});
+
+appRouter.delete('/api/laser/materials/:id', requireRole('owner', 'staff'), requireFeature('laserJig'), async (req, res) => {
+  const ok = await deleteMaterial(routeParam(req.params.id));
+  if (!ok) {
+    res.status(404).json({ error: 'ไม่พบ Material Preset นี้' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+appRouter.post('/api/laser/jigs', requireRole('owner', 'staff'), requireFeature('laserJig'), async (req, res) => {
+  const parsed = jigSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'ข้อมูล Jig Profile ไม่ถูกต้อง' });
+    return;
+  }
+  const jig = await upsertJig(parsed.data);
+  res.json({ ok: true, jig });
+});
+
+appRouter.delete('/api/laser/jigs/:id', requireRole('owner', 'staff'), requireFeature('laserJig'), async (req, res) => {
+  const ok = await deleteJig(routeParam(req.params.id));
+  if (!ok) {
+    res.status(404).json({ error: 'ไม่พบ Jig Profile นี้' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+appRouter.post('/api/laser/jigs/calibrate', requireRole('owner', 'staff', 'operator'), requireFeature('laserJig'), (req, res) => {
+  const body = req.body as { points?: Array<{ refX: number; refY: number; measuredX: number; measuredY: number }> };
+  const matrix = computeCalibrationMatrix(Array.isArray(body?.points) ? body.points : []);
+  res.json({ ok: true, affineMatrix: matrix });
+});
+
+appRouter.post('/api/laser/jigs/import-svg', requireRole('owner', 'staff'), requireFeature('laserJig'), (req, res) => {
+  const body = req.body as { svgText?: string };
+  if (!body?.svgText || typeof body.svgText !== 'string') {
+    res.status(400).json({ error: 'กรุณาแนบโค้ด SVG ของจิ๊ก' });
+    return;
+  }
+  const slots = parseSvgJigSlots(body.svgText);
+  if (slots.length === 0) {
+    res.status(400).json({ error: 'ไม่พบองค์ประกอบ <rect>, <circle> หรือ <ellipse> ใน SVG' });
+    return;
+  }
+  res.json({ ok: true, slots });
+});
+
+appRouter.post('/api/laser/auto-nest', requireRole('owner', 'staff', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  try {
+    const body = req.body as { jigId?: string; existingOccupiedSlots?: string[]; onlyPending?: boolean };
+    const jigs = await listJigs();
+    const jig = body?.jigId ? jigs.find((j) => j.id === body.jigId) : jigs[0];
+    if (!jig) {
+      res.status(404).json({ error: 'ไม่พบ Jig Profile' });
+      return;
+    }
+    const { orders } = listOrders();
+    const nested = autoNestOrdersToJig(jig, orders, {
+      existingOccupiedSlots: Array.isArray(body?.existingOccupiedSlots) ? body.existingOccupiedSlots : [],
+      onlyPending: body?.onlyPending !== false,
+    });
+    res.json({ ok: true, jigId: jig.id, ...nested });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Auto-Nest ไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
+});
+
+appRouter.post('/api/laser/compile', requireRole('owner', 'staff', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  try {
+    const body = req.body as {
+      machineId?: string;
+      jigId?: string;
+      materialId?: string;
+      assignments?: LaserSlotAssignment[];
+      rawGcodeOverride?: string;
+    };
+    const [machine, jig, material] = await Promise.all([
+      body.machineId ? getMachine(body.machineId) : listMachines().then((m) => m[0] || null),
+      body.jigId ? getJig(body.jigId) : listJigs().then((j) => j[0] || null),
+      body.materialId ? getMaterial(body.materialId) : listMaterials().then((m) => m[0] || null),
+    ]);
+    if (!machine || !jig || !material) {
+      res.status(404).json({ error: 'ไม่พบข้อมูล Machine / Jig / Material Preset ที่เลือก' });
+      return;
+    }
+
+    if (typeof body.rawGcodeOverride === 'string' && body.rawGcodeOverride.trim()) {
+      const preflight = validateGcodeSafety(body.rawGcodeOverride, { machine });
+      res.json({
+        ok: preflight.passed,
+        preflight,
+        framingGcode: compileSlotFramingGcode(jig, [], machine),
+        gcode: body.rawGcodeOverride,
+        gcodePreview: body.rawGcodeOverride.split(/\r?\n/).slice(0, 60).join('\n'),
+      });
+      return;
+    }
+
+    const parsedAssignments = z.array(slotAssignmentSchema).safeParse(body.assignments || []);
+    if (!parsedAssignments.success || parsedAssignments.data.length === 0) {
+      res.status(400).json({ error: 'กรุณาจัดวางออเดอร์ลงช่องจิ๊กอย่างน้อย 1 ช่องก่อนตรวจความปลอดภัย' });
+      return;
+    }
+
+    const slotImages = await loadSlotImageBuffers(parsedAssignments.data);
+    const compiled = await compileJobGcode({
+      machine,
+      jig,
+      material,
+      assignments: parsedAssignments.data,
+      slotImages,
+    });
+
+    res.json({
+      ok: compiled.preflight.passed,
+      preflight: compiled.preflight,
+      framingGcode: compiled.framingGcode,
+      gcode: compiled.gcode,
+      gcodePreview: compiled.gcode.split(/\r?\n/).slice(0, 80).join('\n'),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'คอมไพล์ G-code ไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
+});
+
+appRouter.post('/api/laser/export/lbrn2', requireRole('owner', 'staff', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  try {
+    const body = req.body as {
+      machineId?: string;
+      jigId?: string;
+      materialId?: string;
+      assignments?: LaserSlotAssignment[];
+      includeJigFrame?: boolean;
+      sendToWatchFolder?: boolean;
+    };
+    const [machine, jig, material] = await Promise.all([
+      body.machineId ? getMachine(body.machineId) : listMachines().then((m) => m[0] || null),
+      body.jigId ? getJig(body.jigId) : listJigs().then((j) => j[0] || null),
+      body.materialId ? getMaterial(body.materialId) : listMaterials().then((m) => m[0] || null),
+    ]);
+    if (!machine || !jig || !material) {
+      res.status(404).json({ error: 'ไม่พบข้อมูล Machine / Jig / Material Preset ที่เลือก' });
+      return;
+    }
+    const parsedAssignments = z.array(slotAssignmentSchema).safeParse(body.assignments || []);
+    if (!parsedAssignments.success) {
+      res.status(400).json({ error: 'รูปแบบรายการช่องจิ๊กไม่ถูกต้อง' });
+      return;
+    }
+
+    const slotImages = await loadSlotImageBuffers(parsedAssignments.data);
+    const exported = await exportJobToLightBurnLbrn2({
+      machine,
+      jig,
+      material,
+      assignments: parsedAssignments.data,
+      slotImages,
+      includeJigFrame: body.includeJigFrame !== false,
+    });
+
+    if (body.sendToWatchFolder) {
+      if (!machine.watchFolderPath) {
+        res.status(400).json({ error: 'เครื่องนี้ยังไม่ได้ตั้งค่า Watch Folder Path' });
+        return;
+      }
+      const written = writeToWatchFolder(machine.watchFolderPath, exported.filename, exported.xml);
+      const job = await createLaserJob({
+        machineId: machine.id,
+        jigProfileId: jig.id,
+        materialPresetId: material.id,
+        operatorUserId: req.authUser?.id,
+        operatorUsername: req.authUser?.username,
+        driverType: 'lightburn_watch_folder',
+        status: 'completed',
+        slotAssignments: parsedAssignments.data,
+        gcodeStats: { bitmapCount: exported.bitmapCount, bytes: written.sizeBytes, writtenPath: written.writtenPath },
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      });
+      recordAudit({
+        actorId: req.authUser!.id,
+        actorUsername: req.authUser!.username,
+        actorRole: req.authUser!.role,
+        action: 'laser.lbrn2.watch_folder',
+        target: job.id,
+        ip: req.ip,
+        detail: `${exported.filename} -> ${written.writtenPath}`,
+      });
+      res.json({ ok: true, filename: exported.filename, bitmapCount: exported.bitmapCount, ...written, job });
+      return;
+    }
+
+    if (req.query.format === 'json') {
+      res.json({ ok: true, ...exported });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+    res.send(exported.xml);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'ส่งออกไฟล์ LightBurn .lbrn2 ไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
+});
+
+appRouter.get('/api/laser/jobs', requireRole('owner', 'staff', 'operator'), requireFeature('laserJig'), async (_req, res) => {
+  try {
+    const jobs = await listLaserJobs(40);
+    res.json({ jobs });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'โหลดประวัติงานเลเซอร์ไม่สำเร็จ';
+    res.status(500).json({ error: message });
+  }
+});
+
+function handleLaserSafetyError(res: express.Response, error: unknown, fallback: string): void {
+  if (error instanceof LaserSafetyError) {
+    res.status(400).json({ error: error.message, code: error.code, details: error.details });
+    return;
+  }
+  const message = error instanceof Error ? error.message : fallback;
+  res.status(400).json({ error: message });
+}
+
+appRouter.get('/api/laser/sim/:machineId/status', requireRole('owner', 'staff', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  const machine = await getMachine(routeParam(req.params.machineId));
+  if (!machine) {
+    res.status(404).json({ error: 'ไม่พบเครื่องที่ระบุ' });
+    return;
+  }
+  const driver = virtualGrblManager.getOrCreate(machine);
+  res.json({ ok: true, status: driver.getStatus() });
+});
+
+appRouter.post('/api/laser/sim/:machineId/connect', requireRole('owner', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  try {
+    const machine = await getMachine(routeParam(req.params.machineId));
+    if (!machine) {
+      res.status(404).json({ error: 'ไม่พบเครื่องที่ระบุ' });
+      return;
+    }
+    const body = (req.body || {}) as { firmwareSettings?: Record<number, number> };
+    const driver = virtualGrblManager.getOrCreate(machine);
+    const status = driver.connect(machine, body.firmwareSettings);
+    res.json({ ok: true, status });
+  } catch (error) {
+    handleLaserSafetyError(res, error, 'เชื่อมต่อ Virtual GRBL ไม่สำเร็จ');
+  }
+});
+
+appRouter.post('/api/laser/sim/:machineId/home', requireRole('owner', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  try {
+    const machine = await getMachine(routeParam(req.params.machineId));
+    if (!machine) {
+      res.status(404).json({ error: 'ไม่พบเครื่องที่ระบุ' });
+      return;
+    }
+    const driver = virtualGrblManager.getOrCreate(machine);
+    const status = driver.home(machine);
+    res.json({ ok: true, status });
+  } catch (error) {
+    handleLaserSafetyError(res, error, 'สั่ง Home ไม่สำเร็จ');
+  }
+});
+
+appRouter.post('/api/laser/sim/:machineId/frame', requireRole('owner', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  try {
+    const machine = await getMachine(routeParam(req.params.machineId));
+    if (!machine) {
+      res.status(404).json({ error: 'ไม่พบเครื่องที่ระบุ' });
+      return;
+    }
+    const body = (req.body || {}) as { jigId?: string; assignments?: LaserSlotAssignment[]; framingGcode?: string };
+    let framingGcode = typeof body.framingGcode === 'string' ? body.framingGcode : '';
+    if (!framingGcode) {
+      const jig = body.jigId ? await getJig(body.jigId) : await listJigs().then((j) => j[0] || null);
+      if (!jig) {
+        res.status(404).json({ error: 'ไม่พบ Jig Profile สำหรับทำ Framing' });
+        return;
+      }
+      framingGcode = compileSlotFramingGcode(jig, Array.isArray(body.assignments) ? body.assignments : [], machine);
+    }
+    const driver = virtualGrblManager.getOrCreate(machine);
+    const result = driver.runFraming(framingGcode, machine);
+    res.json({ ok: true, ...result });
+  } catch (error) {
+    handleLaserSafetyError(res, error, 'Framing Preview ไม่สำเร็จ');
+  }
+});
+
+appRouter.post('/api/laser/sim/:machineId/run', requireRole('owner', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  try {
+    const machine = await getMachine(routeParam(req.params.machineId));
+    if (!machine) {
+      res.status(404).json({ error: 'ไม่พบเครื่องที่ระบุ' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      jigId?: string;
+      materialId?: string;
+      assignments?: LaserSlotAssignment[];
+      gcode?: string;
+      safetyChecklistConfirmed?: boolean;
+      tickMs?: number;
+    };
+
+    const driver = virtualGrblManager.getOrCreate(machine);
+    const assignments = Array.isArray(body.assignments) ? body.assignments : [];
+    let gcode = typeof body.gcode === 'string' ? body.gcode : '';
+
+    if (!gcode) {
+      const [jig, material] = await Promise.all([
+        body.jigId ? getJig(body.jigId) : listJigs().then((j) => j[0] || null),
+        body.materialId ? getMaterial(body.materialId) : listMaterials().then((m) => m[0] || null),
+      ]);
+      if (!jig || !material) {
+        res.status(404).json({ error: 'ไม่พบ Jig / Material Preset สำหรับรัน Dry-Run' });
+        return;
+      }
+      const slotImages = await loadSlotImageBuffers(assignments);
+      const compiled = await compileJobGcode({ machine, jig, material, assignments, slotImages });
+      gcode = compiled.gcode;
+    }
+
+    const createdJob = await createLaserJob({
+      machineId: machine.id,
+      jigProfileId: body.jigId,
+      materialPresetId: body.materialId,
+      operatorUserId: req.authUser?.id,
+      operatorUsername: req.authUser?.username,
+      driverType: 'virtual_sim',
+      status: 'running',
+      slotAssignments: assignments,
+      safetyCheck: { safetyChecklistConfirmed: Boolean(body.safetyChecklistConfirmed) },
+      startedAt: new Date().toISOString(),
+    });
+
+    const result = driver.armAndRun({
+      gcode,
+      machine,
+      safetyChecklistConfirmed: Boolean(body.safetyChecklistConfirmed),
+      tickMs: typeof body.tickMs === 'number' ? body.tickMs : 25,
+      onComplete: (finalState, reason) => {
+        const mappedStatus =
+          finalState === 'COMPLETED' ? 'completed' : finalState === 'ESTOP' ? 'estop' : 'aborted';
+        void updateLaserJob(createdJob.id, {
+          status: mappedStatus,
+          finishedAt: new Date().toISOString(),
+          abortReason: reason,
+        }).catch(() => {});
+      },
+    });
+
+    await updateLaserJob(createdJob.id, {
+      gcodeStats: {
+        lineCount: result.preflight.lineCount,
+        estimatedSeconds: result.preflight.estimatedSeconds,
+        maxPowerS: result.preflight.maxPowerS,
+      },
+    });
+
+    recordAudit({
+      actorId: req.authUser!.id,
+      actorUsername: req.authUser!.username,
+      actorRole: req.authUser!.role,
+      action: 'laser.sim.run',
+      target: createdJob.id,
+      ip: req.ip,
+      detail: `machine=${machine.id}, slots=${assignments.length}, maxS=${result.preflight.maxPowerS}`,
+    });
+
+    res.json({ ok: true, jobId: createdJob.id, ...result });
+  } catch (error) {
+    handleLaserSafetyError(res, error, 'ไม่สามารถเริ่มรัน Virtual Simulator ได้');
+  }
+});
+
+appRouter.post('/api/laser/sim/:machineId/pause', requireRole('owner', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  try {
+    const machine = await getMachine(routeParam(req.params.machineId));
+    if (!machine) {
+      res.status(404).json({ error: 'ไม่พบเครื่องที่ระบุ' });
+      return;
+    }
+    const status = virtualGrblManager.getOrCreate(machine).pause();
+    res.json({ ok: true, status });
+  } catch (error) {
+    handleLaserSafetyError(res, error, 'หยุดชั่วคราวไม่สำเร็จ');
+  }
+});
+
+appRouter.post('/api/laser/sim/:machineId/resume', requireRole('owner', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  try {
+    const machine = await getMachine(routeParam(req.params.machineId));
+    if (!machine) {
+      res.status(404).json({ error: 'ไม่พบเครื่องที่ระบุ' });
+      return;
+    }
+    const status = virtualGrblManager.getOrCreate(machine).resume();
+    res.json({ ok: true, status });
+  } catch (error) {
+    handleLaserSafetyError(res, error, 'ทำงานต่อไม่สำเร็จ');
+  }
+});
+
+appRouter.post('/api/laser/sim/:machineId/estop', requireRole('owner', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  const machine = await getMachine(routeParam(req.params.machineId));
+  if (!machine) {
+    res.status(404).json({ error: 'ไม่พบเครื่องที่ระบุ' });
+    return;
+  }
+  const body = (req.body || {}) as { reason?: string };
+  const status = virtualGrblManager.getOrCreate(machine).estop(body.reason || 'Operator triggered E-STOP');
+  recordAudit({
+    actorId: req.authUser!.id,
+    actorUsername: req.authUser!.username,
+    actorRole: req.authUser!.role,
+    action: 'laser.sim.estop',
+    target: machine.id,
+    ip: req.ip,
+    detail: status.lastError || 'E-STOP',
+  });
+  res.json({ ok: true, status });
+});
+
+appRouter.post('/api/laser/sim/:machineId/fault', requireRole('owner', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  const machine = await getMachine(routeParam(req.params.machineId));
+  if (!machine) {
+    res.status(404).json({ error: 'ไม่พบเครื่องที่ระบุ' });
+    return;
+  }
+  const body = (req.body || {}) as { fault?: 'ALARM:1' | 'Door:0' | 'DISCONNECT' };
+  const fault = body.fault === 'Door:0' || body.fault === 'DISCONNECT' ? body.fault : 'ALARM:1';
+  const status = virtualGrblManager.getOrCreate(machine).injectFault(fault);
+  res.json({ ok: true, status });
+});
+
 // Public Customer Storefront API (safe: never exposes API keys, computes authoritative prices server-side)
 appRouter.get('/api/public/catalog', (req, res) => {
   const cfg = getConfig();
@@ -1525,6 +2159,7 @@ appRouter.post('/api/backups/:filename/restore', requireRole('owner'), async (re
       await initConfigFromDb();
       await initAuth();
       await reloadOrdersCacheFromDb();
+      await initLaserProfilesFromDb();
       publishCatalogUpdated('backup_restored');
       publishOrdersChanged({ reason: 'backup_restored' });
     });
@@ -1690,6 +2325,7 @@ async function startServer() {
   await initAuditFromDb();
   const authInit = await initAuth();
   const migrationInfo = await initOrdersFromDb();
+  await initLaserProfilesFromDb();
   await initUploadSessionsFromDb();
   startStorageWatchdog();
   startBackupScheduler();

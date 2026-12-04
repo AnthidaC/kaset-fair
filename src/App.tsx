@@ -1378,6 +1378,7 @@ function AdminStudioApp({ currentUser, onLogout, onRefreshAuth }: AdminStudioApp
           <JigLaserPage
             orders={orders}
             settings={settings}
+            userRole={currentUser.role}
             pendingOrderToLoad={pendingJigOrder}
             onConsumedPendingOrder={() => setPendingJigOrder(null)}
             pendingBackLogoBatch={pendingBackLogoBatch}

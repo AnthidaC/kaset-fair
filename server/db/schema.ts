@@ -147,6 +147,82 @@ export function buildSchemaStatements(driver: DbDriver): string[] {
         created_at VARCHAR(40) NOT NULL,
         INDEX idx_credit_ledger_at (created_at)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS machine_profiles (
+        id VARCHAR(64) PRIMARY KEY,
+        name VARCHAR(160) NOT NULL,
+        brand VARCHAR(120) NOT NULL,
+        machine_type VARCHAR(32) NOT NULL,
+        bed_width_mm DOUBLE NOT NULL,
+        bed_height_mm DOUBLE NOT NULL,
+        origin_corner VARCHAR(24) NOT NULL,
+        wattage_w DOUBLE NOT NULL DEFAULT 5,
+        s_max_ceiling INT NOT NULL DEFAULT 1000,
+        pointer_max_s INT NOT NULL DEFAULT 20,
+        max_feed_mm_min INT NOT NULL DEFAULT 6000,
+        requires_homing TINYINT(1) NOT NULL DEFAULT 1,
+        bridge_url VARCHAR(255) NULL,
+        watch_folder_path VARCHAR(512) NULL,
+        connection_json LONGTEXT NOT NULL,
+        is_default TINYINT(1) NOT NULL DEFAULT 0,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS material_presets (
+        id VARCHAR(64) PRIMARY KEY,
+        name VARCHAR(160) NOT NULL,
+        wood_tone_id VARCHAR(64) NULL,
+        machine_type VARCHAR(32) NOT NULL,
+        mode VARCHAR(24) NOT NULL,
+        speed_mm_min INT NOT NULL,
+        power_pct DOUBLE NOT NULL,
+        passes INT NOT NULL DEFAULT 1,
+        dpi INT NOT NULL DEFAULT 254,
+        air_assist TINYINT(1) NOT NULL DEFAULT 0,
+        line_interval_mm DOUBLE NOT NULL DEFAULT 0.1,
+        overscan_mm DOUBLE NOT NULL DEFAULT 2,
+        dither_mode VARCHAR(32) NOT NULL DEFAULT 'threshold',
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS jig_profiles (
+        id VARCHAR(64) PRIMARY KEY,
+        name VARCHAR(160) NOT NULL,
+        machine_id VARCHAR(64) NULL,
+        plate_width_mm DOUBLE NOT NULL,
+        plate_height_mm DOUBLE NOT NULL,
+        calibration_points_json LONGTEXT NOT NULL,
+        affine_matrix_json LONGTEXT NOT NULL,
+        slots_json LONGTEXT NOT NULL,
+        reference_svg LONGTEXT NULL,
+        is_default TINYINT(1) NOT NULL DEFAULT 0,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS laser_jobs (
+        id VARCHAR(64) PRIMARY KEY,
+        machine_id VARCHAR(64) NOT NULL,
+        jig_profile_id VARCHAR(64) NULL,
+        material_preset_id VARCHAR(64) NULL,
+        operator_user_id VARCHAR(64) NULL,
+        operator_username VARCHAR(80) NULL,
+        driver_type VARCHAR(32) NOT NULL,
+        status VARCHAR(32) NOT NULL,
+        slot_assignments_json LONGTEXT NOT NULL,
+        safety_check_json LONGTEXT NULL,
+        gcode_stats_json LONGTEXT NULL,
+        started_at VARCHAR(40) NULL,
+        finished_at VARCHAR(40) NULL,
+        abort_reason TEXT NULL,
+        qc_notes TEXT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL,
+        INDEX idx_laser_jobs_created (created_at),
+        INDEX idx_laser_jobs_status (status)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     ];
   }
 
@@ -295,6 +371,82 @@ export function buildSchemaStatements(driver: DbDriver): string[] {
       created_at TEXT NOT NULL
     )`,
     `CREATE INDEX IF NOT EXISTS idx_credit_ledger_at ON credit_ledger (created_at)`,
+
+    `CREATE TABLE IF NOT EXISTS machine_profiles (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      brand TEXT NOT NULL,
+      machine_type TEXT NOT NULL,
+      bed_width_mm REAL NOT NULL,
+      bed_height_mm REAL NOT NULL,
+      origin_corner TEXT NOT NULL,
+      wattage_w REAL NOT NULL DEFAULT 5,
+      s_max_ceiling INTEGER NOT NULL DEFAULT 1000,
+      pointer_max_s INTEGER NOT NULL DEFAULT 20,
+      max_feed_mm_min INTEGER NOT NULL DEFAULT 6000,
+      requires_homing INTEGER NOT NULL DEFAULT 1,
+      bridge_url TEXT,
+      watch_folder_path TEXT,
+      connection_json TEXT NOT NULL,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+
+    `CREATE TABLE IF NOT EXISTS material_presets (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      wood_tone_id TEXT,
+      machine_type TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      speed_mm_min INTEGER NOT NULL,
+      power_pct REAL NOT NULL,
+      passes INTEGER NOT NULL DEFAULT 1,
+      dpi INTEGER NOT NULL DEFAULT 254,
+      air_assist INTEGER NOT NULL DEFAULT 0,
+      line_interval_mm REAL NOT NULL DEFAULT 0.1,
+      overscan_mm REAL NOT NULL DEFAULT 2,
+      dither_mode TEXT NOT NULL DEFAULT 'threshold',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+
+    `CREATE TABLE IF NOT EXISTS jig_profiles (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      machine_id TEXT,
+      plate_width_mm REAL NOT NULL,
+      plate_height_mm REAL NOT NULL,
+      calibration_points_json TEXT NOT NULL,
+      affine_matrix_json TEXT NOT NULL,
+      slots_json TEXT NOT NULL,
+      reference_svg TEXT,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+
+    `CREATE TABLE IF NOT EXISTS laser_jobs (
+      id TEXT PRIMARY KEY,
+      machine_id TEXT NOT NULL,
+      jig_profile_id TEXT,
+      material_preset_id TEXT,
+      operator_user_id TEXT,
+      operator_username TEXT,
+      driver_type TEXT NOT NULL,
+      status TEXT NOT NULL,
+      slot_assignments_json TEXT NOT NULL,
+      safety_check_json TEXT,
+      gcode_stats_json TEXT,
+      started_at TEXT,
+      finished_at TEXT,
+      abort_reason TEXT,
+      qc_notes TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_laser_jobs_created ON laser_jobs (created_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_laser_jobs_status ON laser_jobs (status)`,
   ];
 }
 

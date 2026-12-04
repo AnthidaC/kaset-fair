@@ -26,8 +26,10 @@ import type {
   OrderItem,
   PendingBackLogoJigBatch,
   PublicSettings,
+  UserRole,
   WoodShapeId,
 } from '../types';
+import { LaserStudioV2 } from './LaserStudioV2';
 import {
   buildWoodConfigFromBlank,
   getDefaultBackLogoLayoutForBlank,
@@ -108,6 +110,7 @@ interface LocalCustomFileItem {
 interface JigLaserPageProps {
   orders: OrderItem[];
   settings: PublicSettings | null;
+  userRole?: UserRole;
   pendingOrderToLoad: {
     order: OrderItem;
     designId?: string;
@@ -179,6 +182,7 @@ export function pickBestSlotForShape(shapeLabel: string, slots: JigSlotSummary[]
 export function JigLaserPage({
   orders,
   settings,
+  userRole,
   pendingOrderToLoad,
   onConsumedPendingOrder,
   pendingBackLogoBatch,
@@ -186,6 +190,7 @@ export function JigLaserPage({
   onOpenBackLogoStudio,
   onShowToast,
 }: JigLaserPageProps) {
+  const [studioMode, setStudioMode] = useState<'v2' | 'classic'>('v2');
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const localFileInputRef = useRef<HTMLInputElement | null>(null);
   const [jigReady, setJigReady] = useState(false);
@@ -352,6 +357,7 @@ export function JigLaserPage({
   // Handle incoming Back-Logo batch from BackLogoPage
   useEffect(() => {
     if (!pendingBackLogoBatch || !jigReady) return;
+    setStudioMode('classic');
     const batch = pendingBackLogoBatch;
     onConsumedPendingBackLogoBatch();
     (async () => {
@@ -712,8 +718,41 @@ export function JigLaserPage({
   }, [orders, onlyPending, searchQuery]);
 
   return (
-    <div className="flex flex-1 overflow-hidden bg-stone-900">
-      {/* Left Admin Order & Drive Picker Sidebar */}
+    <div className="flex flex-1 flex-col overflow-hidden bg-stone-900">
+      <div className="flex items-center justify-between border-b border-stone-700 bg-stone-950 px-4 py-1.5 text-xs text-stone-200">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setStudioMode('v2')}
+            className={`rounded-lg px-3 py-1 font-bold transition ${
+              studioMode === 'v2' ? 'bg-amber-600 text-white shadow-xs' : 'bg-stone-800 text-stone-300 hover:bg-stone-700'
+            }`}
+          >
+            Laser Studio v2 (Dynamic Jig &amp; Safety)
+          </button>
+          <button
+            type="button"
+            onClick={() => setStudioMode('classic')}
+            className={`rounded-lg px-3 py-1 font-bold transition ${
+              studioMode === 'classic' ? 'bg-amber-600 text-white shadow-xs' : 'bg-stone-800 text-stone-300 hover:bg-stone-700'
+            }`}
+          >
+            Classic Jig Tool (Legacy Web Serial)
+          </button>
+        </div>
+        <span className="hidden text-[11px] text-stone-400 md:inline">
+          {studioMode === 'v2'
+            ? 'โหมดใหม่: Auto-Nesting, Pre-Flight Safety Interlocks, LightBurn .lbrn2 & Virtual GRBL Simulator'
+            : 'โหมด Classic เดิม (public/jig-tool.html)'}
+        </span>
+      </div>
+
+      {studioMode === 'v2' && (
+        <LaserStudioV2 orders={orders} settings={settings} userRole={userRole} onShowToast={onShowToast} />
+      )}
+
+      <div className={studioMode === 'classic' ? 'flex flex-1 overflow-hidden bg-stone-900' : 'hidden'}>
+        {/* Left Admin Order & Drive Picker Sidebar */}
       {sidebarOpen ? (
         <aside className="flex w-86 shrink-0 flex-col border-r border-stone-200 bg-white">
           <div className="border-b border-stone-200 bg-amber-50/70 px-3.5 py-2.5">
@@ -1446,6 +1485,7 @@ export function JigLaserPage({
           allow="serial"
           className="h-full w-full border-0"
         />
+      </div>
       </div>
     </div>
   );

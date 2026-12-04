@@ -10,8 +10,9 @@
 - [x] **Phase 2: Dual Database (`SQLite` ↔ `MySQL/XAMPP`), Concurrency & Real-time SSE** *(เสร็จแล้ว — Commit `4db082d`)*
 - [x] **Phase 3: Flexible Product Catalog, Storage Adapter, Packages & White-Label Engine** *(เสร็จแล้ว — Commit `b4cf0c5`)*
 - [x] **Phase 4: Commercial POS, Slip Verification, Packaging & Licensing** *(เสร็จแล้ว — Commit `ebba640`)*
-- [x] **Phase 5: QA, Automated Load/Concurrency Testing, Backup & PDPA** *(เสร็จแล้ว)*
-- [ ] **Phase 6: Laser Execution Engine, Dynamic Jig & Safety Interlocks** *(พัฒนาหลังสุด)*
+- [x] **Phase 5: QA, Automated Load/Concurrency Testing, Backup & PDPA** *(เสร็จแล้ว — Commit `ce62b0d`)*
+- [x] **Phase 6.1: Laser Core Engine, Dynamic Jig, Auto-Nesting, Hard Safety Pre-Flight, LightBurn `.lbrn2` & Virtual Simulator** *(เสร็จแล้ว)*
+- [ ] **Phase 6.2: Local Laser Bridge Agent (`serialport`/TCP/WS), Live Execution Console & Closed-Loop Production QC** *(รอบถัดไป)*
 
 ---
 
@@ -122,21 +123,26 @@
 
 ---
 
-### Phase 6: Laser Execution Engine, Dynamic Jig & Safety Interlocks *(พัฒนาหลังสุด)*
+### Phase 6: Laser Execution Engine, Dynamic Jig & Safety Interlocks *(แบ่งเป็น 2 รอบย่อยเพื่อความชัวร์ด้านความปลอดภัย)*
 *เป้าหมาย: แยกส่วนควบคุมเครื่องเลเซอร์ให้เป็นโมดูลมาตรฐาน ใช้ได้กับเครื่องเลเซอร์หลายยี่ห้อและจิ๊กหลายแบบ พร้อมระบบนิรภัยป้องกันไฟไหม้และอุบัติเหตุทางกายภาพ*
 
-1. **Dynamic Jig Designer & Auto-Nesting**:
-   - ย้ายจาก `public/jig-tool.html` ที่ผูกกับจิ๊กตายตัว ไปเป็นระบบจัดการ **Jig Profile** ใน Database (นำเข้าผัง SVG/DXF, ตั้งจุด Calibration 2–4 จุด, จัดวางช่องไม่จำกัด)
-   - ระบบ **Auto-Nesting** ดึงคิว `pending` มาจับลงช่องจิ๊กที่ตรงรูปทรงพร้อมแสดงเลขคิวบนหน้าจอให้ช่างวางไม้ตรงช่อง
-2. **Multi-Machine Architecture (แยก Compiler ออกจาก Driver)**:
-   - **Local Laser Bridge Agent (แนะนำสำหรับ GRBL / Diode):** โปรแกรมตัวกลางที่รันบนเครื่องที่เสียบสาย USB เลเซอร์โดยตรง เชื่อมกับเว็บผ่าน Local WebSocket → **ไม่หลุดเมื่อสลับแท็บเบราว์เซอร์**, รองรับหลายเครื่องพร้อมกัน
-   - **LightBurn Export & Watch Folder (สำหรับ CO2 Ruida / Fiber / xTool):** ส่งออกโปรเจกต์ `.lbrn2` พร้อม Layer/Power/Speed หรือโยนเข้า Watch Folder
-   - **Material & Machine Presets:** คลังค่า Power/Speed/DPI/Passes แยกตามวัสดุและกำลังวัตต์เครื่อง
-3. **Hardware Safety Interlocks (มาตรฐานความปลอดภัยเครื่องจักร)**:
-   - **Physical Presence Gate:** ห้ามกดยิงเลเซอร์ระยะไกลถ้าไม่ได้ยืนยันที่เครื่องหน้างาน/Local Bridge
-   - **Pre-Flight Checks:** ตรวจ Soft Limits (ห้ามพิกัดหลุดขอบเตียงเครื่อง), จำกัดเพดาน `S-Max`, บังคับ Dynamic Mode (`M4`), และบังคับผ่าน Framing Preview ก่อนยิงจริง
-   - **Real-time State Machine & Emergency Stop:** ปุ่มหยุดฉุกเฉิน (`!`, `M5`, `0x18`) เข้าถึงได้ตลอดเวลา + ตัดการสตรีมทันทีเมื่อพบ Alarm หรือ Heartbeat ขาดหาย
-   - **Closed-Loop Status:** ยิงเสร็จให้ช่างยืนยันคุณภาพ (ผ่าน / ยิงซ้ำ) แล้วอัปเดตสถานะออเดอร์จาก `lasering` → `nfc` / `done` อัตโนมัติ
+#### รอบที่ 6.1 (✅ เสร็จแล้ว): Core Engine, Dynamic Jig, Auto-Nesting, Hard Safety Pre-Flight, LightBurn `.lbrn2` & Virtual GRBL Simulator
+1. **ฐานข้อมูลโปรไฟล์และงานยิง (`machine_profiles`, `material_presets`, `jig_profiles`, `laser_jobs`)**:
+   - เพิ่ม 4 ตารางใน SQLite & MySQL (`server/db/schema.ts`, `server/backupService.ts`) พร้อม Auto-seed ค่าเริ่มต้น (`server/laser/laserProfileService.ts`).
+2. **Dynamic Jig Designer & Affine Calibration (`server/laser/calibration.ts`, `src/components/LaserStudioV2.tsx`)**:
+   - ออกแบบช่องจิ๊กใน DB, นำเข้าผังจาก SVG (`<rect>`/`<circle>`/`<ellipse>`), และคำนวณ 2–4 Point Calibration Matrix.
+3. **Auto-Nesting Engine (`server/laser/nestingService.ts`)**:
+   - จับคู่คิว `pending` ลงช่องจิ๊กตามรูปทรงและขนาด (พร้อมหมุน 90° อัตโนมัติ) และแสดงเลขคิวบนผังจิ๊ก SVG.
+4. **Hard Safety Pre-Flight Analyzer & Compiler (`server/laser/safetyValidator.ts`, `server/laser/gcodeCompiler.ts`)**:
+   - บล็อกเฟิร์มแวร์ที่ปิด Laser Mode (`$32=0`), พิกัดเกินเตียง, กำลังไฟเกิน `sMaxCeiling`/`$30`, `M3` กำลังสูงอยู่กับที่, `G20`, และ `$RST`; บังคับ `M4` Dynamic Mode.
+5. **LightBurn `.lbrn2` & Watch Folder Exporter (`server/laser/lbrn2Exporter.ts`)**:
+   - สร้างโปรเจกต์ XML `.lbrn2` พร้อม `<CutSetting>` ความเร็ว/กำลัง/DPI/Air Assist และรองรับส่งเข้า Watch Folder สำหรับ CO2 Ruida / Fiber / xTool.
+6. **Virtual GRBL Simulator (`server/laser/drivers/virtualGrblDriver.ts`) & Safety Tests**:
+   - บังคับ Flow `Connect $$` → `Home ($H)` → `Frame Preview` → เช็กลิสต์นิรภัย 4 ข้อ → `ARM & START`, รองรับ E-STOP (`!`, `M5 S0`, `0x18`) และจำลอง Fault (`Door:0`, `ALARM:1`) โดยเก็บ `public/jig-tool.html` ไว้ในปุ่มสลับโหมด Classic.
+
+#### รอบที่ 6.2 (⏳ รอบถัดไป): Local Laser Bridge Agent, Live Execution Console & Closed-Loop QC
+1. **Local Laser Bridge Agent (`bridge/`)**: ตัวกลางฝั่งเครื่องต่อ USB/TCP/WebSocket (`serialport`, `net`, `ws`) รันบน `127.0.0.1:3880` พร้อม Physical Pairing Token และ Watchdog ไม่หลุดเมื่อสลับแท็บเบราว์เซอร์.
+2. **Live Execution Console & Closed-Loop QC**: อัปเดตสถานะ `pending` → `lasering` อัตโนมัติ พร้อม Modal ตรวจคุณภาพหลังยิง (`qc_passed` → `nfc`/`done` + LINE Notify / `qc_rework` ยิงซ่อมเฉพาะช่องที่เสีย).
 
 ---
 
