@@ -4,10 +4,12 @@ import {
   ImagePlus,
   Loader2,
   PenTool,
+  RefreshCw,
   RotateCcw,
   Shapes,
   Smile,
   Sparkles,
+  Trash2,
   Type,
   Upload,
   Wand2,
@@ -15,7 +17,7 @@ import {
 import { FONT_OPTIONS } from '../data/fonts';
 import { LASER_STICKERS, type LaserSticker } from '../data/stickers';
 import { WOOD_PRESETS } from '../data/woodPresets';
-import type { ImageProcessMode, StylePresetInfo, WoodConfig } from '../types';
+import type { ImageLayer, ImageProcessMode, StylePresetInfo, WoodConfig } from '../types';
 import { fileToDataUrl } from '../utils/imageProcessing';
 
 export type LeftTab = 'image' | 'signature' | 'text' | 'wood';
@@ -24,13 +26,17 @@ interface LeftPanelProps {
   activeTab: LeftTab;
   onChangeTab: (tab: LeftTab) => void;
   // Image & AI
-  sourcePreviewUrl: string | null;
+  artworkLayers: ImageLayer[];
+  activeArtworkLayerId: string | null;
   styles: StylePresetInfo[];
   aiLoadingStyle: string | null;
   aiError: string | null;
   generatedStyleCache: Record<string, { dataUrl: string; modelUsed?: string }>;
   activeAiStyleKey: string | null;
-  onUploadSourcePhoto: (dataUrl: string) => void;
+  onAddArtworkPhotos: (dataUrls: string[]) => void;
+  onReplaceArtworkPhoto: (layerId: string, dataUrl: string) => void;
+  onSelectArtworkLayer: (layerId: string) => void;
+  onDeleteArtworkLayer: (layerId: string) => void;
   onUseSamplePhoto: () => void;
   onRunAiConvert: (styleId: string, extraHint: string, forceRegenerate?: boolean) => void;
   onApplyOfflineMode: (mode: ImageProcessMode) => void;
@@ -49,13 +55,17 @@ interface LeftPanelProps {
 export function LeftPanel({
   activeTab,
   onChangeTab,
-  sourcePreviewUrl,
+  artworkLayers,
+  activeArtworkLayerId,
   styles,
   aiLoadingStyle,
   aiError,
   generatedStyleCache,
   activeAiStyleKey,
-  onUploadSourcePhoto,
+  onAddArtworkPhotos,
+  onReplaceArtworkPhoto,
+  onSelectArtworkLayer,
+  onDeleteArtworkLayer,
   onUseSamplePhoto,
   onRunAiConvert,
   onApplyOfflineMode,
@@ -68,12 +78,19 @@ export function LeftPanel({
   onUpdateWood,
 }: LeftPanelProps) {
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const replacePhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceTargetIdRef = useRef<string | null>(null);
   const sigInputRef = useRef<HTMLInputElement | null>(null);
 
   const [extraHint, setExtraHint] = useState('');
   const [textInput, setTextInput] = useState('Mom');
   const [selectedFont, setSelectedFont] = useState('Mali');
   const [stickerCat, setStickerCat] = useState<'ทั้งหมด' | LaserSticker['category']>('ทั้งหมด');
+
+  const activeArtworkIndex = artworkLayers.findIndex((l) => l.id === activeArtworkLayerId);
+  const activeArtwork = activeArtworkIndex !== -1 ? artworkLayers[activeArtworkIndex] : null;
+  const activePreviewUrl = activeArtwork ? activeArtwork.originalPhotoDataUrl || activeArtwork.sourceDataUrl : null;
+  const hasRealArtwork = artworkLayers.some((l) => l.id !== 'demo-art');
 
   async function handleFileSelect(
     e: React.ChangeEvent<HTMLInputElement>,
@@ -86,6 +103,14 @@ export function LeftPanel({
     e.target.value = '';
   }
 
+  async function handleMultiPhotoSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []).filter((f) => f.type.startsWith('image/'));
+    e.target.value = '';
+    if (files.length === 0) return;
+    const dataUrls = await Promise.all(files.map((f) => fileToDataUrl(f)));
+    onAddArtworkPhotos(dataUrls);
+  }
+
   async function handleDrop(e: React.DragEvent, cb: (dataUrl: string) => void) {
     e.preventDefault();
     const file = e.dataTransfer.files?.[0];
@@ -93,6 +118,14 @@ export function LeftPanel({
       const dataUrl = await fileToDataUrl(file);
       cb(dataUrl);
     }
+  }
+
+  async function handleMultiDrop(e: React.DragEvent) {
+    e.preventDefault();
+    const files = Array.from(e.dataTransfer.files ?? []).filter((f) => f.type.startsWith('image/'));
+    if (files.length === 0) return;
+    const dataUrls = await Promise.all(files.map((f) => fileToDataUrl(f)));
+    onAddArtworkPhotos(dataUrls);
   }
 
   const tabs: Array<{ id: LeftTab; label: string; icon: React.ReactNode }> = [
@@ -149,7 +182,7 @@ export function LeftPanel({
 
               <div
                 onDragOver={(e) => e.preventDefault()}
-                onDrop={(e) => handleDrop(e, onUploadSourcePhoto)}
+                onDrop={handleMultiDrop}
                 onClick={() => photoInputRef.current?.click()}
                 className="group flex cursor-pointer items-center gap-3 rounded-xl border-2 border-dashed border-stone-300 bg-stone-50 p-3 transition hover:border-amber-500 hover:bg-amber-50/40"
               >
@@ -157,12 +190,26 @@ export function LeftPanel({
                   ref={photoInputRef}
                   type="file"
                   accept="image/*"
+                  multiple
                   className="hidden"
-                  onChange={(e) => handleFileSelect(e, onUploadSourcePhoto)}
+                  onChange={handleMultiPhotoSelect}
                 />
-                {sourcePreviewUrl ? (
+                <input
+                  ref={replacePhotoInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) =>
+                    handleFileSelect(e, (dataUrl) => {
+                      const targetId = replaceTargetIdRef.current;
+                      replaceTargetIdRef.current = null;
+                      if (targetId) onReplaceArtworkPhoto(targetId, dataUrl);
+                    })
+                  }
+                />
+                {activePreviewUrl ? (
                   <img
-                    src={sourcePreviewUrl}
+                    src={activePreviewUrl}
                     alt="ต้นฉบับ"
                     className="h-14 w-14 shrink-0 rounded-lg border border-stone-200 bg-white object-cover"
                   />
@@ -173,22 +220,97 @@ export function LeftPanel({
                 )}
                 <div className="min-w-0 flex-1">
                   <p className="text-xs font-semibold text-stone-800">
-                    {sourcePreviewUrl ? 'เปลี่ยนรูปต้นฉบับ' : 'คลิกอัปโหลด / ลากรูปมาวาง'}
+                    {hasRealArtwork
+                      ? '+ เพิ่มรูปลงแผ่นไม้ (เลือกหลายรูปได้)'
+                      : 'คลิกอัปโหลด / ลากรูปมาวาง (เลือกได้หลายรูป)'}
                   </p>
                   <p className="mt-0.5 text-[11px] text-stone-500">
                     หรือกด <kbd className="rounded bg-stone-200 px-1 py-0.5 font-mono text-[10px]">Ctrl+V</kbd>{' '}
-                    วางรูปจาก LINE ได้ทันที
+                    วางรูปเพิ่มจาก LINE ได้ทันที
                   </p>
                 </div>
               </div>
+
+              {artworkLayers.length > 0 && (
+                <div className="mt-2.5 rounded-xl border border-stone-200 bg-stone-50/70 p-2">
+                  <div className="mb-1.5 flex items-center justify-between px-0.5">
+                    <span className="text-[11px] font-bold text-stone-700">
+                      รูปบนแผ่นไม้ ({artworkLayers.length} รูป)
+                    </span>
+                    <span className="text-[10px] text-stone-500">แตะเลือกรูปที่จะแต่ง AI / ปรับเส้น</span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {artworkLayers.map((layer, idx) => {
+                      const isSel = layer.id === activeArtworkLayerId;
+                      const thumbUrl = layer.originalPhotoDataUrl || layer.sourceDataUrl;
+                      return (
+                        <div
+                          key={layer.id}
+                          onClick={() => onSelectArtworkLayer(layer.id)}
+                          className={`flex cursor-pointer items-center gap-2 rounded-lg border p-1.5 transition ${
+                            isSel
+                              ? 'border-amber-500 bg-amber-50/90 ring-1 ring-amber-300'
+                              : 'border-stone-200 bg-white hover:bg-stone-50'
+                          }`}
+                        >
+                          <img
+                            src={thumbUrl}
+                            alt={layer.name}
+                            className="h-9 w-9 shrink-0 rounded-md border border-stone-200 bg-white object-cover"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1">
+                              <span className="rounded bg-stone-200/80 px-1 py-0.2 text-[9px] font-bold text-stone-700">
+                                #{idx + 1}
+                              </span>
+                              <span className="truncate text-[11px] font-semibold text-stone-800">
+                                {layer.name}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                replaceTargetIdRef.current = layer.id;
+                                replacePhotoInputRef.current?.click();
+                              }}
+                              title="เปลี่ยนรูปนี้"
+                              className="inline-flex items-center gap-0.5 rounded-md border border-stone-200 bg-white px-1.5 py-1 text-[10px] font-semibold text-stone-600 hover:border-amber-500 hover:text-amber-800"
+                            >
+                              <RefreshCw className="h-2.5 w-2.5" />
+                              เปลี่ยน
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteArtworkLayer(layer.id)}
+                              title="ลบรูปนี้"
+                              className="rounded-md p-1 text-stone-400 hover:bg-rose-50 hover:text-rose-600"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* 3 Locked AI Styles */}
             <div>
-              <h2 className="mb-1.5 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-stone-700">
-                <Sparkles className="h-3.5 w-3.5 text-amber-600" />
-                2. กดเลือกสไตล์การ์ตูน (ล็อกสไตล์อัตโนมัติ)
-              </h2>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <h2 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-stone-700">
+                  <Sparkles className="h-3.5 w-3.5 text-amber-600" />
+                  2. กดเลือกสไตล์การ์ตูน (ล็อกสไตล์อัตโนมัติ)
+                </h2>
+                {artworkLayers.length > 1 && activeArtworkIndex !== -1 && (
+                  <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                    กำลังแต่ง: รูปที่ {activeArtworkIndex + 1}
+                  </span>
+                )}
+              </div>
 
               <input
                 type="text"

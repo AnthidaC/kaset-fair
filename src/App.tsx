@@ -151,17 +151,16 @@ function AdminStudioApp() {
   const [viewMode, setViewMode] = useState<ViewMode>('wood');
   const [activeTab, setActiveTab] = useState<LeftTab>('image');
 
-  const [sourcePhotoUrl, setSourcePhotoUrl] = useState<string | null>(null);
   const [styles, setStyles] = useState<StylePresetInfo[]>(FALLBACK_STYLES);
   const [settings, setSettings] = useState<PublicSettings | null>(null);
   const [lanUrls, setLanUrls] = useState<string[]>([]);
 
   const [aiLoadingStyle, setAiLoadingStyle] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
-  const [generatedStyleCache, setGeneratedStyleCache] = useState<
-    Record<string, { dataUrl: string; modelUsed?: string }>
+  const [generatedStyleCacheByLayer, setGeneratedStyleCacheByLayer] = useState<
+    Record<string, Record<string, { dataUrl: string; modelUsed?: string }>>
   >({});
-  const [activeAiStyleKey, setActiveAiStyleKey] = useState<string | null>(null);
+  const [activeAiStyleKeyByLayer, setActiveAiStyleKeyByLayer] = useState<Record<string, string | null>>({});
 
   const [exportName, setExportName] = useState('Mom-keychain');
   const [includeCutOutline, setIncludeCutOutline] = useState(true);
@@ -200,6 +199,19 @@ function AdminStudioApp() {
   const [savingOrderDesign, setSavingOrderDesign] = useState(false);
 
   const activeOrder = activeOrderId ? orders.find((o) => o.id === activeOrderId) ?? null : null;
+
+  const artworkLayers = layers.filter((l): l is ImageLayer => l.type === 'image' && l.kind === 'artwork');
+  const selectedLayer = layers.find((l) => l.id === selectedLayerId) ?? null;
+  const activeArtworkLayer: ImageLayer | null =
+    selectedLayer?.type === 'image' && selectedLayer.kind === 'artwork'
+      ? selectedLayer
+      : (artworkLayers[artworkLayers.length - 1] ?? null);
+  const activeGeneratedStyleCache = activeArtworkLayer
+    ? (generatedStyleCacheByLayer[activeArtworkLayer.id] ?? {})
+    : {};
+  const activeAiStyleKey = activeArtworkLayer
+    ? (activeAiStyleKeyByLayer[activeArtworkLayer.id] ?? null)
+    : null;
 
   const [toast, setToast] = useState<string | null>(null);
   const [renderTick, setRenderTick] = useState(0);
@@ -307,77 +319,191 @@ function AdminStudioApp() {
   }, [refreshOrders]);
 
   const addOrReplaceProcessedImageLayer = useCallback(
-    async (
-      rawUrl: string,
-      kind: 'artwork' | 'signature',
-      mode: ImageProcessMode,
-      label: string,
-      replaceArtworkLayer: boolean,
-    ) => {
+    async (options: {
+      rawUrl: string;
+      kind: 'artwork' | 'signature';
+      mode: ImageProcessMode;
+      label: string;
+      targetLayerId?: string;
+      replaceDemoIfOnlyArtwork?: boolean;
+      originalPhotoDataUrl?: string;
+      preserveBox?: boolean;
+    }): Promise<string> => {
+      const {
+        rawUrl,
+        kind,
+        mode,
+        label,
+        targetLayerId,
+        replaceDemoIfOnlyArtwork = false,
+        originalPhotoDataUrl,
+        preserveBox = false,
+      } = options;
       const opts = defaultProcessOptions(mode);
       const processed = await processImageForLaser(rawUrl, opts);
       const aspect = processed.width / Math.max(1, processed.height);
 
-      const maxW = kind === 'signature' ? wood.widthMm * 0.72 : wood.widthMm * 0.68;
-      const maxH = kind === 'signature' ? wood.heightMm * 0.28 : wood.heightMm * 0.48;
-      let widthMm = maxW;
-      let heightMm = widthMm / aspect;
-      if (heightMm > maxH) {
-        heightMm = maxH;
-        widthMm = heightMm * aspect;
-      }
+      const defaultY = kind === 'signature' ? wood.heightMm * 0.73 : wood.heightMm * 0.42;
+      let resolvedId = uid(kind);
 
-      const defaultY =
-        kind === 'signature'
-          ? wood.heightMm * 0.73
-          : wood.showHole
-            ? wood.heightMm * 0.42
-            : wood.heightMm * 0.42;
+      const fitBox = (maxW: number, maxH: number) => {
+        let w = maxW;
+        let h = w / aspect;
+        if (h > maxH) {
+          h = maxH;
+          w = h * aspect;
+        }
+        return {
+          widthMm: Number(w.toFixed(2)),
+          heightMm: Number(h.toFixed(2)),
+        };
+      };
 
       setLayers((prev) => {
-        const existingIdx = replaceArtworkLayer
-          ? prev.findIndex((l) => l.type === 'image' && l.kind === 'artwork')
-          : -1;
-
-        if (existingIdx !== -1) {
-          const existing = prev[existingIdx] as ImageLayer;
-          const updated: ImageLayer = {
-            ...existing,
-            name: label,
-            sourceDataUrl: rawUrl,
-            processedBwDataUrl: processed.bwDataUrl,
-            processedAlphaDataUrl: processed.alphaDataUrl,
-            widthMm: Number(widthMm.toFixed(2)),
-            heightMm: Number(heightMm.toFixed(2)),
-            processOptions: opts,
-          };
-          const next = [...prev];
-          next[existingIdx] = updated;
-          setSelectedLayerId(updated.id);
-          return next;
+        // Case A: update a specific layer in-place
+        if (targetLayerId) {
+          const idx = prev.findIndex((l) => l.id === targetLayerId);
+          if (idx !== -1 && prev[idx].type === 'image') {
+            const existing = prev[idx] as ImageLayer;
+            const maxW = kind === 'signature' ? wood.widthMm * 0.72 : wood.widthMm * 0.85;
+            const maxH = kind === 'signature' ? wood.heightMm * 0.35 : wood.heightMm * 0.85;
+            const span = preserveBox
+              ? Math.max(existing.widthMm, existing.heightMm, 6)
+              : Math.max(maxW, maxH);
+            const size = preserveBox
+              ? fitBox(Math.min(span, maxW), Math.min(span, maxH))
+              : fitBox(
+                  kind === 'signature' ? wood.widthMm * 0.72 : wood.widthMm * 0.68,
+                  kind === 'signature' ? wood.heightMm * 0.28 : wood.heightMm * 0.48,
+                );
+            const updated: ImageLayer = {
+              ...existing,
+              name: label,
+              sourceDataUrl: rawUrl,
+              originalPhotoDataUrl: originalPhotoDataUrl ?? existing.originalPhotoDataUrl ?? existing.sourceDataUrl,
+              processedBwDataUrl: processed.bwDataUrl,
+              processedAlphaDataUrl: processed.alphaDataUrl,
+              widthMm: size.widthMm,
+              heightMm: size.heightMm,
+              processOptions: opts,
+            };
+            resolvedId = existing.id;
+            const next = [...prev];
+            next[idx] = updated;
+            return next;
+          }
         }
 
+        // Case B: adding artwork
+        if (kind === 'artwork') {
+          const demoIdx = replaceDemoIfOnlyArtwork ? prev.findIndex((l) => l.id === 'demo-art') : -1;
+          const nonDemoArtworks = prev.filter(
+            (l) => l.type === 'image' && l.kind === 'artwork' && l.id !== 'demo-art',
+          );
+
+          if (demoIdx !== -1 && nonDemoArtworks.length === 0) {
+            const size = fitBox(wood.widthMm * 0.68, wood.heightMm * 0.48);
+            const newId = uid('artwork');
+            resolvedId = newId;
+            const replacement: ImageLayer = {
+              id: newId,
+              type: 'image',
+              kind: 'artwork',
+              name: label,
+              visible: true,
+              xMm: Number((wood.widthMm / 2).toFixed(2)),
+              yMm: Number(defaultY.toFixed(2)),
+              widthMm: size.widthMm,
+              heightMm: size.heightMm,
+              rotationDeg: 0,
+              sourceDataUrl: rawUrl,
+              originalPhotoDataUrl: originalPhotoDataUrl ?? rawUrl,
+              processedBwDataUrl: processed.bwDataUrl,
+              processedAlphaDataUrl: processed.alphaDataUrl,
+              processOptions: opts,
+            };
+            const next = [...prev];
+            next[demoIdx] = replacement;
+            return next;
+          }
+
+          const isFirst = nonDemoArtworks.length === 0;
+          const size = isFirst
+            ? fitBox(wood.widthMm * 0.68, wood.heightMm * 0.48)
+            : fitBox(wood.widthMm * 0.48, wood.heightMm * 0.36);
+
+          let xMm = wood.widthMm / 2;
+          let yMm = defaultY;
+          if (!isFirst) {
+            const stepX = Math.min(wood.widthMm * 0.16, 6);
+            const stepY = Math.min(wood.heightMm * 0.12, 6);
+            const offsets: Array<[number, number]> = [
+              [stepX, stepY],
+              [-stepX, stepY],
+              [stepX, -stepY],
+              [-stepX, -stepY],
+            ];
+            const [ox, oy] = offsets[(nonDemoArtworks.length - 1) % offsets.length];
+            const padX = Math.min(wood.widthMm / 2, size.widthMm / 2 + 1.5);
+            const padY = Math.min(wood.heightMm / 2, size.heightMm / 2 + 1.5);
+            xMm = Math.max(padX, Math.min(wood.widthMm - padX, wood.widthMm / 2 + ox));
+            yMm = Math.max(padY, Math.min(wood.heightMm - padY, defaultY + oy));
+          }
+
+          const genericLabels = new Set(['รูปต้นฉบับ (พรีวิวเส้น)', 'รูปภาพที่วาง (ออฟไลน์)']);
+          const finalLabel =
+            !isFirst && genericLabels.has(label) ? `รูปที่ ${nonDemoArtworks.length + 1}` : label;
+
+          const newId = uid('artwork');
+          resolvedId = newId;
+          const newLayer: ImageLayer = {
+            id: newId,
+            type: 'image',
+            kind: 'artwork',
+            name: finalLabel,
+            visible: true,
+            xMm: Number(xMm.toFixed(2)),
+            yMm: Number(yMm.toFixed(2)),
+            widthMm: size.widthMm,
+            heightMm: size.heightMm,
+            rotationDeg: 0,
+            sourceDataUrl: rawUrl,
+            originalPhotoDataUrl: originalPhotoDataUrl ?? rawUrl,
+            processedBwDataUrl: processed.bwDataUrl,
+            processedAlphaDataUrl: processed.alphaDataUrl,
+            processOptions: opts,
+          };
+          return [...prev, newLayer];
+        }
+
+        // Case C: signature append
+        const size = fitBox(wood.widthMm * 0.72, wood.heightMm * 0.28);
+        const newId = uid('signature');
+        resolvedId = newId;
         const newLayer: ImageLayer = {
-          id: uid(kind),
+          id: newId,
           type: 'image',
-          kind,
+          kind: 'signature',
           name: label,
           visible: true,
-          xMm: wood.widthMm / 2,
+          xMm: Number((wood.widthMm / 2).toFixed(2)),
           yMm: Number(defaultY.toFixed(2)),
-          widthMm: Number(widthMm.toFixed(2)),
-          heightMm: Number(heightMm.toFixed(2)),
+          widthMm: size.widthMm,
+          heightMm: size.heightMm,
           rotationDeg: 0,
           sourceDataUrl: rawUrl,
+          originalPhotoDataUrl: originalPhotoDataUrl ?? rawUrl,
           processedBwDataUrl: processed.bwDataUrl,
           processedAlphaDataUrl: processed.alphaDataUrl,
           processOptions: opts,
         };
-        setSelectedLayerId(newLayer.id);
         return [...prev, newLayer];
       });
+
+      setSelectedLayerId(resolvedId);
+      return resolvedId;
     },
-    [wood.widthMm, wood.heightMm, wood.showHole],
+    [wood.widthMm, wood.heightMm],
   );
 
   // Initialize workspace with sample Mom keychain design on first boot
@@ -386,7 +512,6 @@ function AdminStudioApp() {
     async function seedDemo() {
       const sampleImg = createSamplePortraitDataUrl();
       if (!active) return;
-      setSourcePhotoUrl(sampleImg);
       const processed = await processImageForLaser(sampleImg, defaultProcessOptions('threshold'));
       if (!active) return;
 
@@ -402,6 +527,7 @@ function AdminStudioApp() {
         heightMm: 20,
         rotationDeg: 0,
         sourceDataUrl: sampleImg,
+        originalPhotoDataUrl: sampleImg,
         processedBwDataUrl: processed.bwDataUrl,
         processedAlphaDataUrl: processed.alphaDataUrl,
         processOptions: defaultProcessOptions('threshold'),
@@ -434,75 +560,133 @@ function AdminStudioApp() {
     };
   }, []);
 
+  const handleAddArtworkPhotos = useCallback(
+    async (dataUrls: string[], sourceLabel = 'รูปต้นฉบับ (พรีวิวเส้น)') => {
+      if (dataUrls.length === 0) return;
+      setAiError(null);
+      for (const rawUrl of dataUrls) {
+        const resized = await resizeImageForUpload(rawUrl, 1024);
+        await addOrReplaceProcessedImageLayer({
+          rawUrl: resized,
+          kind: 'artwork',
+          mode: 'sketch',
+          label: sourceLabel,
+          replaceDemoIfOnlyArtwork: true,
+          originalPhotoDataUrl: resized,
+        });
+      }
+      showToast(
+        dataUrls.length > 1
+          ? `เพิ่มรูปภาพ ${dataUrls.length} รูปลงแผ่นไม้แล้ว — แตะเลือกรูปเพื่อแปลงการ์ตูน AI แยกแต่ละรูปได้เลย`
+          : 'เพิ่มรูปภาพแล้ว — กดเลือกสไตล์การ์ตูน AI หรือเพิ่มรูปอีกใบได้ทันที',
+      );
+    },
+    [addOrReplaceProcessedImageLayer, showToast],
+  );
+
+  const handleReplaceArtworkPhoto = useCallback(
+    async (layerId: string, dataUrl: string) => {
+      const resized = await resizeImageForUpload(dataUrl, 1024);
+      setAiError(null);
+      setGeneratedStyleCacheByLayer((prev) => {
+        if (!(layerId in prev)) return prev;
+        const next = { ...prev };
+        delete next[layerId];
+        return next;
+      });
+      setActiveAiStyleKeyByLayer((prev) => {
+        if (!(layerId in prev)) return prev;
+        const next = { ...prev };
+        delete next[layerId];
+        return next;
+      });
+      await addOrReplaceProcessedImageLayer({
+        rawUrl: resized,
+        kind: 'artwork',
+        mode: 'sketch',
+        label: 'รูปต้นฉบับ (พรีวิวเส้น)',
+        targetLayerId: layerId,
+        originalPhotoDataUrl: resized,
+        preserveBox: true,
+      });
+      showToast('เปลี่ยนรูปภาพเรียบร้อยแล้ว');
+    },
+    [addOrReplaceProcessedImageLayer, showToast],
+  );
+
   // Global Ctrl+V image paste support
   useEffect(() => {
     async function handlePaste(e: ClipboardEvent) {
       const items = e.clipboardData?.items;
       if (!items) return;
+      const pastedDataUrls: string[] = [];
       for (const item of items) {
         if (item.type.startsWith('image/')) {
           const blob = item.getAsFile();
           if (!blob) continue;
           const dataUrl = await fileToDataUrl(blob);
-          const resized = await resizeImageForUpload(dataUrl, 1024);
-          if (activeTab === 'signature') {
-            await addOrReplaceProcessedImageLayer(resized, 'signature', 'signature', 'ลายเซ็นจากภาพถ่าย', false);
-            showToast('วางภาพลายเซ็นและตัดพื้นกระดาษให้แล้ว');
-          } else {
-            setSourcePhotoUrl(resized);
-            setGeneratedStyleCache({});
-            setActiveAiStyleKey(null);
-            setAiError(null);
-            await addOrReplaceProcessedImageLayer(resized, 'artwork', 'sketch', 'รูปภาพที่วาง (ออฟไลน์)', true);
-            showToast('วางรูปภาพแล้ว กดปุ่มสไตล์ AI ด้านซ้ายเพื่อแปลงการ์ตูนได้เลย');
-          }
-          break;
+          pastedDataUrls.push(dataUrl);
         }
+      }
+      if (pastedDataUrls.length === 0) return;
+
+      if (activeTab === 'signature') {
+        for (const rawUrl of pastedDataUrls) {
+          const resized = await resizeImageForUpload(rawUrl, 1024);
+          await addOrReplaceProcessedImageLayer({
+            rawUrl: resized,
+            kind: 'signature',
+            mode: 'signature',
+            label: 'ลายเซ็นจากภาพถ่าย',
+          });
+        }
+        showToast('วางภาพลายเซ็นและตัดพื้นกระดาษให้แล้ว');
+      } else {
+        await handleAddArtworkPhotos(pastedDataUrls, 'รูปภาพที่วาง (ออฟไลน์)');
       }
     }
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [activeTab, addOrReplaceProcessedImageLayer, showToast]);
-
-  async function handleUploadSourcePhoto(dataUrl: string) {
-    const resized = await resizeImageForUpload(dataUrl, 1024);
-    setSourcePhotoUrl(resized);
-    setGeneratedStyleCache({});
-    setActiveAiStyleKey(null);
-    setAiError(null);
-    await addOrReplaceProcessedImageLayer(resized, 'artwork', 'sketch', 'รูปต้นฉบับ (พรีวิวเส้น)', true);
-    showToast('อัปโหลดรูปภาพแล้ว — กดเลือกสไตล์การ์ตูน AI หรือโหมดออฟไลน์ได้เลย');
-  }
+  }, [activeTab, addOrReplaceProcessedImageLayer, handleAddArtworkPhotos, showToast]);
 
   async function handleUseSamplePhoto() {
     const sample = createSamplePortraitDataUrl();
-    setSourcePhotoUrl(sample);
-    setGeneratedStyleCache({});
-    setActiveAiStyleKey(null);
     setAiError(null);
-    await addOrReplaceProcessedImageLayer(sample, 'artwork', 'threshold', 'ภาพการ์ตูน (ตัวอย่าง)', true);
+    await addOrReplaceProcessedImageLayer({
+      rawUrl: sample,
+      kind: 'artwork',
+      mode: 'threshold',
+      label: 'ภาพการ์ตูน (ตัวอย่าง)',
+      replaceDemoIfOnlyArtwork: true,
+      originalPhotoDataUrl: sample,
+    });
     showToast('โหลดภาพตัวอย่างแล้ว');
   }
 
   async function handleRunAiConvert(styleId: string, extraHint: string, forceRegenerate = false) {
-    if (!sourcePhotoUrl) {
+    if (!activeArtworkLayer) {
       setAiError('กรุณาอัปโหลดรูปลูกค้าก่อนกดแปลงลายเส้น');
       return;
     }
+    const targetLayerId = activeArtworkLayer.id;
+    const originalPhoto = activeArtworkLayer.originalPhotoDataUrl || activeArtworkLayer.sourceDataUrl;
     const cacheKey = `${styleId}::${extraHint.trim()}`;
     const styleInfo = styles.find((s) => s.id === styleId);
     const layerLabel = `การ์ตูน: ${styleInfo?.name.split(' ')[0] || styleId}`;
+    const cachedForLayer = generatedStyleCacheByLayer[targetLayerId]?.[cacheKey];
 
-    if (!forceRegenerate && generatedStyleCache[cacheKey]) {
+    if (!forceRegenerate && cachedForLayer) {
       setAiError(null);
-      await addOrReplaceProcessedImageLayer(
-        generatedStyleCache[cacheKey].dataUrl,
-        'artwork',
-        'threshold',
-        layerLabel,
-        true,
-      );
-      setActiveAiStyleKey(cacheKey);
+      await addOrReplaceProcessedImageLayer({
+        rawUrl: cachedForLayer.dataUrl,
+        kind: 'artwork',
+        mode: 'threshold',
+        label: layerLabel,
+        targetLayerId,
+        originalPhotoDataUrl: originalPhoto,
+        preserveBox: true,
+      });
+      setActiveAiStyleKeyByLayer((prev) => ({ ...prev, [targetLayerId]: cacheKey }));
       showToast('สลับไปใช้ภาพที่เจนไว้แล้ว (ฟรี ไม่เสียเครดิตเพิ่ม)');
       return;
     }
@@ -514,7 +698,7 @@ function AdminStudioApp() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          imageDataUrl: sourcePhotoUrl,
+          imageDataUrl: originalPhoto,
           styleId,
           extraHint,
         }),
@@ -528,12 +712,23 @@ function AdminStudioApp() {
         throw new Error(data.error || 'แปลงรูปด้วย AI ไม่สำเร็จ');
       }
       const resultUrl = data.imageDataUrl;
-      setGeneratedStyleCache((prev) => ({
+      setGeneratedStyleCacheByLayer((prev) => ({
         ...prev,
-        [cacheKey]: { dataUrl: resultUrl, modelUsed: data.modelUsed },
+        [targetLayerId]: {
+          ...(prev[targetLayerId] ?? {}),
+          [cacheKey]: { dataUrl: resultUrl, modelUsed: data.modelUsed },
+        },
       }));
-      setActiveAiStyleKey(cacheKey);
-      await addOrReplaceProcessedImageLayer(resultUrl, 'artwork', 'threshold', layerLabel, true);
+      setActiveAiStyleKeyByLayer((prev) => ({ ...prev, [targetLayerId]: cacheKey }));
+      await addOrReplaceProcessedImageLayer({
+        rawUrl: resultUrl,
+        kind: 'artwork',
+        mode: 'threshold',
+        label: layerLabel,
+        targetLayerId,
+        originalPhotoDataUrl: originalPhoto,
+        preserveBox: true,
+      });
       showToast('แปลงภาพเป็นลายเส้นการ์ตูนสำเร็จ!');
     } catch (err) {
       setAiError(err instanceof Error ? err.message : 'เกิดข้อผิดพลาดในการเรียก AI');
@@ -543,10 +738,12 @@ function AdminStudioApp() {
   }
 
   async function handleApplyOfflineMode(mode: ImageProcessMode) {
-    if (!sourcePhotoUrl) {
+    if (!activeArtworkLayer) {
       setAiError('กรุณาอัปโหลดรูปภาพก่อน');
       return;
     }
+    const targetLayerId = activeArtworkLayer.id;
+    const originalPhoto = activeArtworkLayer.originalPhotoDataUrl || activeArtworkLayer.sourceDataUrl;
     setAiError(null);
     const labelMap: Record<ImageProcessMode, string> = {
       threshold: 'โลโก้/ลายเส้นคมชัด',
@@ -554,24 +751,48 @@ function AdminStudioApp() {
       stamp: 'ภาพตรายางขาว-ดำ',
       signature: 'ลายเซ็นตัดพื้นกระดาษ',
     };
-    await addOrReplaceProcessedImageLayer(sourcePhotoUrl, 'artwork', mode, labelMap[mode], true);
+    setActiveAiStyleKeyByLayer((prev) => ({ ...prev, [targetLayerId]: null }));
+    await addOrReplaceProcessedImageLayer({
+      rawUrl: originalPhoto,
+      kind: 'artwork',
+      mode,
+      label: labelMap[mode],
+      targetLayerId,
+      originalPhotoDataUrl: originalPhoto,
+      preserveBox: true,
+    });
     showToast(`แปลงเป็น${labelMap[mode]}แล้ว`);
   }
 
   async function handleUploadSignaturePhoto(dataUrl: string) {
     const resized = await resizeImageForUpload(dataUrl, 1200);
-    await addOrReplaceProcessedImageLayer(resized, 'signature', 'signature', 'ลายเซ็นจากภาพถ่าย', false);
+    await addOrReplaceProcessedImageLayer({
+      rawUrl: resized,
+      kind: 'signature',
+      mode: 'signature',
+      label: 'ลายเซ็นจากภาพถ่าย',
+    });
     showToast('แปลงลายเซ็นและตัดพื้นกระดาษเรียบร้อย! ปรับความเข้มได้ทางขวา');
   }
 
   async function handleUseSampleSignature() {
     const sig = createSampleSignatureDataUrl();
-    await addOrReplaceProcessedImageLayer(sig, 'signature', 'signature', 'ลายเซ็นตัวอย่าง', false);
+    await addOrReplaceProcessedImageLayer({
+      rawUrl: sig,
+      kind: 'signature',
+      mode: 'signature',
+      label: 'ลายเซ็นตัวอย่าง',
+    });
     showToast('เพิ่มลายเซ็นตัวอย่างลงแผ่นไม้แล้ว');
   }
 
   async function handleConfirmSignaturePad(dataUrl: string) {
-    await addOrReplaceProcessedImageLayer(dataUrl, 'signature', 'threshold', 'ลายเซ็นสด', false);
+    await addOrReplaceProcessedImageLayer({
+      rawUrl: dataUrl,
+      kind: 'signature',
+      mode: 'threshold',
+      label: 'ลายเซ็นสด',
+    });
     showToast('เพิ่มลายเซ็นสดลงบนพวงกุญแจแล้ว');
   }
 
@@ -680,6 +901,18 @@ function AdminStudioApp() {
   function handleDeleteLayer(id: string) {
     setLayers((prev) => prev.filter((l) => l.id !== id));
     if (selectedLayerId === id) setSelectedLayerId(null);
+    setGeneratedStyleCacheByLayer((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setActiveAiStyleKeyByLayer((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
   }
 
   function renderCompositeExportCanvas(pxPerMm: number): HTMLCanvasElement {
@@ -832,6 +1065,9 @@ function AdminStudioApp() {
     setWood(structuredClone(snap.wood));
     setLayers(structuredClone(snap.layers));
     setSelectedLayerId(snap.layers[0]?.id ?? null);
+    setGeneratedStyleCacheByLayer({});
+    setActiveAiStyleKeyByLayer({});
+    setAiError(null);
     setExportName(snap.title);
     showToast(`โหลดแบบ "${snap.title}" แล้ว`);
   }
@@ -966,15 +1202,24 @@ function AdminStudioApp() {
     const engravedText = textLayers.map((t) => t.text).join(' ').trim();
 
     const rawImages: Array<{ role: 'main' | 'secondary' | 'signature'; label?: string; dataUrl: string }> = [];
-    if (sourcePhotoUrl && sourcePhotoUrl.startsWith('data:image/')) {
-      rawImages.push({ role: 'main', label: 'main', dataUrl: sourcePhotoUrl });
-    }
+    const seenRawUrls = new Set<string>();
+    let addedFirstArtwork = false;
     for (const layer of layers) {
-      if (layer.type !== 'image' || !layer.sourceDataUrl?.startsWith('data:image/')) continue;
+      if (layer.type !== 'image') continue;
       if (layer.kind === 'signature') {
+        if (!layer.sourceDataUrl?.startsWith('data:image/') || seenRawUrls.has(layer.sourceDataUrl)) continue;
+        seenRawUrls.add(layer.sourceDataUrl);
         rawImages.push({ role: 'signature', label: layer.name || 'signature', dataUrl: layer.sourceDataUrl });
-      } else if (layer.sourceDataUrl !== sourcePhotoUrl) {
-        rawImages.push({ role: 'secondary', label: layer.name || 'secondary', dataUrl: layer.sourceDataUrl });
+      } else {
+        const orig = layer.originalPhotoDataUrl || layer.sourceDataUrl;
+        if (!orig?.startsWith('data:image/') || seenRawUrls.has(orig)) continue;
+        seenRawUrls.add(orig);
+        rawImages.push({
+          role: addedFirstArtwork ? 'secondary' : 'main',
+          label: layer.name || (addedFirstArtwork ? 'secondary' : 'main'),
+          dataUrl: orig,
+        });
+        addedFirstArtwork = true;
       }
     }
 
@@ -1004,9 +1249,8 @@ function AdminStudioApp() {
   function prepareBlankCanvasForOrder(order: OrderItem, prefillText: boolean, nextIndex: number, remainingCopies: number) {
     const nextWood = createWoodConfigFromShapeLabel(order.woodShape, settings?.blankCatalog);
     setWood(nextWood);
-    setSourcePhotoUrl(null);
-    setGeneratedStyleCache({});
-    setActiveAiStyleKey(null);
+    setGeneratedStyleCacheByLayer({});
+    setActiveAiStyleKeyByLayer({});
     setAiError(null);
 
     if (prefillText && order.engravedText.trim()) {
@@ -1111,12 +1355,8 @@ function AdminStudioApp() {
       setWood(data.design.wood);
       setLayers(data.design.layers);
       setSelectedLayerId(data.design.layers[0]?.id ?? null);
-      const firstArt = data.design.layers.find(
-        (l): l is ImageLayer => l.type === 'image' && l.kind === 'artwork',
-      );
-      setSourcePhotoUrl(firstArt?.sourceDataUrl ?? null);
-      setGeneratedStyleCache({});
-      setActiveAiStyleKey(null);
+      setGeneratedStyleCacheByLayer({});
+      setActiveAiStyleKeyByLayer({});
       setAiError(null);
 
       const firstText = data.design.layers.find((l) => l.type === 'text') as TextLayer | undefined;
@@ -1392,13 +1632,17 @@ function AdminStudioApp() {
             <LeftPanel
               activeTab={activeTab}
               onChangeTab={setActiveTab}
-              sourcePreviewUrl={sourcePhotoUrl}
+              artworkLayers={artworkLayers}
+              activeArtworkLayerId={activeArtworkLayer?.id ?? null}
               styles={styles}
               aiLoadingStyle={aiLoadingStyle}
               aiError={aiError}
-              generatedStyleCache={generatedStyleCache}
+              generatedStyleCache={activeGeneratedStyleCache}
               activeAiStyleKey={activeAiStyleKey}
-              onUploadSourcePhoto={handleUploadSourcePhoto}
+              onAddArtworkPhotos={handleAddArtworkPhotos}
+              onReplaceArtworkPhoto={handleReplaceArtworkPhoto}
+              onSelectArtworkLayer={setSelectedLayerId}
+              onDeleteArtworkLayer={handleDeleteLayer}
               onUseSamplePhoto={handleUseSamplePhoto}
               onRunAiConvert={handleRunAiConvert}
               onApplyOfflineMode={handleApplyOfflineMode}

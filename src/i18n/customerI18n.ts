@@ -327,6 +327,12 @@ export interface CustomerCopy {
     qrHint: string;
     qrReceived: string;
     uploadPhotoBtn: string;
+    addMorePhotoBtn: string;
+    photoListHeading: (count: number) => string;
+    photoSelectHint: string;
+    replacePhotoBtn: string;
+    photoIndexBadge: (index: number) => string;
+    applyingToPhoto: (index: number) => string;
     aiTitle: string;
     aiReady: string;
     aiNotConfigured: string;
@@ -655,6 +661,12 @@ export const CUSTOMER_COPY: Record<CustomerLang, CustomerCopy> = {
       qrHint: 'เปิดกล้องมือถือสแกนเพื่อส่งรูปหรือลายเซ็นเข้าจอนี้ทันที (ไม่ต้องต่อสาย)',
       qrReceived: 'รับรูปจากมือถือแล้ว!',
       uploadPhotoBtn: 'อัปโหลดรูปของคุณ (คน / สัตว์เลี้ยง / โลโก้)',
+      addMorePhotoBtn: 'เพิ่มรูปอีกใบลงแผ่นไม้ (ใส่ได้หลายรูป)',
+      photoListHeading: (count) => `รูปบนแผ่นไม้ (${count} รูป)`,
+      photoSelectHint: 'แตะเลือกรูปที่ต้องการเพื่อแปลงการ์ตูน AI หรือปรับเส้น',
+      replacePhotoBtn: 'เปลี่ยนรูป',
+      photoIndexBadge: (index) => `รูปที่ ${index}`,
+      applyingToPhoto: (index) => `กำลังแต่ง: รูปที่ ${index}`,
       aiTitle: 'แปลงภาพเป็นการ์ตูนอัตโนมัติ (AI)',
       aiReady: 'AI การ์ตูนพร้อมใช้งาน',
       aiNotConfigured: 'รอตั้งค่า AI ที่หน้า Admin',
@@ -984,6 +996,12 @@ export const CUSTOMER_COPY: Record<CustomerLang, CustomerCopy> = {
       qrHint: 'Scan with your phone camera to send photos or a live signature straight to this screen.',
       qrReceived: 'Photo received from phone!',
       uploadPhotoBtn: 'Upload Your Photo (People / Pets / Logo)',
+      addMorePhotoBtn: 'Add Another Photo (Multi-Photo)',
+      photoListHeading: (count) => `Photos on wood (${count})`,
+      photoSelectHint: 'Tap a photo to apply AI cartoon or adjust lines',
+      replacePhotoBtn: 'Replace',
+      photoIndexBadge: (index) => `Photo ${index}`,
+      applyingToPhoto: (index) => `Editing: Photo ${index}`,
       aiTitle: 'AI Cartoon Line Converter',
       aiReady: 'AI Cartoon Ready',
       aiNotConfigured: 'AI Not Configured',
@@ -1312,6 +1330,12 @@ export const CUSTOMER_COPY: Record<CustomerLang, CustomerCopy> = {
       qrHint: '用手机相机扫码，即可将照片或手写签名实时发送到本屏幕。',
       qrReceived: '已收到手机传图！',
       uploadPhotoBtn: '上传图片（人像 / 萌宠 / Logo）',
+      addMorePhotoBtn: '再添加一张图片（支持多图）',
+      photoListHeading: (count) => `木板上的图片（${count} 张）`,
+      photoSelectHint: '点击选择图片以转换 AI 卡通或微调线条',
+      replacePhotoBtn: '更换',
+      photoIndexBadge: (index) => `图片 ${index}`,
+      applyingToPhoto: (index) => `当前编辑：图片 ${index}`,
       aiTitle: 'AI 一键转卡通线稿',
       aiReady: 'AI 绘图已就绪',
       aiNotConfigured: '尚未配置 AI 密钥',

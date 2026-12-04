@@ -48,6 +48,7 @@ export interface ImageLayer extends BaseLayer {
   type: 'image';
   kind: 'artwork' | 'signature';
   sourceDataUrl: string; // raw photo, AI output, or signature drawing
+  originalPhotoDataUrl?: string; // original uploaded/pasted photo before AI cartoon conversion
   processedBwDataUrl: string; // pure #000000 on #FFFFFF
   processedAlphaDataUrl: string; // pure #000000 on transparent (for wood preview)
   processOptions: ImageProcessOptions;

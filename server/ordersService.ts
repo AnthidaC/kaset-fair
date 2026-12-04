@@ -1460,7 +1460,7 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
           if (seen.has(item.dataUrl)) continue;
           seen.add(item.dataUrl);
           uniqueRawImages.push(item);
-          if (uniqueRawImages.length >= 6) break;
+          if (uniqueRawImages.length >= 12) break;
         }
       }
 

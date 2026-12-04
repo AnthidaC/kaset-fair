@@ -255,18 +255,37 @@ export function CustomerPortal() {
 
   // Step 2 toolbox state
   const [designTab, setDesignTab] = useState<DesignSubTab>('photo');
-  const [sourcePhotoUrl, setSourcePhotoUrl] = useState<string | null>(null);
   const [aiHint, setAiHint] = useState('');
   const [aiLoadingStyle, setAiLoadingStyle] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
-  const [generatedStyleCache, setGeneratedStyleCache] = useState<
-    Record<string, { dataUrl: string; modelUsed?: string }>
+  const [generatedStyleCacheByLayer, setGeneratedStyleCacheByLayer] = useState<
+    Record<string, Record<string, { dataUrl: string; modelUsed?: string }>>
   >({});
-  const [activeAiStyleKey, setActiveAiStyleKey] = useState<string | null>(null);
-  const [rerolledStyleKeys, setRerolledStyleKeys] = useState<Record<string, number>>({});
+  const [activeAiStyleKeyByLayer, setActiveAiStyleKeyByLayer] = useState<Record<string, string | null>>({});
+  const [rerolledStyleKeysByLayer, setRerolledStyleKeysByLayer] = useState<Record<string, Record<string, number>>>({});
   const [showSignaturePad, setShowSignaturePad] = useState(false);
   const [textInput, setTextInput] = useState('');
   const [selectedFont, setSelectedFont] = useState('Mali');
+
+  const selectedLayer = layers.find((l) => l.id === selectedLayerId) ?? null;
+  const artworkLayers = layers.filter((l): l is ImageLayer => l.type === 'image' && l.kind === 'artwork');
+  const activeArtworkLayer: ImageLayer | null =
+    selectedLayer?.type === 'image' && selectedLayer.kind === 'artwork'
+      ? selectedLayer
+      : (artworkLayers[artworkLayers.length - 1] ?? null);
+  const activeArtworkIndex = activeArtworkLayer
+    ? artworkLayers.findIndex((l) => l.id === activeArtworkLayer.id)
+    : -1;
+  const activeGeneratedStyleCache = activeArtworkLayer
+    ? (generatedStyleCacheByLayer[activeArtworkLayer.id] ?? {})
+    : {};
+  const activeAiStyleKey = activeArtworkLayer
+    ? (activeAiStyleKeyByLayer[activeArtworkLayer.id] ?? null)
+    : null;
+  const activeRerolledStyleKeys = activeArtworkLayer
+    ? (rerolledStyleKeysByLayer[activeArtworkLayer.id] ?? {})
+    : {};
+  const hasRealArtwork = artworkLayers.some((l) => l.id !== 'cust-art');
 
   // Step 3 checkout state
   const [step3MockupUrl, setStep3MockupUrl] = useState<string>('');
@@ -308,6 +327,8 @@ export function CustomerPortal() {
   const lastHandledSlipUploadIdRef = useRef<string | null>(null);
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const replacePhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceTargetLayerIdRef = useRef<string | null>(null);
   const sigInputRef = useRef<HTMLInputElement | null>(null);
 
   const selectLanguage = useCallback((nextLang: CustomerLang) => {
@@ -445,7 +466,6 @@ export function CustomerPortal() {
   // Seed initial demo design once
   const seedInitialDesign = useCallback(async () => {
     const sampleImg = createSamplePortraitDataUrl();
-    setSourcePhotoUrl(sampleImg);
     const processed = await processImageForLaser(sampleImg, defaultProcessOptions('threshold'));
     const artLayer: ImageLayer = {
       id: 'cust-art',
@@ -459,6 +479,7 @@ export function CustomerPortal() {
       heightMm: 20,
       rotationDeg: 0,
       sourceDataUrl: sampleImg,
+      originalPhotoDataUrl: sampleImg,
       processedBwDataUrl: processed.bwDataUrl,
       processedAlphaDataUrl: processed.alphaDataUrl,
       processOptions: defaultProcessOptions('threshold'),
@@ -482,6 +503,9 @@ export function CustomerPortal() {
     };
     setLayers([artLayer, textLayer]);
     setSelectedLayerId('cust-art');
+    setGeneratedStyleCacheByLayer({});
+    setActiveAiStyleKeyByLayer({});
+    setRerolledStyleKeysByLayer({});
   }, []);
 
   useEffect(() => {
@@ -620,12 +644,11 @@ export function CustomerPortal() {
     } else {
       setLayers([]);
       setSelectedLayerId(null);
-      setSourcePhotoUrl(null);
       setAiHint('');
       setAiError(null);
-      setGeneratedStyleCache({});
-      setActiveAiStyleKey(null);
-      setRerolledStyleKeys({});
+      setGeneratedStyleCacheByLayer({});
+      setActiveAiStyleKeyByLayer({});
+      setRerolledStyleKeysByLayer({});
       setTextInput('');
       setQrReceivedNotice(false);
     }
@@ -634,12 +657,11 @@ export function CustomerPortal() {
   function handleResetCurrentDesign() {
     setLayers([]);
     setSelectedLayerId(null);
-    setSourcePhotoUrl(null);
     setAiHint('');
     setAiError(null);
-    setGeneratedStyleCache({});
-    setActiveAiStyleKey(null);
-    setRerolledStyleKeys({});
+    setGeneratedStyleCacheByLayer({});
+    setActiveAiStyleKeyByLayer({});
+    setRerolledStyleKeysByLayer({});
     setTextInput('');
     setQrReceivedNotice(false);
     setConfirmResetDesign(false);
@@ -776,93 +798,269 @@ export function CustomerPortal() {
     }
   }, [step, paymentStatus, slipQrSession, slipQrLoading, createSlipQrUploadSession]);
 
-  async function addOrReplaceImageLayer(
-    rawUrl: string,
-    kind: 'artwork' | 'signature',
-    mode: ImageProcessMode,
-    label: string,
-    replaceArtwork: boolean,
-  ) {
+  function clearPerLayerAiCaches(layerId: string) {
+    setGeneratedStyleCacheByLayer((prev) => {
+      if (!(layerId in prev)) return prev;
+      const next = { ...prev };
+      delete next[layerId];
+      return next;
+    });
+    setActiveAiStyleKeyByLayer((prev) => {
+      if (!(layerId in prev)) return prev;
+      const next = { ...prev };
+      delete next[layerId];
+      return next;
+    });
+    setRerolledStyleKeysByLayer((prev) => {
+      if (!(layerId in prev)) return prev;
+      const next = { ...prev };
+      delete next[layerId];
+      return next;
+    });
+  }
+
+  function deleteLayerAndCaches(layerId: string) {
+    setLayers((prev) => prev.filter((l) => l.id !== layerId));
+    if (selectedLayerId === layerId) setSelectedLayerId(null);
+    clearPerLayerAiCaches(layerId);
+  }
+
+  async function addOrReplaceImageLayer(options: {
+    rawUrl: string;
+    kind: 'artwork' | 'signature';
+    mode: ImageProcessMode;
+    label: string;
+    targetLayerId?: string;
+    replaceDemoIfOnlyArtwork?: boolean;
+    originalPhotoDataUrl?: string;
+    preserveBox?: boolean;
+  }): Promise<string> {
+    const {
+      rawUrl,
+      kind,
+      mode,
+      label,
+      targetLayerId,
+      replaceDemoIfOnlyArtwork = false,
+      originalPhotoDataUrl,
+      preserveBox = false,
+    } = options;
     const opts = defaultProcessOptions(mode);
     const processed = await processImageForLaser(rawUrl, opts);
     const aspect = processed.width / Math.max(1, processed.height);
 
     const refSpan = (wood.innerCircleDiameterMm ?? 0) > 0 ? wood.innerCircleDiameterMm! : wood.widthMm;
-    const maxW = kind === 'signature' ? refSpan * 0.68 : refSpan * 0.64;
-    const maxH = kind === 'signature' ? wood.heightMm * 0.28 : wood.heightMm * 0.46;
-    let widthMm = maxW;
-    let heightMm = widthMm / aspect;
-    if (heightMm > maxH) {
-      heightMm = maxH;
-      widthMm = heightMm * aspect;
-    }
-
     const defaultY = kind === 'signature' ? wood.heightMm * 0.72 : wood.heightMm * 0.44;
+    let resolvedId = uid(kind);
+
+    const fitBox = (maxW: number, maxH: number) => {
+      let w = maxW;
+      let h = w / aspect;
+      if (h > maxH) {
+        h = maxH;
+        w = h * aspect;
+      }
+      return {
+        widthMm: Number(w.toFixed(2)),
+        heightMm: Number(h.toFixed(2)),
+      };
+    };
 
     setLayers((prev) => {
-      const idx = replaceArtwork ? prev.findIndex((l) => l.type === 'image' && l.kind === 'artwork') : -1;
-      if (idx !== -1) {
-        const existing = prev[idx] as ImageLayer;
-        const updated: ImageLayer = {
-          ...existing,
-          name: label,
-          sourceDataUrl: rawUrl,
-          processedBwDataUrl: processed.bwDataUrl,
-          processedAlphaDataUrl: processed.alphaDataUrl,
-          widthMm: Number(widthMm.toFixed(2)),
-          heightMm: Number(heightMm.toFixed(2)),
-          processOptions: opts,
-        };
-        const next = [...prev];
-        next[idx] = updated;
-        setSelectedLayerId(updated.id);
-        return next;
+      // Case A: update a specific layer in-place
+      if (targetLayerId) {
+        const idx = prev.findIndex((l) => l.id === targetLayerId);
+        if (idx !== -1 && prev[idx].type === 'image') {
+          const existing = prev[idx] as ImageLayer;
+          const maxW = kind === 'signature' ? refSpan * 0.68 : refSpan * 0.85;
+          const maxH = kind === 'signature' ? wood.heightMm * 0.35 : wood.heightMm * 0.85;
+          const span = Math.max(existing.widthMm, existing.heightMm, 6);
+          const size = preserveBox
+            ? fitBox(Math.min(span, maxW), Math.min(span, maxH))
+            : fitBox(
+                kind === 'signature' ? refSpan * 0.68 : refSpan * 0.64,
+                kind === 'signature' ? wood.heightMm * 0.28 : wood.heightMm * 0.46,
+              );
+          const updated: ImageLayer = {
+            ...existing,
+            name: label,
+            sourceDataUrl: rawUrl,
+            originalPhotoDataUrl: originalPhotoDataUrl ?? existing.originalPhotoDataUrl ?? existing.sourceDataUrl,
+            processedBwDataUrl: processed.bwDataUrl,
+            processedAlphaDataUrl: processed.alphaDataUrl,
+            widthMm: size.widthMm,
+            heightMm: size.heightMm,
+            processOptions: opts,
+          };
+          resolvedId = existing.id;
+          const next = [...prev];
+          next[idx] = updated;
+          return next;
+        }
       }
 
+      // Case B: artwork upload / add
+      if (kind === 'artwork') {
+        const demoIdx = replaceDemoIfOnlyArtwork ? prev.findIndex((l) => l.id === 'cust-art') : -1;
+        const nonDemoArtworks = prev.filter(
+          (l) => l.type === 'image' && l.kind === 'artwork' && l.id !== 'cust-art',
+        );
+
+        if (demoIdx !== -1 && nonDemoArtworks.length === 0) {
+          const size = fitBox(refSpan * 0.64, wood.heightMm * 0.46);
+          const newId = uid('artwork');
+          resolvedId = newId;
+          const replacement: ImageLayer = {
+            id: newId,
+            type: 'image',
+            kind: 'artwork',
+            name: label,
+            visible: true,
+            xMm: Number((wood.widthMm / 2).toFixed(2)),
+            yMm: Number(defaultY.toFixed(2)),
+            widthMm: size.widthMm,
+            heightMm: size.heightMm,
+            rotationDeg: 0,
+            sourceDataUrl: rawUrl,
+            originalPhotoDataUrl: originalPhotoDataUrl ?? rawUrl,
+            processedBwDataUrl: processed.bwDataUrl,
+            processedAlphaDataUrl: processed.alphaDataUrl,
+            processOptions: opts,
+          };
+          const next = [...prev];
+          next[demoIdx] = replacement;
+          return next;
+        }
+
+        const isFirst = nonDemoArtworks.length === 0;
+        const size = isFirst
+          ? fitBox(refSpan * 0.64, wood.heightMm * 0.46)
+          : fitBox(refSpan * 0.46, wood.heightMm * 0.35);
+
+        let xMm = wood.widthMm / 2;
+        let yMm = defaultY;
+        if (!isFirst) {
+          const stepX = Math.min(refSpan * 0.16, 6);
+          const stepY = Math.min(wood.heightMm * 0.12, 6);
+          const offsets: Array<[number, number]> = [
+            [stepX, stepY],
+            [-stepX, stepY],
+            [stepX, -stepY],
+            [-stepX, -stepY],
+          ];
+          const [ox, oy] = offsets[(nonDemoArtworks.length - 1) % offsets.length];
+          const padX = Math.min(wood.widthMm / 2, size.widthMm / 2 + 1.5);
+          const padY = Math.min(wood.heightMm / 2, size.heightMm / 2 + 1.5);
+          xMm = Math.max(padX, Math.min(wood.widthMm - padX, wood.widthMm / 2 + ox));
+          yMm = Math.max(padY, Math.min(wood.heightMm - padY, defaultY + oy));
+        }
+
+        const newId = uid('artwork');
+        resolvedId = newId;
+        const layer: ImageLayer = {
+          id: newId,
+          type: 'image',
+          kind: 'artwork',
+          name: label,
+          visible: true,
+          xMm: Number(xMm.toFixed(2)),
+          yMm: Number(yMm.toFixed(2)),
+          widthMm: size.widthMm,
+          heightMm: size.heightMm,
+          rotationDeg: 0,
+          sourceDataUrl: rawUrl,
+          originalPhotoDataUrl: originalPhotoDataUrl ?? rawUrl,
+          processedBwDataUrl: processed.bwDataUrl,
+          processedAlphaDataUrl: processed.alphaDataUrl,
+          processOptions: opts,
+        };
+        return [...prev, layer];
+      }
+
+      // Case C: signature append
+      const size = fitBox(refSpan * 0.68, wood.heightMm * 0.28);
+      const newId = uid('signature');
+      resolvedId = newId;
       const layer: ImageLayer = {
-        id: uid(kind),
+        id: newId,
         type: 'image',
-        kind,
+        kind: 'signature',
         name: label,
         visible: true,
-        xMm: wood.widthMm / 2,
+        xMm: Number((wood.widthMm / 2).toFixed(2)),
         yMm: Number(defaultY.toFixed(2)),
-        widthMm: Number(widthMm.toFixed(2)),
-        heightMm: Number(heightMm.toFixed(2)),
+        widthMm: size.widthMm,
+        heightMm: size.heightMm,
         rotationDeg: 0,
         sourceDataUrl: rawUrl,
+        originalPhotoDataUrl: originalPhotoDataUrl ?? rawUrl,
         processedBwDataUrl: processed.bwDataUrl,
         processedAlphaDataUrl: processed.alphaDataUrl,
         processOptions: opts,
       };
-      setSelectedLayerId(layer.id);
       return [...prev, layer];
     });
+
+    setSelectedLayerId(resolvedId);
+    return resolvedId;
   }
 
   async function handlePhotoUpload(e: React.ChangeEvent<HTMLInputElement>, forSig: boolean) {
+    const files = Array.from(e.target.files ?? []).filter((f) => f.type.startsWith('image/'));
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    if (!forSig) {
+      setAiError(null);
+    }
+    for (const file of files) {
+      const raw = await fileToDataUrl(file);
+      const resized = await resizeImageForUpload(raw, 1024);
+      if (forSig) {
+        await addOrReplaceImageLayer({
+          rawUrl: resized,
+          kind: 'signature',
+          mode: 'signature',
+          label: copy.step2.defaultNames.signature,
+        });
+      } else {
+        await addOrReplaceImageLayer({
+          rawUrl: resized,
+          kind: 'artwork',
+          mode: 'sketch',
+          label: copy.step2.defaultNames.artwork,
+          replaceDemoIfOnlyArtwork: true,
+          originalPhotoDataUrl: resized,
+        });
+      }
+    }
+  }
+
+  async function handleReplaceArtworkFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
-    if (!file) return;
+    e.target.value = '';
+    const targetId = replaceTargetLayerIdRef.current;
+    replaceTargetLayerIdRef.current = null;
+    if (!file || !targetId) return;
     const raw = await fileToDataUrl(file);
     const resized = await resizeImageForUpload(raw, 1024);
-    e.target.value = '';
-
-    if (forSig) {
-      await addOrReplaceImageLayer(resized, 'signature', 'signature', copy.step2.defaultNames.signature, false);
-    } else {
-      setSourcePhotoUrl(resized);
-      setGeneratedStyleCache({});
-      setActiveAiStyleKey(null);
-      setRerolledStyleKeys({});
-      setAiError(null);
-      await addOrReplaceImageLayer(resized, 'artwork', 'sketch', copy.step2.defaultNames.artwork, true);
-    }
+    setAiError(null);
+    clearPerLayerAiCaches(targetId);
+    await addOrReplaceImageLayer({
+      rawUrl: resized,
+      kind: 'artwork',
+      mode: 'sketch',
+      label: copy.step2.defaultNames.artwork,
+      targetLayerId: targetId,
+      originalPhotoDataUrl: resized,
+      preserveBox: true,
+    });
   }
 
   const MAX_CUSTOMER_REROLLS_PER_STYLE = 1;
 
   async function handleRunCustomerAi(styleId: string, forceRegenerate = false) {
-    if (!sourcePhotoUrl) {
+    if (!activeArtworkLayer) {
       setAiError(copy.step2.aiErrNoPhoto);
       return;
     }
@@ -870,21 +1068,26 @@ export function CustomerPortal() {
       setAiError(copy.step2.aiErrNoKey);
       return;
     }
+    const targetLayerId = activeArtworkLayer.id;
+    const originalPhoto = activeArtworkLayer.originalPhotoDataUrl || activeArtworkLayer.sourceDataUrl;
     const cacheKey = `${styleId}::${aiHint.trim()}`;
-    const cached = generatedStyleCache[cacheKey];
+    const cached = generatedStyleCacheByLayer[targetLayerId]?.[cacheKey];
     if (!forceRegenerate && cached) {
       setAiError(null);
-      await addOrReplaceImageLayer(
-        cached.dataUrl,
-        'artwork',
-        'threshold',
-        `${copy.step2.defaultNames.cartoonPrefix} (${styleId})`,
-        true,
-      );
-      setActiveAiStyleKey(cacheKey);
+      await addOrReplaceImageLayer({
+        rawUrl: cached.dataUrl,
+        kind: 'artwork',
+        mode: 'threshold',
+        label: `${copy.step2.defaultNames.cartoonPrefix} (${styleId})`,
+        targetLayerId,
+        originalPhotoDataUrl: originalPhoto,
+        preserveBox: true,
+      });
+      setActiveAiStyleKeyByLayer((prev) => ({ ...prev, [targetLayerId]: cacheKey }));
       return;
     }
-    if (forceRegenerate && (rerolledStyleKeys[cacheKey] ?? 0) >= MAX_CUSTOMER_REROLLS_PER_STYLE) {
+    const currentRerolls = rerolledStyleKeysByLayer[targetLayerId]?.[cacheKey] ?? 0;
+    if (forceRegenerate && currentRerolls >= MAX_CUSTOMER_REROLLS_PER_STYLE) {
       return;
     }
     setAiLoadingStyle(styleId);
@@ -894,7 +1097,7 @@ export function CustomerPortal() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          imageDataUrl: sourcePhotoUrl,
+          imageDataUrl: originalPhoto,
           styleId,
           extraHint: aiHint.trim() || undefined,
         }),
@@ -904,24 +1107,32 @@ export function CustomerPortal() {
         throw new Error(data.error || copy.step2.aiErrFailed);
       }
       const resultUrl = data.imageDataUrl;
-      setGeneratedStyleCache((prev) => ({
+      setGeneratedStyleCacheByLayer((prev) => ({
         ...prev,
-        [cacheKey]: { dataUrl: resultUrl, modelUsed: data.modelUsed },
+        [targetLayerId]: {
+          ...(prev[targetLayerId] ?? {}),
+          [cacheKey]: { dataUrl: resultUrl, modelUsed: data.modelUsed },
+        },
       }));
       if (forceRegenerate) {
-        setRerolledStyleKeys((prev) => ({
+        setRerolledStyleKeysByLayer((prev) => ({
           ...prev,
-          [cacheKey]: (prev[cacheKey] ?? 0) + 1,
+          [targetLayerId]: {
+            ...(prev[targetLayerId] ?? {}),
+            [cacheKey]: ((prev[targetLayerId]?.[cacheKey] ?? 0) + 1),
+          },
         }));
       }
-      setActiveAiStyleKey(cacheKey);
-      await addOrReplaceImageLayer(
-        resultUrl,
-        'artwork',
-        'threshold',
-        `${copy.step2.defaultNames.cartoonPrefix} (${styleId})`,
-        true,
-      );
+      setActiveAiStyleKeyByLayer((prev) => ({ ...prev, [targetLayerId]: cacheKey }));
+      await addOrReplaceImageLayer({
+        rawUrl: resultUrl,
+        kind: 'artwork',
+        mode: 'threshold',
+        label: `${copy.step2.defaultNames.cartoonPrefix} (${styleId})`,
+        targetLayerId,
+        originalPhotoDataUrl: originalPhoto,
+        preserveBox: true,
+      });
     } catch (err) {
       setAiError(err instanceof Error ? err.message : copy.step2.aiErrFailed);
     } finally {
@@ -1056,15 +1267,24 @@ export function CustomerPortal() {
       .trim();
 
     const rawImages: Array<{ role: 'main' | 'secondary' | 'signature'; label?: string; dataUrl: string }> = [];
-    if (sourcePhotoUrl && sourcePhotoUrl.startsWith('data:image/')) {
-      rawImages.push({ role: 'main', label: 'main', dataUrl: sourcePhotoUrl });
-    }
+    const seenRawUrls = new Set<string>();
+    let addedFirstArtwork = false;
     for (const layer of layers) {
-      if (layer.type !== 'image' || !layer.sourceDataUrl?.startsWith('data:image/')) continue;
+      if (layer.type !== 'image') continue;
       if (layer.kind === 'signature') {
+        if (!layer.sourceDataUrl?.startsWith('data:image/') || seenRawUrls.has(layer.sourceDataUrl)) continue;
+        seenRawUrls.add(layer.sourceDataUrl);
         rawImages.push({ role: 'signature', label: layer.name || 'signature', dataUrl: layer.sourceDataUrl });
-      } else if (layer.sourceDataUrl !== sourcePhotoUrl) {
-        rawImages.push({ role: 'secondary', label: layer.name || 'secondary', dataUrl: layer.sourceDataUrl });
+      } else {
+        const orig = layer.originalPhotoDataUrl || layer.sourceDataUrl;
+        if (!orig?.startsWith('data:image/') || seenRawUrls.has(orig)) continue;
+        seenRawUrls.add(orig);
+        rawImages.push({
+          role: addedFirstArtwork ? 'secondary' : 'main',
+          label: layer.name || (addedFirstArtwork ? 'secondary' : 'main'),
+          dataUrl: orig,
+        });
+        addedFirstArtwork = true;
       }
     }
 
@@ -1302,30 +1522,32 @@ export function CustomerPortal() {
   >(() => {});
   handleIncomingMobileUploadRef.current = (data) => {
     if (data.kind === 'signature-draw') {
-      addOrReplaceImageLayer(
-        data.imageDataUrl,
-        'signature',
-        'threshold',
-        copy.step2.defaultNames.liveSigFromMobile,
-        false,
-      );
+      addOrReplaceImageLayer({
+        rawUrl: data.imageDataUrl,
+        kind: 'signature',
+        mode: 'threshold',
+        label: copy.step2.defaultNames.liveSigFromMobile,
+      });
       setDesignTab('signature');
     } else if (data.kind === 'signature') {
-      addOrReplaceImageLayer(
-        data.imageDataUrl,
-        'signature',
-        'signature',
-        copy.step2.defaultNames.sigFromMobile,
-        false,
-      );
+      addOrReplaceImageLayer({
+        rawUrl: data.imageDataUrl,
+        kind: 'signature',
+        mode: 'signature',
+        label: copy.step2.defaultNames.sigFromMobile,
+      });
       setDesignTab('signature');
     } else {
-      setSourcePhotoUrl(data.imageDataUrl);
-      setGeneratedStyleCache({});
-      setActiveAiStyleKey(null);
-      setRerolledStyleKeys({});
       setAiError(null);
-      addOrReplaceImageLayer(data.imageDataUrl, 'artwork', 'sketch', copy.step2.defaultNames.photoFromMobile, true);
+      addOrReplaceImageLayer({
+        rawUrl: data.imageDataUrl,
+        kind: 'artwork',
+        mode: 'sketch',
+        label: copy.step2.defaultNames.photoFromMobile,
+        replaceDemoIfOnlyArtwork: true,
+        originalPhotoDataUrl: data.imageDataUrl,
+      });
+      setDesignTab('photo');
     }
     setQrReceivedNotice(true);
     window.setTimeout(() => {
@@ -1433,8 +1655,6 @@ export function CustomerPortal() {
       ),
     );
   }
-
-  const selectedLayer = layers.find((l) => l.id === selectedLayerId) ?? null;
 
   const lineIdDisplay = (() => {
     const raw = (catalog.lineAddUrl || '').trim();
@@ -2133,10 +2353,7 @@ export function CustomerPortal() {
               onUpdateLayer={(id, patch) =>
                 setLayers((prev) => prev.map((l) => (l.id === id ? ({ ...l, ...patch } as Layer) : l)))
               }
-              onDeleteLayer={(id) => {
-                setLayers((prev) => prev.filter((l) => l.id !== id));
-                if (selectedLayerId === id) setSelectedLayerId(null);
-              }}
+              onDeleteLayer={deleteLayerAndCaches}
             />
           </div>
 
@@ -2212,32 +2429,106 @@ export function CustomerPortal() {
                     className="flex w-full items-center justify-center gap-2 rounded-xl border-2 border-dashed border-amber-400 bg-amber-50/50 py-3.5 text-xs font-bold text-amber-900 hover:bg-amber-50"
                   >
                     <Upload className="h-4 w-4" />
-                    {copy.step2.uploadPhotoBtn}
+                    {hasRealArtwork ? copy.step2.addMorePhotoBtn : copy.step2.uploadPhotoBtn}
                   </button>
                   <input
                     ref={photoInputRef}
                     type="file"
                     accept="image/*"
+                    multiple
                     className="hidden"
                     onChange={(e) => handlePhotoUpload(e, false)}
                   />
+                  <input
+                    ref={replacePhotoInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={handleReplaceArtworkFile}
+                  />
+
+                  {artworkLayers.length > 0 && (
+                    <div className="space-y-2 rounded-xl border border-stone-200 bg-stone-50/80 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-stone-800">
+                          {copy.step2.photoListHeading(artworkLayers.length)}
+                        </span>
+                        <span className="text-[10px] text-stone-500">{copy.step2.photoSelectHint}</span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {artworkLayers.map((layer, idx) => {
+                          const isSel = layer.id === activeArtworkLayer?.id;
+                          const thumbUrl = layer.originalPhotoDataUrl || layer.sourceDataUrl;
+                          return (
+                            <div
+                              key={layer.id}
+                              onClick={() => handleSelectLayer(layer.id)}
+                              className={`flex cursor-pointer items-center gap-2 rounded-lg border p-1.5 transition ${
+                                isSel
+                                  ? 'border-amber-500 bg-amber-50 ring-1 ring-amber-300'
+                                  : 'border-stone-200 bg-white hover:bg-stone-50'
+                              }`}
+                            >
+                              <img
+                                src={thumbUrl}
+                                alt={getLocalizedLayerDisplayName(layer, lang)}
+                                className="h-10 w-10 shrink-0 rounded-md border border-stone-200 bg-white object-cover"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-[10px] font-bold text-stone-800">
+                                  {copy.step2.photoIndexBadge(idx + 1)}
+                                </div>
+                                <div className="mt-1 flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      replaceTargetLayerIdRef.current = layer.id;
+                                      replacePhotoInputRef.current?.click();
+                                    }}
+                                    className="rounded border border-stone-200 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-stone-600 hover:border-amber-500 hover:text-amber-800"
+                                  >
+                                    {copy.step2.replacePhotoBtn}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => deleteLayerAndCaches(layer.id)}
+                                    title={copy.step2.deleteLayerBtn}
+                                    className="rounded p-0.5 text-stone-400 hover:bg-rose-50 hover:text-rose-600"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {catalog.enableCustomerAi !== false && (
                     <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/50 p-3">
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="flex items-center gap-1 font-bold text-stone-900">
                           <Sparkles className="h-3.5 w-3.5 text-amber-700" />
                           {copy.step2.aiTitle}
                         </span>
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                            catalog.aiAvailable
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-amber-100 text-amber-900'
-                          }`}
-                        >
-                          {catalog.aiAvailable ? copy.step2.aiReady : copy.step2.aiNotConfigured}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {artworkLayers.length > 1 && activeArtworkIndex !== -1 && (
+                            <span className="rounded-full bg-amber-200/80 px-2 py-0.5 text-[10px] font-bold text-amber-950">
+                              {copy.step2.applyingToPhoto(activeArtworkIndex + 1)}
+                            </span>
+                          )}
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              catalog.aiAvailable
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-amber-100 text-amber-900'
+                            }`}
+                          >
+                            {catalog.aiAvailable ? copy.step2.aiReady : copy.step2.aiNotConfigured}
+                          </span>
+                        </div>
                       </div>
 
                       <input
@@ -2248,7 +2539,7 @@ export function CustomerPortal() {
                         className="w-full rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-[11px] outline-none focus:border-amber-600"
                       />
 
-                      {Object.keys(generatedStyleCache).length > 0 && (
+                      {Object.keys(activeGeneratedStyleCache).length > 0 && (
                         <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800">
                           {copy.step2.aiCachedNotice}
                         </div>
@@ -2258,12 +2549,12 @@ export function CustomerPortal() {
                         {catalog.styles.map((rawStyle) => {
                           const s = getLocalizedStyle(rawStyle, lang);
                           const styleCacheKey = `${s.id}::${aiHint.trim()}`;
-                          const isCached = Boolean(generatedStyleCache[styleCacheKey]);
+                          const isCached = Boolean(activeGeneratedStyleCache[styleCacheKey]);
                           const isActive = activeAiStyleKey === styleCacheKey && isCached;
                           const isLoading = aiLoadingStyle === s.id;
                           const rerollsRemaining = Math.max(
                             0,
-                            MAX_CUSTOMER_REROLLS_PER_STYLE - (rerolledStyleKeys[styleCacheKey] ?? 0),
+                            MAX_CUSTOMER_REROLLS_PER_STYLE - (activeRerolledStyleKeys[styleCacheKey] ?? 0),
                           );
                           return (
                             <div
@@ -2342,9 +2633,20 @@ export function CustomerPortal() {
                           key={mode}
                           type="button"
                           onClick={() => {
-                            if (sourcePhotoUrl) {
-                              addOrReplaceImageLayer(sourcePhotoUrl, 'artwork', mode, label, true);
-                            }
+                            if (!activeArtworkLayer) return;
+                            const targetLayerId = activeArtworkLayer.id;
+                            const originalPhoto =
+                              activeArtworkLayer.originalPhotoDataUrl || activeArtworkLayer.sourceDataUrl;
+                            setActiveAiStyleKeyByLayer((prev) => ({ ...prev, [targetLayerId]: null }));
+                            addOrReplaceImageLayer({
+                              rawUrl: originalPhoto,
+                              kind: 'artwork',
+                              mode,
+                              label,
+                              targetLayerId,
+                              originalPhotoDataUrl: originalPhoto,
+                              preserveBox: true,
+                            });
                           }}
                           className="rounded-lg border border-stone-200 bg-white py-2 text-[11px] font-semibold text-stone-700 hover:border-amber-500"
                         >
@@ -2490,10 +2792,7 @@ export function CustomerPortal() {
                     </span>
                     <button
                       type="button"
-                      onClick={() => {
-                        setLayers((prev) => prev.filter((l) => l.id !== selectedLayer.id));
-                        setSelectedLayerId(null);
-                      }}
+                      onClick={() => deleteLayerAndCaches(selectedLayer.id)}
                       className="flex items-center gap-1 text-[11px] font-semibold text-rose-600 hover:underline"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -2704,7 +3003,7 @@ export function CustomerPortal() {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    disabled={layers.length === 0 && !sourcePhotoUrl}
+                    disabled={layers.length === 0}
                     onClick={() => setConfirmResetDesign(true)}
                     className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white py-2 text-xs font-semibold text-stone-700 transition hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-45"
                   >
@@ -3483,7 +3782,12 @@ export function CustomerPortal() {
         lang={lang}
         onClose={() => setShowSignaturePad(false)}
         onConfirmSignature={(dataUrl) => {
-          addOrReplaceImageLayer(dataUrl, 'signature', 'threshold', copy.step2.defaultNames.liveSig, false);
+          addOrReplaceImageLayer({
+            rawUrl: dataUrl,
+            kind: 'signature',
+            mode: 'threshold',
+            label: copy.step2.defaultNames.liveSig,
+          });
         }}
       />
 
