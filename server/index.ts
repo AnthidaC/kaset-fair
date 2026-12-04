@@ -76,6 +76,7 @@ import {
   listOrders,
   ordersToCsv,
   pullSettingsFromGoogleSheet,
+  reloadOrdersCacheFromDb,
   saveOrderDesign,
   startStorageWatchdog,
   syncAllOrdersToSheet,
@@ -101,6 +102,7 @@ import {
 } from './uploadSessionService.js';
 import {
   publishCatalogUpdated,
+  publishOrdersChanged,
   subscribeCatalogEvents,
   subscribeOrderEvents,
   subscribePublicQueueEvents,
@@ -127,6 +129,26 @@ import {
   verifyPaymentSlip,
 } from './slipVerifyService.js';
 import { financialReportToCsv, getFinancialReport, listStockLedger } from './reportService.js';
+import {
+  createObservabilityMiddleware,
+  evaluateOpsAlerts,
+  getObservabilityMetrics,
+} from './observabilityService.js';
+import {
+  createDatabaseBackup,
+  getBackupFilePath,
+  getLastBackupAt,
+  listBackups,
+  restoreDatabaseBackup,
+  startBackupScheduler,
+} from './backupService.js';
+import {
+  getPdpaConfig,
+  getPdpaStatus,
+  PdpaError,
+  runPdpaRetentionPurge,
+  startPdpaScheduler,
+} from './pdpaService.js';
 
 function sendStorageError(res: express.Response, error: unknown, fallbackMsg: string): void {
   if (error instanceof StorageQuotaError) {
@@ -184,6 +206,7 @@ const URL_BASE = getUrlBase();
 
 app.set('trust proxy', true);
 app.use(createHelmetMiddleware());
+app.use(createObservabilityMiddleware());
 app.use(createCorsMiddleware());
 app.use(createDynamicJsonMiddleware());
 app.use(attachAuthContext);
@@ -1145,6 +1168,8 @@ appRouter.get('/api/public/catalog', (req, res) => {
     customAddons: cfg.featureFlags.customAddons ? cfg.customAddons.filter((a) => a.enabled) : [],
     volumeDiscounts: cfg.volumeDiscounts,
     branding: cfg.branding,
+    pdpaRetentionDays: getPdpaConfig().retentionDays,
+    pdpaRequireConsent: true,
     ...(req.authUser ? { lanUrls: getLanUrls(PORT) } : {}),
     styles: STYLE_PRESETS.map((s) => ({
       id: s.id,
@@ -1422,6 +1447,129 @@ appRouter.post('/api/credits/topup', requireRole('owner'), async (req, res) => {
   }
 });
 
+// Phase 5: Observability, Backups/Restore & PDPA Data Retention
+appRouter.get('/api/ops/status', requireRole('owner', 'staff'), async (_req, res) => {
+  try {
+    const dbHealth = await getDb().healthCheck().catch(() => ({ ok: false, driver: 'sqlite' as const, target: 'unknown' }));
+    const metrics = getObservabilityMetrics();
+    const storage = getStorageStatus();
+    const backups = listBackups();
+    const lastBackupAt = getLastBackupAt();
+    const pdpa = getPdpaStatus();
+    const alerts = evaluateOpsAlerts({
+      dbOk: dbHealth.ok,
+      storageWarning: storage.warningLevel,
+      error5xxCount: metrics.error5xxCount,
+      lastBackupAt,
+    });
+    res.json({
+      db: dbHealth,
+      metrics,
+      storage,
+      backups: {
+        count: backups.length,
+        lastBackupAt,
+      },
+      pdpa,
+      alerts,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'ตรวจสอบสถานะระบบไม่สำเร็จ';
+    res.status(500).json({ error: message });
+  }
+});
+
+appRouter.get('/api/backups', requireRole('owner'), (_req, res) => {
+  try {
+    res.json({ backups: listBackups() });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'โหลดรายการสำรองข้อมูลไม่สำเร็จ';
+    res.status(500).json({ error: message });
+  }
+});
+
+appRouter.post('/api/backups', requireRole('owner'), async (req, res) => {
+  try {
+    const backup = await createDatabaseBackup({ prefix: 'manual', includeSqliteCopy: true });
+    recordAudit({
+      actorId: req.authUser!.id,
+      actorUsername: req.authUser!.username,
+      actorRole: req.authUser!.role,
+      action: 'backup.create',
+      target: backup.filename,
+      ip: req.ip,
+      detail: `orders=${backup.orderCount}, bytes=${backup.sizeBytes}`,
+    });
+    res.json({ ok: true, backup });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'สำรองข้อมูลไม่สำเร็จ';
+    res.status(500).json({ error: message });
+  }
+});
+
+appRouter.get('/api/backups/:filename/download', requireRole('owner'), (req, res) => {
+  try {
+    const filePath = getBackupFilePath(routeParam(req.params.filename));
+    res.download(filePath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'ไม่พบไฟล์สำรองข้อมูล';
+    res.status(404).json({ error: message });
+  }
+});
+
+appRouter.post('/api/backups/:filename/restore', requireRole('owner'), async (req, res) => {
+  try {
+    const filename = routeParam(req.params.filename);
+    const result = await restoreDatabaseBackup(filename, async () => {
+      await initLicenseFromDb();
+      await initConfigFromDb();
+      await initAuth();
+      await reloadOrdersCacheFromDb();
+      publishCatalogUpdated('backup_restored');
+      publishOrdersChanged({ reason: 'backup_restored' });
+    });
+    recordAudit({
+      actorId: req.authUser!.id,
+      actorUsername: req.authUser!.username,
+      actorRole: req.authUser!.role,
+      action: 'backup.restore',
+      target: filename,
+      ip: req.ip,
+      detail: `restoredOrders=${result.restoredOrders}, safety=${result.safetyBackupFilename}`,
+    });
+    res.json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'กู้คืนข้อมูลไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
+});
+
+appRouter.get('/api/pdpa/status', requireRole('owner', 'staff'), (_req, res) => {
+  res.json(getPdpaStatus());
+});
+
+appRouter.post('/api/pdpa/purge', requireRole('owner'), async (req, res) => {
+  try {
+    const body = (req.body || {}) as { retentionDays?: number; forceAllCompleted?: boolean };
+    const result = await runPdpaRetentionPurge({
+      retentionDays: body.retentionDays,
+      forceAllCompleted: Boolean(body.forceAllCompleted),
+    });
+    recordAudit({
+      actorId: req.authUser!.id,
+      actorUsername: req.authUser!.username,
+      actorRole: req.authUser!.role,
+      action: 'pdpa.purge',
+      ip: req.ip,
+      detail: `anonymized=${result.anonymizedOrders}, deletedAssets=${result.deletedAssetFiles}`,
+    });
+    res.json({ ok: true, ...result });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'ล้างข้อมูลตาม PDPA ไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
+});
+
 // QR Phone-to-Kiosk Ephemeral Photo Upload Sessions (Disk-backed + DB metadata + SSE)
 appRouter.post('/api/upload-sessions', uploadSessionLimiter, async (req, res) => {
   try {
@@ -1487,6 +1635,10 @@ appRouter.post('/api/public/orders', async (req, res) => {
     const result = await atomicPublicCheckout(body);
     res.json(result);
   } catch (error) {
+    if (error instanceof PdpaError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
     if (error instanceof SlipVerifyError) {
       res.status(error.status).json({ error: error.message, code: error.code });
       return;
@@ -1540,6 +1692,8 @@ async function startServer() {
   const migrationInfo = await initOrdersFromDb();
   await initUploadSessionsFromDb();
   startStorageWatchdog();
+  startBackupScheduler();
+  startPdpaScheduler();
 
   app.listen(PORT, '0.0.0.0', () => {
     const lanUrls = getLanUrls(PORT);

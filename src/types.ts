@@ -276,6 +276,8 @@ export interface PublicCatalogResponse {
   customAddons?: ShopAddonItem[];
   volumeDiscounts?: VolumeDiscountTier[];
   branding?: ShopBrandingConfig;
+  pdpaRetentionDays?: number;
+  pdpaRequireConsent?: boolean;
   lanUrls?: string[];
   styles: Array<{
     id: StyleId;
@@ -369,6 +371,9 @@ export interface OrderItem {
   slipTransRef?: string;
   slipVerifiedAmount?: number;
   slipProvider?: string;
+  pdpaConsentAt?: string;
+  pdpaConsentVersion?: string;
+  pdpaAnonymizedAt?: string;
 }
 
 export interface FinancialReportResponse {
@@ -690,4 +695,57 @@ export interface AuditLogEntry {
   target?: string;
   ip?: string;
   detail?: string;
+}
+
+export interface BackupMetadata {
+  filename: string;
+  sizeBytes: number;
+  createdAt: string;
+  driver: 'sqlite' | 'mysql';
+  orderCount: number;
+  sha256: string;
+}
+
+export interface PdpaStatusResponse {
+  retentionDays: number;
+  enforceConsentApi: boolean;
+  consentVersion: string;
+  eligibleOrderCount: number;
+  anonymizedOrderCount: number;
+  lastPurge: {
+    at: string;
+    retentionDays: number;
+    anonymizedOrders: number;
+    deletedAssetFiles: number;
+    freedBytes: number;
+  } | null;
+}
+
+export interface OpsStatusResponse {
+  db: { ok: boolean; driver: 'sqlite' | 'mysql'; target: string };
+  metrics: {
+    startedAt: string;
+    uptimeSeconds: number;
+    activeRequests: number;
+    totalRequests: number;
+    error4xxCount: number;
+    error5xxCount: number;
+    avgLatencyMs: number;
+    p95LatencyMs: number;
+    memory: { rssMb: number; heapUsedMb: number };
+    recentErrors: Array<{
+      at: string;
+      requestId: string;
+      method: string;
+      path: string;
+      status: number;
+      durationMs: number;
+    }>;
+  };
+  backups: {
+    count: number;
+    lastBackupAt: string | null;
+  };
+  pdpa: PdpaStatusResponse;
+  alerts: Array<{ level: 'warn' | 'critical'; code: string; message: string }>;
 }

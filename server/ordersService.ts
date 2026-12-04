@@ -33,6 +33,7 @@ import {
 } from './safeStorage.js';
 import { publishCatalogUpdated, publishOrdersChanged } from './sseService.js';
 import { notifyOrderReady } from './notifyService.js';
+import { assertPdpaConsentIfRequired, registerPdpaHandlers } from './pdpaService.js';
 import { checkSlipHashDuplicate } from './slipVerifyService.js';
 import {
   purgeExpiredOrderAssets,
@@ -123,6 +124,9 @@ export interface OrderItem {
   slipTransRef?: string;
   slipVerifiedAmount?: number;
   slipProvider?: string;
+  pdpaConsentAt?: string;
+  pdpaConsentVersion?: string;
+  pdpaAnonymizedAt?: string;
 }
 
 export interface SaveOrderDesignInput {
@@ -1981,6 +1985,8 @@ export interface PublicCheckoutInput extends PublicCheckoutItemInput {
   deliveryMethod?: 'pickup' | 'shipping';
   shippingAddress?: string;
   paymentSlipDataUrl?: string;
+  pdpaConsentAccepted?: boolean;
+  pdpaConsentVersion?: string;
   items?: PublicCheckoutItemInput[];
 }
 
@@ -1988,6 +1994,7 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
   if (!body?.customerName?.trim()) {
     throw new Error('กรุณากรอกชื่อของคุณลูกค้าก่อนยืนยันสั่งทำ');
   }
+  assertPdpaConsentIfRequired(body.pdpaConsentAccepted);
 
   const initialCfg = getConfig();
   const deliveryMethod: DeliveryMethod = body.deliveryMethod === 'shipping' ? 'shipping' : 'pickup';
@@ -2398,6 +2405,12 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
         shapeId: blank?.id || item.shapeId,
         publicToken,
         hasPaymentSlip,
+        ...(body.pdpaConsentAccepted
+          ? {
+              pdpaConsentAt: now,
+              pdpaConsentVersion: body.pdpaConsentVersion || '2026-v1',
+            }
+          : {}),
         hasDesignFile: Boolean(item.designSnapshot),
         hasSvgFile: Boolean(item.laserSvgParams && tracedSvg !== null),
         rawFileCount: Array.isArray(item.rawImages) ? item.rawImages.length : 0,
@@ -4611,3 +4624,149 @@ export function getPublicOrderByToken(token: string) {
     branding: cfg.branding,
   };
 }
+
+export async function reloadOrdersCacheFromDb(): Promise<number> {
+  if (!isDbReady()) return readOrdersFile().length;
+  const db = getDb();
+  const rows = await db.query<{ payload_json: string }>('SELECT payload_json FROM orders');
+  const parsed: OrderItem[] = [];
+  for (const r of rows) {
+    if (!r?.payload_json) continue;
+    try {
+      const o = JSON.parse(r.payload_json) as OrderItem;
+      if (o && typeof o.id === 'string') parsed.push(o);
+    } catch {
+      // skip invalid row
+    }
+  }
+  parsed.sort((a, b) => {
+    const timeDiff = String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+    if (timeDiff !== 0) return timeDiff;
+    return String(b.queueNo || '').localeCompare(String(a.queueNo || ''));
+  });
+  ordersCache = parsed;
+  try {
+    atomicWriteFileSync(ORDERS_PATH, JSON.stringify(parsed, null, 2));
+  } catch {
+    // ignore file mirror failure
+  }
+  return parsed.length;
+}
+
+function getPdpaCountsInternal(retentionDays: number): {
+  eligibleOrderCount: number;
+  anonymizedOrderCount: number;
+} {
+  const orders = readOrdersFile();
+  const cutoffMs = Date.now() - Math.max(0, retentionDays) * 86_400_000;
+  let eligibleOrderCount = 0;
+  let anonymizedOrderCount = 0;
+
+  for (const o of orders) {
+    if (o.pdpaAnonymizedAt) {
+      anonymizedOrderCount += 1;
+      continue;
+    }
+    if (o.status !== 'done' && o.status !== 'cancelled') continue;
+    const refTs = Date.parse(o.updatedAt || o.createdAt || '');
+    if (retentionDays === 0 || (Number.isFinite(refTs) && refTs <= cutoffMs)) {
+      eligibleOrderCount += 1;
+    }
+  }
+  return { eligibleOrderCount, anonymizedOrderCount };
+}
+
+export async function anonymizeOrdersForPdpa(opts: {
+  retentionDays: number;
+  forceAllCompleted?: boolean;
+}): Promise<{ anonymizedOrders: number; deletedAssetFiles: number; freedBytes: number }> {
+  return ordersWriteQueue.runExclusive(async () => {
+    const orders = readOrdersFile();
+    const now = new Date().toISOString();
+    const cutoffMs = Date.now() - Math.max(0, opts.retentionDays) * 86_400_000;
+    let anonymizedOrders = 0;
+    let deletedAssetFiles = 0;
+    let freedBytes = 0;
+    const touchedOrders: OrderItem[] = [];
+
+    const nextOrders = orders.map((order) => {
+      if (order.pdpaAnonymizedAt) return order;
+      if (order.status !== 'done' && order.status !== 'cancelled') return order;
+      const refTs = Date.parse(order.updatedAt || order.createdAt || '');
+      if (!opts.forceAllCompleted && opts.retentionDays > 0 && Number.isFinite(refTs) && refTs > cutoffMs) {
+        return order;
+      }
+
+      try {
+        const dir = safeOrderDir(order.id);
+        if (fs.existsSync(dir)) {
+          for (const ext of ['png', 'jpg', 'webp']) {
+            const slipPath = path.join(dir, `payment-slip.${ext}`);
+            if (fs.existsSync(slipPath)) {
+              try {
+                freedBytes += fs.statSync(slipPath).size;
+                fs.rmSync(slipPath, { force: true });
+                deletedAssetFiles += 1;
+              } catch {
+                // ignore
+              }
+            }
+          }
+          for (const sub of ['01_raw', '02_custom']) {
+            const subDir = path.join(dir, sub);
+            if (fs.existsSync(subDir)) {
+              freedBytes += computeDirectorySizeBytes(subDir);
+              deletedAssetFiles += fs.readdirSync(subDir).length;
+              fs.rmSync(subDir, { recursive: true, force: true });
+            }
+          }
+        }
+      } catch {
+        // ignore invalid order dir
+      }
+
+      const updatedDesigns = Array.isArray(order.designs)
+        ? order.designs.map((d) => ({ ...d, rawFileCount: 0 }))
+        : undefined;
+
+      const updated: OrderItem = {
+        ...order,
+        customerName: 'ลูกค้า (ลบข้อมูลตาม PDPA)',
+        contact: '',
+        shippingAddress: '',
+        notes: '',
+        hasPaymentSlip: false,
+        rawFileCount: 0,
+        ...(updatedDesigns ? { designs: updatedDesigns } : {}),
+        pdpaAnonymizedAt: now,
+      };
+      anonymizedOrders += 1;
+      writePerOrderMeta(updated);
+      touchedOrders.push(updated);
+      return updated;
+    });
+
+    if (anonymizedOrders > 0) {
+      writeOrdersFile(nextOrders);
+      const db = isDbReady() ? getDb() : null;
+      for (const touched of touchedOrders) {
+        if (db) {
+          await db
+            .execute(
+              `DELETE FROM order_assets WHERE order_id = ? AND storage_driver != 's3' AND (asset_kind LIKE 'raw_%' OR asset_kind = 'slip')`,
+              [touched.id],
+            )
+            .catch(() => {});
+        }
+        await persistOrderToDb(touched).catch(() => {});
+      }
+    }
+
+    return { anonymizedOrders, deletedAssetFiles, freedBytes };
+  });
+}
+
+registerPdpaHandlers({
+  anonymizeOrders: anonymizeOrdersForPdpa,
+  countOrders: getPdpaCountsInternal,
+});

@@ -9,8 +9,8 @@
 - [x] **Phase 1: Security Hardening, Hybrid Auth, RBAC, Audit Log & AI Guardrails** *(เสร็จแล้ว — Commit `5f84f9f`)*
 - [x] **Phase 2: Dual Database (`SQLite` ↔ `MySQL/XAMPP`), Concurrency & Real-time SSE** *(เสร็จแล้ว — Commit `4db082d`)*
 - [x] **Phase 3: Flexible Product Catalog, Storage Adapter, Packages & White-Label Engine** *(เสร็จแล้ว — Commit `b4cf0c5`)*
-- [x] **Phase 4: Commercial POS, Slip Verification, Packaging & Licensing** *(เสร็จแล้ว)*
-- [ ] **Phase 5: QA, Automated Load/Concurrency Testing, Backup & PDPA**
+- [x] **Phase 4: Commercial POS, Slip Verification, Packaging & Licensing** *(เสร็จแล้ว — Commit `ebba640`)*
+- [x] **Phase 5: QA, Automated Load/Concurrency Testing, Backup & PDPA** *(เสร็จแล้ว)*
 - [ ] **Phase 6: Laser Execution Engine, Dynamic Jig & Safety Interlocks** *(พัฒนาหลังสุด)*
 
 ---
@@ -108,18 +108,17 @@
 
 ---
 
-### Phase 5: Quality Assurance, Observability & PDPA Compliance
+### Phase 5: Quality Assurance, Observability, Backup & PDPA Compliance ✅ *(เสร็จแล้ว)*
 *เป้าหมาย: รับประกันความเสถียรระดับ Production ลดปัญหาหน้างาน และรองรับกฎหมาย PDPA*
 
-1. **Automated Test Suite & Load Testing**:
-   - Integration Tests พิสูจน์ความถูกต้องของ Database Transaction (ยิงสั่งซื้อพร้อมกันหลายสิบ Request ต้องไม่ขายเกินสต็อกและเลขคิวไม่ซ้ำ/สลับ)
-   - Load Test จำลองลูกค้าเปิด `/shop` + สแกน QR + ส่งออเดอร์พร้อมกัน 50+ เครื่อง
-2. **Observability & Automated Backup**:
-   - Structured Logging + Health/Disk/AI Alerting
-   - Auto-Backup ฐานข้อมูล (`SQLite VACUUM INTO` / `mysqldump`) + ไฟล์งานลง Google Drive / S3 / โฟลเดอร์สำรอง พร้อมปุ่ม **Restore 1 คลิก**
-3. **PDPA & Data Retention**:
-   - หน้าจอยืนยันความยินยอม (Consent) ก่อนลูกค้าอัปโหลดภาพถ่าย
-   - ระบบตั้งเวลาลบรูปถ่ายส่วนตัว, สลิปโอนเงิน, และที่อยู่จัดส่งอัตโนมัติหลังปิดออเดอร์ครบ X วัน
+1. **Automated Test Suite & 50+ Client Load Testing** (`server/__tests__/phase5-qa-backup-pdpa-load.test.ts`):
+   - Integration Tests ทดสอบ Backup/Restore, PDPA Consent & Anonymization, Observability Metrics, และ Stress Test จำลองโหลดพร้อมกัน (50 concurrent catalog/queue reads + 40 concurrent checkouts) พิสูจน์ `0` 5xx errors, ไม่ขายเกินสต็อก และเลขคิวเรียงไม่ซ้ำ
+2. **Observability & Automated Backup / 1-Click Restore** (`server/observabilityService.ts`, `server/backupService.ts`):
+   - `X-Request-Id` header, Request latency ring buffer (`avg` / `p95`), Redacted JSON structured logging, Alert evaluator (`GET /api/ops/status`)
+   - สำรองฐานข้อมูล gzip JSON + `SQLite VACUUM INTO` พร้อม SHA-256 verification, Pre-restore safety snapshot และ **Restore 1 คลิก** (`POST /api/backups/:filename/restore`) ในหน้า `รายงาน & บัญชี`
+3. **PDPA Consent & Data Retention** (`server/pdpaService.ts`, `src/components/CustomerPortal.tsx`):
+   - Checkbox ยืนยันความยินยอม PDPA ในหน้า Checkout `/shop` (`PDPA_ENFORCE_CONSENT_API=true` สำหรับบังคับฝั่ง API)
+   - ระบบตั้งเวลาลบข้อมูลส่วนบุคคล (ชื่อ เบอร์ ที่อยู่ รูปถ่าย สลิป) หลังปิดงานครบกำหนด (`PDPA_RETENTION_DAYS`) โดยยังคงข้อมูลยอดขาย/ต้นทุนไว้ในบัญชี (`POST /api/pdpa/purge`)
 
 ---
 

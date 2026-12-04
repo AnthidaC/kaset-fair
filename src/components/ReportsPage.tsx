@@ -1,21 +1,30 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   BarChart3,
   Coins,
+  DatabaseBackup,
   Download,
   KeyRound,
   Layers,
   Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
+  ShieldAlert,
   ShieldCheck,
+  Trash2,
   TrendingUp,
 } from 'lucide-react';
 import type {
   AuthUserInfo,
+  BackupMetadata,
   CreditWalletResponse,
   FinancialReportResponse,
   LicenseStatusResponse,
+  OpsStatusResponse,
+  PdpaStatusResponse,
   StockLedgerEntry,
 } from '../types';
 import { withUrlBase } from '../utils/urlBase';
@@ -34,11 +43,17 @@ export function ReportsPage({ currentUser, onShowToast, onLicenseActivated }: Re
   const [ledger, setLedger] = useState<StockLedgerEntry[]>([]);
   const [license, setLicense] = useState<LicenseStatusResponse | null>(null);
   const [credits, setCredits] = useState<CreditWalletResponse | null>(null);
+  const [opsStatus, setOpsStatus] = useState<OpsStatusResponse | null>(null);
+  const [backups, setBackups] = useState<BackupMetadata[]>([]);
+  const [pdpa, setPdpa] = useState<PdpaStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [licenseInput, setLicenseInput] = useState('');
   const [activating, setActivating] = useState(false);
   const [topupAmount, setTopupAmount] = useState(50);
   const [topupBusy, setTopupBusy] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [restoreBusy, setRestoreBusy] = useState<string | null>(null);
+  const [pdpaBusy, setPdpaBusy] = useState(false);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -48,11 +63,14 @@ export function ReportsPage({ currentUser, onShowToast, onLicenseActivated }: Re
       if (toDate) params.set('to', toDate);
       const q = params.toString() ? `?${params.toString()}` : '';
 
-      const [repRes, ledRes, licRes, crdRes] = await Promise.all([
+      const [repRes, ledRes, licRes, crdRes, opsRes, bkpRes, pdpaRes] = await Promise.all([
         fetch(withUrlBase(`/api/reports/financial${q}`)),
         fetch(withUrlBase('/api/reports/stock-ledger?limit=50')),
         fetch(withUrlBase('/api/license/status')),
         fetch(withUrlBase('/api/credits')),
+        fetch(withUrlBase('/api/ops/status')),
+        isOwner ? fetch(withUrlBase('/api/backups')) : Promise.resolve(null),
+        fetch(withUrlBase('/api/pdpa/status')),
       ]);
       if (repRes.ok) setReport((await repRes.json()) as FinancialReportResponse);
       if (ledRes.ok) {
@@ -61,12 +79,18 @@ export function ReportsPage({ currentUser, onShowToast, onLicenseActivated }: Re
       }
       if (licRes.ok) setLicense((await licRes.json()) as LicenseStatusResponse);
       if (crdRes.ok) setCredits((await crdRes.json()) as CreditWalletResponse);
+      if (opsRes.ok) setOpsStatus((await opsRes.json()) as OpsStatusResponse);
+      if (bkpRes && bkpRes.ok) {
+        const b = (await bkpRes.json()) as { backups: BackupMetadata[] };
+        setBackups(b.backups || []);
+      }
+      if (pdpaRes.ok) setPdpa((await pdpaRes.json()) as PdpaStatusResponse);
     } catch {
       onShowToast('โหลดข้อมูลรายงานไม่สำเร็จ');
     } finally {
       setLoading(false);
     }
-  }, [fromDate, toDate, onShowToast]);
+  }, [fromDate, toDate, isOwner, onShowToast]);
 
   useEffect(() => {
     void loadAll();
@@ -410,6 +434,202 @@ export function ReportsPage({ currentUser, onShowToast, onLicenseActivated }: Re
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+
+        {/* Phase 5: Ops Health, Backup/Restore & PDPA Retention */}
+        <div className="grid gap-4 lg:grid-cols-2">
+          {/* Observability & Backup */}
+          <div className="rounded-2xl border border-stone-200 bg-white p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Activity className="h-4 w-4 text-sky-700" />
+                <h3 className="text-sm font-bold text-stone-900">สถานะเซิร์ฟเวอร์ & สำรองฐานข้อมูล (1-Click Restore)</h3>
+              </div>
+              {isOwner && (
+                <button
+                  type="button"
+                  disabled={backupBusy}
+                  onClick={async () => {
+                    setBackupBusy(true);
+                    try {
+                      const res = await fetch(withUrlBase('/api/backups'), { method: 'POST' });
+                      const d = (await res.json()) as { ok?: boolean; error?: string };
+                      if (!res.ok) throw new Error(d.error || 'สำรองข้อมูลไม่สำเร็จ');
+                      onShowToast('สำรองฐานข้อมูลเรียบร้อยแล้ว');
+                      await loadAll();
+                    } catch (err) {
+                      onShowToast(err instanceof Error ? err.message : 'สำรองข้อมูลไม่สำเร็จ');
+                    } finally {
+                      setBackupBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-xl bg-sky-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-sky-800 disabled:opacity-50"
+                >
+                  <DatabaseBackup className="h-3.5 w-3.5" />
+                  {backupBusy ? 'กำลังสำรอง...' : 'สำรองข้อมูลทันที'}
+                </button>
+              )}
+            </div>
+
+            {opsStatus && (
+              <div className="mb-3 grid grid-cols-2 gap-2 rounded-xl bg-stone-50 p-3 text-xs sm:grid-cols-4">
+                <div>
+                  <div className="text-[10px] text-stone-500">Requests / p95</div>
+                  <div className="font-mono font-bold text-stone-900">
+                    {opsStatus.metrics.totalRequests} / {opsStatus.metrics.p95LatencyMs}ms
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-stone-500">Errors (5xx)</div>
+                  <div className={`font-mono font-bold ${opsStatus.metrics.error5xxCount > 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
+                    {opsStatus.metrics.error5xxCount}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-stone-500">Memory RSS</div>
+                  <div className="font-mono font-bold text-stone-900">{opsStatus.metrics.memory.rssMb} MB</div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-stone-500">Uptime</div>
+                  <div className="font-mono font-bold text-stone-900">{Math.floor(opsStatus.metrics.uptimeSeconds / 60)}m</div>
+                </div>
+              </div>
+            )}
+
+            {opsStatus?.alerts && opsStatus.alerts.length > 0 && (
+              <div className="mb-3 space-y-1.5">
+                {opsStatus.alerts.map((al) => (
+                  <div
+                    key={al.code}
+                    className={`flex items-center gap-2 rounded-xl px-3 py-1.5 text-xs ${
+                      al.level === 'critical'
+                        ? 'bg-rose-50 text-rose-800 ring-1 ring-rose-200'
+                        : 'bg-amber-50 text-amber-900 ring-1 ring-amber-200'
+                    }`}
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{al.message}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {isOwner && (
+              <div className="max-h-40 space-y-1.5 overflow-y-auto text-xs">
+                {backups.length === 0 && (
+                  <p className="text-[11px] text-stone-500">ยังไม่มีไฟล์สำรองข้อมูล</p>
+                )}
+                {backups.map((b) => (
+                  <div
+                    key={b.filename}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 bg-stone-50/70 px-3 py-2"
+                  >
+                    <div>
+                      <div className="font-mono text-[11px] font-bold text-stone-800">{b.filename}</div>
+                      <div className="text-[10px] text-stone-500">
+                        {b.orderCount} ออเดอร์ • {(b.sizeBytes / 1024).toFixed(1)} KB • {b.driver}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <a
+                        href={withUrlBase(`/api/backups/${encodeURIComponent(b.filename)}/download`)}
+                        className="rounded-lg border border-stone-300 bg-white px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+                      >
+                        ดาวน์โหลด
+                      </a>
+                      <button
+                        type="button"
+                        disabled={restoreBusy !== null}
+                        onClick={async () => {
+                          if (!window.confirm(`ยืนยันกู้คืนฐานข้อมูลจาก "${b.filename}"? (ระบบจะสำรองข้อมูลปัจจุบันเก็บไว้ก่อนอัตโนมัติ)`)) {
+                            return;
+                          }
+                          setRestoreBusy(b.filename);
+                          try {
+                            const res = await fetch(
+                              withUrlBase(`/api/backups/${encodeURIComponent(b.filename)}/restore`),
+                              { method: 'POST' },
+                            );
+                            const d = (await res.json()) as { restoredOrders?: number; error?: string };
+                            if (!res.ok) throw new Error(d.error || 'กู้คืนข้อมูลไม่สำเร็จ');
+                            onShowToast(`กู้คืนข้อมูลสำเร็จ (${d.restoredOrders ?? 0} ออเดอร์)`);
+                            await loadAll();
+                          } catch (err) {
+                            onShowToast(err instanceof Error ? err.message : 'กู้คืนข้อมูลไม่สำเร็จ');
+                          } finally {
+                            setRestoreBusy(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-amber-700 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-800 disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        {restoreBusy === b.filename ? 'กำลังกู้...' : 'Restore 1 คลิก'}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* PDPA Data Retention */}
+          <div className="rounded-2xl border border-stone-200 bg-white p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="h-4 w-4 text-emerald-700" />
+                <h3 className="text-sm font-bold text-stone-900">PDPA Data Retention (ลบข้อมูลส่วนบุคคลตามอายุ)</h3>
+              </div>
+              <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800">
+                เก็บข้อมูล {pdpa?.retentionDays ?? 30} วัน
+              </span>
+            </div>
+
+            {pdpa && (
+              <div className="space-y-3 text-xs">
+                <div className="grid grid-cols-2 gap-2 rounded-xl bg-stone-50 p-3">
+                  <div>
+                    <div className="text-[10px] text-stone-500">คิวครบกำหนดรอ Purge</div>
+                    <div className="text-lg font-black text-amber-800">{pdpa.eligibleOrderCount} คิว</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-stone-500">Anonymize แล้วทั้งหมด</div>
+                    <div className="text-lg font-black text-emerald-800">{pdpa.anonymizedOrderCount} คิว</div>
+                  </div>
+                </div>
+                <p className="text-[11px] text-stone-500">
+                  ระบบจะลบชื่อ, เบอร์โทร, ที่อยู่, สลิป และรูปถ่ายส่วนตัวของออเดอร์ที่ปิดงานครบกำหนด โดยคงตัวเลขยอดขาย/ต้นทุนไว้ในบัญชีเหมือนเดิม
+                </p>
+                {isOwner && (
+                  <button
+                    type="button"
+                    disabled={pdpaBusy}
+                    onClick={async () => {
+                      setPdpaBusy(true);
+                      try {
+                        const res = await fetch(withUrlBase('/api/pdpa/purge'), {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({}),
+                        });
+                        const d = (await res.json()) as { anonymizedOrders?: number; error?: string };
+                        if (!res.ok) throw new Error(d.error || 'ล้างข้อมูล PDPA ไม่สำเร็จ');
+                        onShowToast(`ล้างข้อมูลส่วนตัวคิวครบกำหนดแล้ว (${d.anonymizedOrders ?? 0} คิว)`);
+                        await loadAll();
+                      } catch (err) {
+                        onShowToast(err instanceof Error ? err.message : 'ล้างข้อมูล PDPA ไม่สำเร็จ');
+                      } finally {
+                        setPdpaBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {pdpaBusy ? 'กำลังลบข้อมูล...' : 'ล้างข้อมูลส่วนตัวคิวครบกำหนด (PDPA Purge)'}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>

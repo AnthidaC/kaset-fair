@@ -321,6 +321,7 @@ export function CustomerPortal() {
   } | null>(null);
   const [cartItems, setCartItems] = useState<CartDesignItem[]>([]);
   const [notes, setNotes] = useState('');
+  const [pdpaAccepted, setPdpaAccepted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<SubmittedReceipt | null>(null);
@@ -717,6 +718,7 @@ export function CustomerPortal() {
     setSlipQrReceivedNotice(false);
     lastHandledSlipUploadIdRef.current = null;
     setNotes('');
+    setPdpaAccepted(false);
     setConfirmStartOver(false);
     setConfirmResetDesign(false);
     setResetNotice(false);
@@ -736,6 +738,7 @@ export function CustomerPortal() {
     setSlipQrReceivedNotice(false);
     lastHandledSlipUploadIdRef.current = null;
     setNotes('');
+    setPdpaAccepted(false);
     setConfirmStartOver(false);
     setConfirmResetDesign(false);
     prepareFreshCanvasState(true);
@@ -1274,6 +1277,10 @@ export function CustomerPortal() {
       setSubmitError(copy.step3.errEmptyCart);
       return;
     }
+    if (!pdpaAccepted) {
+      setSubmitError('กรุณายืนยันความยินยอมตามนโยบายความเป็นส่วนตัว (PDPA) ก่อนสั่งทำ');
+      return;
+    }
 
     setSubmitting(true);
     setSubmitError(null);
@@ -1298,6 +1305,8 @@ export function CustomerPortal() {
           paymentStatus,
           paymentSlipDataUrl: paymentSlipDataUrl || undefined,
           notes: notes.trim(),
+          pdpaConsentAccepted: true,
+          pdpaConsentVersion: '2026-v1',
           items: materializedItems.map((item) => {
             const cleanedNfc = item.hasNfc
               ? item.nfcLinks
@@ -3569,6 +3578,20 @@ export function CustomerPortal() {
                 className="mt-1 w-full rounded-xl border border-stone-300 px-3 py-2 outline-none focus:border-amber-600"
               />
             </div>
+
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-2xl border border-stone-200 bg-stone-50/80 p-3 text-[11px] leading-relaxed text-stone-600">
+              <input
+                type="checkbox"
+                checked={pdpaAccepted}
+                onChange={(e) => setPdpaAccepted(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-amber-700"
+              />
+              <span>
+                <strong className="text-stone-800">ยินยอมการเก็บรักษาข้อมูล (PDPA):</strong>{' '}
+                รูปถ่าย, สลิปโอนเงิน และข้อมูลติดต่อใช้เพื่อผลิตชิ้นงานและแจ้งคิวเท่านั้น โดยระบบจะลบรูปถ่ายส่วนตัวและข้อมูลติดต่ออัตโนมัติภายใน{' '}
+                {catalog.pdpaRetentionDays ?? 30} วันหลังปิดงาน
+              </span>
+            </label>
 
             {submitError && (
               <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800">{submitError}</div>
