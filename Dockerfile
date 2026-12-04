@@ -38,6 +38,7 @@ RUN npm ci --omit=dev \
 
 COPY --from=builder /app/dist ./dist
 COPY server/*.ts server/*.d.ts server/*.py ./server/
+COPY server/db ./server/db
 
 RUN mkdir -p /app/data
 
@@ -46,6 +47,7 @@ ENV NODE_ENV=production \
     URL_BASE= \
     PUBLIC_BASE_URL= \
     DATA_DIR=/app/data \
+    DB_DRIVER=sqlite \
     PYTHON_BIN=/opt/hf-venv/bin/python
 
 EXPOSE 3000

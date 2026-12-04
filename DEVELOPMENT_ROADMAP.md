@@ -7,7 +7,7 @@
 ## สถานะความคืบหน้า (Progress Checklist)
 
 - [x] **Phase 1: Security Hardening, Hybrid Auth, RBAC, Audit Log & AI Guardrails** *(เสร็จแล้ว — Commit `5f84f9f`)*
-- [ ] **Phase 2: Dual Database (`SQLite` ↔ `MySQL/XAMPP`), Concurrency & Real-time SSE**
+- [x] **Phase 2: Dual Database (`SQLite` ↔ `MySQL/XAMPP`), Concurrency & Real-time SSE** *(เสร็จแล้ว)*
 - [ ] **Phase 3: Flexible Product Catalog, Custom Add-ons & White-Label Engine**
 - [ ] **Phase 4: Commercial POS, Slip Verification, Packaging & Licensing**
 - [ ] **Phase 5: QA, Automated Load/Concurrency Testing, Backup & PDPA**
@@ -51,7 +51,7 @@
 
 ---
 
-### Phase 2: Dual Database (`SQLite` ↔ `MySQL/XAMPP`), Concurrency & Real-time SSE
+### Phase 2: Dual Database (`SQLite` ↔ `MySQL/XAMPP`), Concurrency & Real-time SSE ✅ *(เสร็จแล้ว)*
 *เป้าหมาย: รองรับลูกค้าเปิด `/shop` และสแกน QR พร้อมกันหลายสิบคนโดยไม่เกิดสต็อกเพี้ยน เลขคิวสลับ หรือ RAM เต็ม พร้อมสลับฐานข้อมูลระหว่าง SQLite และ MySQL (XAMPP) ได้ผ่าน `.env`*
 
 1. **Dual Database Layer (`DB_DRIVER=sqlite | mysql`)**:

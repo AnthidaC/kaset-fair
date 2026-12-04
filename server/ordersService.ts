@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import sharp from 'sharp';
@@ -5,9 +6,21 @@ import {
   getApiSettingsSnapshot,
   getConfig,
   getPortableSettingsSnapshot,
-  saveSettings,
+  saveSettingsAsync,
+  syncStockCacheFromValues,
+  type AppConfig,
   type SettingsUpdatePayload,
 } from './config.js';
+import {
+  buildForUpdateSuffix,
+  buildUpsertCounterSql,
+  buildUpsertKvSql,
+  buildUpsertOrderSql,
+  buildUpsertStockSql,
+  getDb,
+  isDbReady,
+  type DbExecutor,
+} from './db/database.js';
 import { tracePngToLightBurnSvg, type ExportSvgParams } from './exportService.js';
 import { getDataDir, resolveDataPath } from './runtimePaths.js';
 import {
@@ -18,6 +31,7 @@ import {
   readJsonWithBackupFallback,
   type DiskSpaceInfo,
 } from './safeStorage.js';
+import { publishCatalogUpdated, publishOrdersChanged } from './sseService.js';
 
 export type OrderStatus = 'pending' | 'lasering' | 'nfc' | 'done' | 'cancelled';
 export type PaymentStatus = 'unpaid' | 'transfer' | 'cash';
@@ -343,11 +357,41 @@ function readOrdersFile(): OrderItem[] {
 }
 
 function writeOrdersFile(orders: OrderItem[]): void {
-  atomicWriteFileSync(ORDERS_PATH, JSON.stringify(orders, null, 2), 'utf8');
   ordersCache = orders;
+  if (!isDbReady()) {
+    atomicWriteFileSync(ORDERS_PATH, JSON.stringify(orders, null, 2), 'utf8');
+  }
 }
 
-function nextQueueNo(orders: OrderItem[]): string {
+async function upsertOrderInTx(tx: DbExecutor, order: OrderItem): Promise<void> {
+  await tx.execute(buildUpsertOrderSql(tx.driver), [
+    order.id,
+    order.queueNo,
+    order.createdAt,
+    order.updatedAt,
+    order.source ?? 'admin',
+    order.productCategory ?? 'keychain',
+    order.customerName,
+    order.paymentStatus,
+    order.status,
+    order.totalPrice,
+    order.orderGroup ?? null,
+    order.sheetSynced ? 1 : 0,
+    JSON.stringify(order),
+  ]);
+}
+
+async function persistOrderToDb(order: OrderItem): Promise<void> {
+  if (!isDbReady()) return;
+  await upsertOrderInTx(getDb(), order);
+}
+
+async function deleteOrderFromDb(id: string): Promise<void> {
+  if (!isDbReady()) return;
+  await getDb().execute('DELETE FROM orders WHERE id = ?', [id]);
+}
+
+function getMaxQueueNumber(orders: OrderItem[]): number {
   let maxNum = 0;
   for (const o of orders) {
     const m = o.queueNo.match(/(\d+)$/);
@@ -355,7 +399,36 @@ function nextQueueNo(orders: OrderItem[]): string {
       maxNum = Math.max(maxNum, Number(m[1]));
     }
   }
-  return `Q${String(maxNum + 1).padStart(3, '0')}`;
+  return maxNum;
+}
+
+async function reserveQueueSequenceInTx(
+  tx: DbExecutor,
+  count: number,
+  fallbackOrders: OrderItem[],
+): Promise<number> {
+  const row = await tx.queryOne<{ current_value: number }>(
+    `SELECT current_value FROM app_counters WHERE counter_key = ?${buildForUpdateSuffix(tx.driver)}`,
+    ['order_queue_seq'],
+  );
+  const currentCounter = Number(row?.current_value ?? 0);
+  const baseline = Math.max(currentCounter, getMaxQueueNumber(fallbackOrders));
+  const startSeq = baseline + 1;
+  const endSeq = baseline + Math.max(1, count);
+  await tx.execute(buildUpsertCounterSql(tx.driver), [
+    'order_queue_seq',
+    endSeq,
+    new Date().toISOString(),
+  ]);
+  return startSeq;
+}
+
+function formatQueueNo(seq: number): string {
+  return `Q${String(seq).padStart(3, '0')}`;
+}
+
+function nextQueueNo(orders: OrderItem[]): string {
+  return formatQueueNo(getMaxQueueNumber(orders) + 1);
 }
 
 export function peekNextQueueNo(): string {
@@ -846,7 +919,7 @@ async function runSyncWorker(): Promise<void> {
       const cfg = getConfig();
       if (!cfg.sheetWebhookUrl) {
         syncQueue.delete(readyEntry.orderId);
-        await ordersWriteQueue.runExclusive(() => {
+        await ordersWriteQueue.runExclusive(async () => {
           const orders = readOrdersFile();
           const idx = orders.findIndex((o) => o.id === readyEntry!.orderId);
           if (idx !== -1 && orders[idx].syncPending) {
@@ -855,6 +928,7 @@ async function runSyncWorker(): Promise<void> {
             next[idx] = updated;
             writeOrdersFile(next);
             writePerOrderMeta(updated);
+            await persistOrderToDb(updated);
           }
         });
         activeSyncOrderId = null;
@@ -873,7 +947,7 @@ async function runSyncWorker(): Promise<void> {
 
       if (syncRes.ok) {
         syncQueue.delete(readyEntry.orderId);
-        await ordersWriteQueue.runExclusive(() => {
+        await ordersWriteQueue.runExclusive(async () => {
           const orders = readOrdersFile();
           const idx = orders.findIndex((o) => o.id === readyEntry!.orderId);
           if (idx === -1) return;
@@ -900,6 +974,7 @@ async function runSyncWorker(): Promise<void> {
           next[idx] = updated;
           writeOrdersFile(next);
           writePerOrderMeta(updated);
+          await persistOrderToDb(updated);
         });
       } else {
         const nextAttempts = readyEntry.attempts + 1;
@@ -915,7 +990,7 @@ async function runSyncWorker(): Promise<void> {
           syncQueue.delete(readyEntry.orderId);
         }
 
-        await ordersWriteQueue.runExclusive(() => {
+        await ordersWriteQueue.runExclusive(async () => {
           const orders = readOrdersFile();
           const idx = orders.findIndex((o) => o.id === readyEntry!.orderId);
           if (idx === -1) return;
@@ -929,6 +1004,7 @@ async function runSyncWorker(): Promise<void> {
           next[idx] = updated;
           writeOrdersFile(next);
           writePerOrderMeta(updated);
+          await persistOrderToDb(updated);
         });
       }
 
@@ -1416,7 +1492,160 @@ function sanitizeNfcLinks(
   return { nfcLinks: cleaned, nfcLinkSummary: summary };
 }
 
-export async function createOrder(input: CreateOrderInput): Promise<{ order: OrderItem; summary: OrderSummary }> {
+interface PreparedDiskAssets {
+  hasDesignFile: boolean;
+  hasSvgFile: boolean;
+  hasPaymentSlip: boolean;
+  rawFileCount: number;
+  storedThumbUrl?: string;
+  initialDesigns?: OrderDesignVariant[];
+}
+
+function writeOrderDiskAssets(params: {
+  id: string;
+  queueNo: string;
+  customerName: string;
+  woodShape: string;
+  styleType: string;
+  engravedText: string;
+  quantity: number;
+  now: string;
+  input: CreateOrderInput;
+  tracedSvg: string | null;
+}): PreparedDiskAssets {
+  const { id, queueNo, customerName, woodShape, styleType, engravedText, quantity, now, input, tracedSvg } = params;
+  const filePrefix = `${queueNo}_${sanitizeCustomerFilePart(customerName)}`;
+
+  let hasDesignFile = false;
+  let hasSvgFile = false;
+  let hasPaymentSlip = false;
+  let rawFileCount = 0;
+
+  const parsedSlip = input.paymentSlipDataUrl ? parseDataUrl(input.paymentSlipDataUrl) : null;
+
+  const uniqueRawImages: RawOrderImageInput[] = [];
+  if (Array.isArray(input.rawImages)) {
+    const seen = new Set<string>();
+    for (const item of input.rawImages) {
+      if (!item || typeof item.dataUrl !== 'string' || !item.dataUrl.startsWith('data:image/')) continue;
+      if (seen.has(item.dataUrl)) continue;
+      seen.add(item.dataUrl);
+      uniqueRawImages.push(item);
+      if (uniqueRawImages.length >= 6) break;
+    }
+  }
+
+  const initialDesignId = 'd-1';
+  let initialDesigns: OrderDesignVariant[] | undefined;
+
+  const dir = safeOrderDir(id);
+  fs.mkdirSync(dir, { recursive: true });
+
+  const hasDesignAssets = Boolean(input.designSnapshot || input.mockupDataUrl || input.laserSvgParams);
+  let storedThumbUrl: string | undefined;
+
+  if (parsedSlip) {
+    fs.writeFileSync(path.join(dir, `payment-slip.${parsedSlip.ext}`), parsedSlip.buffer);
+    hasPaymentSlip = true;
+  }
+
+  if (hasDesignAssets) {
+    const variantDir = safeOrderDesignDir(id, initialDesignId);
+    fs.mkdirSync(variantDir, { recursive: true });
+
+    if (input.designSnapshot) {
+      const jsonStr = JSON.stringify(input.designSnapshot);
+      fs.writeFileSync(path.join(variantDir, 'design.json'), jsonStr, 'utf8');
+      hasDesignFile = true;
+    }
+    if (input.mockupDataUrl) {
+      const cleanPng = input.mockupDataUrl.replace(/^data:image\/\w+;base64,/, '');
+      const buf = Buffer.from(cleanPng, 'base64');
+      fs.writeFileSync(path.join(variantDir, 'mockup.png'), buf);
+    }
+    if (input.laserSvgParams) {
+      if (input.laserSvgParams.pngBase64) {
+        const cleanBw = input.laserSvgParams.pngBase64.replace(/^data:image\/\w+;base64,/, '');
+        const bwBuf = Buffer.from(cleanBw, 'base64');
+        fs.writeFileSync(path.join(variantDir, 'laser-bw.png'), bwBuf);
+      }
+      if (tracedSvg !== null) {
+        fs.writeFileSync(path.join(variantDir, 'laser.svg'), tracedSvg, 'utf8');
+        hasSvgFile = true;
+      }
+    }
+    if (input.thumbnailDataUrl) {
+      storedThumbUrl = persistThumbnailFile(
+        variantDir,
+        input.thumbnailDataUrl,
+        `/api/orders/${encodeURIComponent(id)}/designs/${encodeURIComponent(initialDesignId)}/thumb`,
+      );
+    }
+  } else if (input.thumbnailDataUrl) {
+    storedThumbUrl = persistThumbnailFile(
+      dir,
+      input.thumbnailDataUrl,
+      `/api/orders/${encodeURIComponent(id)}/thumb`,
+    );
+  }
+
+  if (uniqueRawImages.length > 0) {
+    const rawDir = path.join(dir, '01_raw');
+    fs.mkdirSync(rawDir, { recursive: true });
+    const manifest: RawManifestEntry[] = [];
+    let idx = 0;
+    for (const rawImg of uniqueRawImages) {
+      const parsed = parseDataUrl(rawImg.dataUrl);
+      if (!parsed) continue;
+      idx += 1;
+      const roleSlug = rawImg.role === 'signature' ? 'signature' : rawImg.role === 'secondary' ? 'secondary' : 'main';
+      const labelSlug = rawImg.label ? sanitizeCustomerFilePart(rawImg.label).slice(0, 20) : '';
+      const fileName = `${filePrefix}_raw_${String(idx).padStart(2, '0')}_${roleSlug}${labelSlug && labelSlug !== roleSlug ? `_${labelSlug}` : ''}.${parsed.ext}`;
+      fs.writeFileSync(path.join(rawDir, fileName), parsed.buffer);
+      manifest.push({
+        fileName,
+        mimeType: parsed.mimeType,
+        role: roleSlug,
+        label: rawImg.label,
+      });
+    }
+    if (manifest.length > 0) {
+      fs.writeFileSync(path.join(rawDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+      rawFileCount = manifest.length;
+    }
+  }
+
+  if (hasDesignAssets) {
+    initialDesigns = [
+      {
+        id: initialDesignId,
+        label: 'แบบที่ 1',
+        copies: quantity,
+        woodShape,
+        styleType,
+        engravedText,
+        thumbnailDataUrl: storedThumbUrl,
+        hasDesignFile,
+        hasSvgFile,
+        rawFileCount,
+        updatedAt: now,
+      },
+    ];
+  }
+
+  return {
+    hasDesignFile,
+    hasSvgFile,
+    hasPaymentSlip,
+    rawFileCount,
+    storedThumbUrl,
+    initialDesigns,
+  };
+}
+
+export async function createOrder(
+  input: CreateOrderInput & { explicitQueueNo?: string },
+): Promise<{ order: OrderItem; summary: OrderSummary }> {
   const svgPromise = input.laserSvgParams ? tracePngToLightBurnSvg(input.laserSvgParams) : Promise.resolve(null);
   const tracedSvg = await svgPromise;
 
@@ -1427,8 +1656,8 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
     await runAutoPruneIfNeeded('low-disk');
   }
 
-  const created = await ordersWriteQueue.runExclusive(() => {
-    const executeCreate = () => {
+  const created = await ordersWriteQueue.runExclusive(async () => {
+    const executeCreate = async () => {
       const orders = readOrdersFile();
       const now = new Date().toISOString();
       const quantity = Math.max(1, Math.round(Number(input.quantity) || 1));
@@ -1441,130 +1670,36 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
       const totalCost = Number((quantity * unitCost).toFixed(2));
       const profit = Number((quantity * unitPrice - totalCost).toFixed(2));
       const id = `ord-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-      const queueNo = nextQueueNo(orders);
-      const customerName = (input.customerName || '').trim() || 'ลูกค้าหน้าร้าน';
-      const filePrefix = `${queueNo}_${sanitizeCustomerFilePart(customerName)}`;
 
-      let hasDesignFile = false;
-      let hasSvgFile = false;
-      let hasPaymentSlip = false;
-      let rawFileCount = 0;
-
-      const parsedSlip = input.paymentSlipDataUrl ? parseDataUrl(input.paymentSlipDataUrl) : null;
-
-      const uniqueRawImages: RawOrderImageInput[] = [];
-      if (Array.isArray(input.rawImages)) {
-        const seen = new Set<string>();
-        for (const item of input.rawImages) {
-          if (!item || typeof item.dataUrl !== 'string' || !item.dataUrl.startsWith('data:image/')) continue;
-          if (seen.has(item.dataUrl)) continue;
-          seen.add(item.dataUrl);
-          uniqueRawImages.push(item);
-          if (uniqueRawImages.length >= 6) break;
+      let queueNo = input.explicitQueueNo || '';
+      if (!queueNo) {
+        if (isDbReady()) {
+          const seq = await getDb().transaction((tx) => reserveQueueSequenceInTx(tx, 1, orders));
+          queueNo = formatQueueNo(seq);
+        } else {
+          queueNo = nextQueueNo(orders);
         }
       }
 
+      const customerName = (input.customerName || '').trim() || 'ลูกค้าหน้าร้าน';
       const woodShape = (input.woodShape || '').trim() || 'สี่เหลี่ยมมุมมน';
       const styleType = (input.styleType || '').trim() || 'การ์ตูน AI';
       const engravedText = (input.engravedText || '').trim();
-      const initialDesignId = 'd-1';
-      let initialDesigns: OrderDesignVariant[] | undefined;
-
       const dir = safeOrderDir(id);
+
       try {
-        fs.mkdirSync(dir, { recursive: true });
-
-        const hasDesignAssets = Boolean(input.designSnapshot || input.mockupDataUrl || input.laserSvgParams);
-        let storedThumbUrl: string | undefined;
-
-        if (parsedSlip) {
-          fs.writeFileSync(path.join(dir, `payment-slip.${parsedSlip.ext}`), parsedSlip.buffer);
-          hasPaymentSlip = true;
-        }
-
-        if (hasDesignAssets) {
-          const variantDir = safeOrderDesignDir(id, initialDesignId);
-          fs.mkdirSync(variantDir, { recursive: true });
-
-          if (input.designSnapshot) {
-            const jsonStr = JSON.stringify(input.designSnapshot);
-            fs.writeFileSync(path.join(variantDir, 'design.json'), jsonStr, 'utf8');
-            hasDesignFile = true;
-          }
-          if (input.mockupDataUrl) {
-            const cleanPng = input.mockupDataUrl.replace(/^data:image\/\w+;base64,/, '');
-            const buf = Buffer.from(cleanPng, 'base64');
-            fs.writeFileSync(path.join(variantDir, 'mockup.png'), buf);
-          }
-          if (input.laserSvgParams) {
-            if (input.laserSvgParams.pngBase64) {
-              const cleanBw = input.laserSvgParams.pngBase64.replace(/^data:image\/\w+;base64,/, '');
-              const bwBuf = Buffer.from(cleanBw, 'base64');
-              fs.writeFileSync(path.join(variantDir, 'laser-bw.png'), bwBuf);
-            }
-            if (tracedSvg !== null) {
-              fs.writeFileSync(path.join(variantDir, 'laser.svg'), tracedSvg, 'utf8');
-              hasSvgFile = true;
-            }
-          }
-          if (input.thumbnailDataUrl) {
-            storedThumbUrl = persistThumbnailFile(
-              variantDir,
-              input.thumbnailDataUrl,
-              `/api/orders/${encodeURIComponent(id)}/designs/${encodeURIComponent(initialDesignId)}/thumb`,
-            );
-          }
-        } else if (input.thumbnailDataUrl) {
-          storedThumbUrl = persistThumbnailFile(
-            dir,
-            input.thumbnailDataUrl,
-            `/api/orders/${encodeURIComponent(id)}/thumb`,
-          );
-        }
-
-        if (uniqueRawImages.length > 0) {
-          const rawDir = path.join(dir, '01_raw');
-          fs.mkdirSync(rawDir, { recursive: true });
-          const manifest: RawManifestEntry[] = [];
-          let idx = 0;
-          for (const rawImg of uniqueRawImages) {
-            const parsed = parseDataUrl(rawImg.dataUrl);
-            if (!parsed) continue;
-            idx += 1;
-            const roleSlug = rawImg.role === 'signature' ? 'signature' : rawImg.role === 'secondary' ? 'secondary' : 'main';
-            const labelSlug = rawImg.label ? sanitizeCustomerFilePart(rawImg.label).slice(0, 20) : '';
-            const fileName = `${filePrefix}_raw_${String(idx).padStart(2, '0')}_${roleSlug}${labelSlug && labelSlug !== roleSlug ? `_${labelSlug}` : ''}.${parsed.ext}`;
-            fs.writeFileSync(path.join(rawDir, fileName), parsed.buffer);
-            manifest.push({
-              fileName,
-              mimeType: parsed.mimeType,
-              role: roleSlug,
-              label: rawImg.label,
-            });
-          }
-          if (manifest.length > 0) {
-            fs.writeFileSync(path.join(rawDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
-            rawFileCount = manifest.length;
-          }
-        }
-
-        if (hasDesignAssets) {
-          initialDesigns = [
-            {
-              id: initialDesignId,
-              label: 'แบบที่ 1',
-              copies: quantity,
-              woodShape,
-              styleType,
-              engravedText,
-              thumbnailDataUrl: storedThumbUrl,
-              hasDesignFile,
-              hasSvgFile,
-              rawFileCount,
-              updatedAt: now,
-            },
-          ];
-        }
+        const assets = writeOrderDiskAssets({
+          id,
+          queueNo,
+          customerName,
+          woodShape,
+          styleType,
+          engravedText,
+          quantity,
+          now,
+          input,
+          tracedSvg,
+        });
 
         const hasNfc = Boolean(input.hasNfc);
         const { nfcLinks, nfcLinkSummary } = hasNfc
@@ -1602,16 +1737,17 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
           shippingFee,
           shippingAddress,
           orderGroup: input.orderGroup,
-          hasPaymentSlip,
-          thumbnailDataUrl: storedThumbUrl,
-          hasDesignFile,
-          hasSvgFile,
-          rawFileCount,
-          ...(initialDesigns ? { designs: initialDesigns } : {}),
+          hasPaymentSlip: assets.hasPaymentSlip,
+          thumbnailDataUrl: assets.storedThumbUrl,
+          hasDesignFile: assets.hasDesignFile,
+          hasSvgFile: assets.hasSvgFile,
+          rawFileCount: assets.rawFileCount,
+          ...(assets.initialDesigns ? { designs: assets.initialDesigns } : {}),
           sheetSynced: false,
           ...(hasSheetWebhook ? { syncPending: true } : {}),
         };
 
+        await persistOrderToDb(order);
         const next = [order, ...orders];
         writeOrdersFile(next);
         writePerOrderMeta(order);
@@ -1630,13 +1766,13 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
     };
 
     try {
-      return executeCreate();
+      return await executeCreate();
     } catch (err) {
       if (isEnospcError(err)) {
         const pruned = runAutoPruneUnlocked('enospc', true);
         if (pruned && pruned.cleanedOrders > 0) {
           try {
-            return executeCreate();
+            return await executeCreate();
           } catch (retryErr) {
             throw new Error(formatStorageAwareError(retryErr, 'บันทึกออเดอร์ไม่สำเร็จ'));
           }
@@ -1649,6 +1785,12 @@ export async function createOrder(input: CreateOrderInput): Promise<{ order: Ord
   if (created.hasSheetWebhook) {
     enqueueOrderSync(created.order.id, true);
   }
+  publishOrdersChanged({
+    reason: 'order_created',
+    orderId: created.order.id,
+    queueNo: created.order.queueNo,
+    customerName: created.order.customerName,
+  });
 
   return { order: created.order, summary: created.summary };
 }
@@ -1660,15 +1802,24 @@ export async function createOrdersBatch(
     throw new Error('กรุณาเพิ่มรายการสินค้าอย่างน้อย 1 รายการ');
   }
   const items = inputs.slice(0, 20);
-  const leadQueueNo = items.length > 1 ? peekNextQueueNo() : '';
+  let startSeq: number | null = null;
+  if (isDbReady() && items.length > 1) {
+    startSeq = await getDb().transaction((tx) =>
+      reserveQueueSequenceInTx(tx, items.length, readOrdersFile()),
+    );
+  }
+  const leadQueueNo =
+    items.length > 1 ? (startSeq !== null ? formatQueueNo(startSeq) : peekNextQueueNo()) : '';
   const created: OrderItem[] = [];
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     const orderGroup =
       items.length > 1 ? `${leadQueueNo} (${i + 1}/${items.length})` : item.orderGroup;
+    const explicitQueueNo = startSeq !== null ? formatQueueNo(startSeq + i) : undefined;
     const { order } = await createOrder({
       ...item,
       orderGroup,
+      explicitQueueNo,
     });
     created.push(order);
   }
@@ -1677,6 +1828,451 @@ export async function createOrdersBatch(
     created,
     orders: latest.orders,
     summary: latest.summary,
+  };
+}
+
+export interface PublicCheckoutItemInput {
+  productCategory?: 'keychain' | 'coaster';
+  shapeId?: string;
+  woodShape?: string;
+  styleType?: string;
+  engravedText?: string;
+  hasNfc?: boolean;
+  nfcLink?: string;
+  nfcLinks?: Array<{ label: string; url: string }>;
+  quantity?: number;
+  thumbnailDataUrl?: string;
+  mockupDataUrl?: string;
+  designSnapshot?: { wood: unknown; layers: unknown[] };
+  laserSvgParams?: ExportSvgParams;
+  rawImages?: RawOrderImageInput[];
+}
+
+export interface PublicCheckoutInput extends PublicCheckoutItemInput {
+  customerName?: string;
+  contact?: string;
+  paymentStatus?: 'unpaid' | 'transfer' | 'cash';
+  notes?: string;
+  deliveryMethod?: 'pickup' | 'shipping';
+  shippingAddress?: string;
+  paymentSlipDataUrl?: string;
+  items?: PublicCheckoutItemInput[];
+}
+
+export async function atomicPublicCheckout(body: PublicCheckoutInput) {
+  if (!body?.customerName?.trim()) {
+    throw new Error('กรุณากรอกชื่อของคุณลูกค้าก่อนยืนยันสั่งทำ');
+  }
+
+  const initialCfg = getConfig();
+  const deliveryMethod: DeliveryMethod = body.deliveryMethod === 'shipping' ? 'shipping' : 'pickup';
+  if (deliveryMethod === 'shipping') {
+    if (!initialCfg.enableShipping) {
+      throw new Error('ขณะนี้ปิดบริการจัดส่งกลับบ้านชั่วคราว');
+    }
+    if (!body.shippingAddress?.trim()) {
+      throw new Error('กรุณากรอกที่อยู่สำหรับจัดส่งกลับบ้าน');
+    }
+  }
+
+  const rawItems: PublicCheckoutItemInput[] =
+    Array.isArray(body.items) && body.items.length > 0 ? body.items.slice(0, 20) : [body];
+
+  // Step A: Trace SVG outside the DB transaction so CPU work never holds DB locks
+  const tracedSvgs = await Promise.all(
+    rawItems.map((item) =>
+      item.laserSvgParams ? tracePngToLightBurnSvg(item.laserSvgParams) : Promise.resolve(null),
+    ),
+  );
+
+  const dataRoot = getDataRootPath();
+  const preDisk = getDiskSpaceInfo(dataRoot);
+  const { softFreeBytes } = getAutoPruneThresholds();
+  if (preDisk && (preDisk.availableBytes < softFreeBytes || preDisk.usedPercent >= 90)) {
+    await runAutoPruneIfNeeded('low-disk');
+  }
+
+  const db = getDb();
+  const committed = await db.transaction(async (tx) => {
+    const kvRow = await tx.queryOne<{ value_json: string }>(
+      `SELECT value_json FROM app_kv WHERE key_name = ?${buildForUpdateSuffix(tx.driver)}`,
+      ['shop_settings'],
+    );
+
+    let cfg: AppConfig = initialCfg;
+    if (kvRow?.value_json) {
+      try {
+        const parsed = JSON.parse(kvRow.value_json) as Partial<AppConfig>;
+        cfg = { ...initialCfg, ...parsed };
+      } catch {
+        cfg = initialCfg;
+      }
+    }
+
+    const shapeQtyMap = new Map<string, number>();
+    let totalNfcQty = 0;
+
+    const prepared = rawItems.map((item, idx) => {
+      const blank = item.shapeId ? cfg.blankCatalog.find((b) => b.id === item.shapeId) : undefined;
+      const category = blank ? blank.category : item.productCategory === 'coaster' ? 'coaster' : 'keychain';
+
+      if (category === 'coaster' && !cfg.enableCoasters) {
+        throw new Error('ขณะนี้ปิดรับสั่งทำที่รองแก้วไม้ชั่วคราว');
+      }
+      if (category === 'keychain' && !cfg.enableKeychains) {
+        throw new Error('ขณะนี้ปิดรับสั่งทำพวงกุญแจไม้ชั่วคราว');
+      }
+      if (blank && !blank.enabled) {
+        throw new Error(`รูปทรง "${blank.label}" ปิดจำหน่ายชั่วคราว`);
+      }
+
+      const quantity = Math.max(1, Math.min(99, Math.floor(Number(item.quantity) || 1)));
+      const shapeKey = blank?.id || item.shapeId || '';
+      if (shapeKey) {
+        shapeQtyMap.set(shapeKey, (shapeQtyMap.get(shapeKey) || 0) + quantity);
+      }
+
+      const hasNfc = category === 'keychain' ? Boolean(item.hasNfc) : false;
+      if (hasNfc && !cfg.enableNfc) {
+        throw new Error('ขณะนี้ปิดตัวเลือกชิป NFC ชั่วคราว');
+      }
+      if (hasNfc) {
+        totalNfcQty += quantity;
+      }
+
+      const basePrice =
+        blank && typeof blank.priceOverride === 'number'
+          ? blank.priceOverride
+          : category === 'coaster'
+            ? cfg.coasterPrice
+            : cfg.keychainPrice;
+      const unitPrice = basePrice + (hasNfc ? cfg.nfcAddonPrice : 0);
+      const unitCost =
+        category === 'coaster' ? cfg.coasterCost : cfg.keychainCost + (hasNfc ? cfg.nfcChipCost : 0);
+
+      return { item, blank, category, quantity, hasNfc, unitPrice, unitCost, tracedSvg: tracedSvgs[idx] };
+    });
+
+    // Lock all involved stock_items rows in deterministic alphabetical order
+    const stockKeys = Array.from(shapeQtyMap.keys()).map((id) => `blank:${id}`);
+    if (totalNfcQty > 0) stockKeys.push('addon:nfc');
+    stockKeys.sort();
+
+    const lockedStocks = new Map<string, number>();
+    if (stockKeys.length > 0) {
+      const placeholders = stockKeys.map(() => '?').join(', ');
+      const rows = await tx.query<{ item_key: string; stock_qty: number }>(
+        `SELECT item_key, stock_qty FROM stock_items WHERE item_key IN (${placeholders}) ORDER BY item_key${buildForUpdateSuffix(tx.driver)}`,
+        stockKeys,
+      );
+      for (const r of rows) {
+        lockedStocks.set(r.item_key, Number(r.stock_qty));
+      }
+    }
+
+    for (const [shapeId, totalNeeded] of shapeQtyMap.entries()) {
+      const blank = cfg.blankCatalog.find((b) => b.id === shapeId);
+      const key = `blank:${shapeId}`;
+      const currentStock = lockedStocks.has(key) ? lockedStocks.get(key)! : blank?.stock ?? -1;
+      if (currentStock >= 0 && currentStock < totalNeeded) {
+        const label = blank?.label || shapeId;
+        throw new Error(
+          currentStock === 0
+            ? `ไม้รูปทรง "${label}" หมดชั่วคราว`
+            : `ไม้รูปทรง "${label}" เหลือเพียง ${currentStock} ชิ้น ไม่พอสำหรับยอดสั่งรวม ${totalNeeded} ชิ้น`,
+        );
+      }
+    }
+
+    const currentNfcStock = lockedStocks.has('addon:nfc') ? lockedStocks.get('addon:nfc')! : cfg.nfcStock;
+    if (totalNfcQty > 0 && currentNfcStock >= 0 && currentNfcStock < totalNfcQty) {
+      throw new Error(
+        currentNfcStock === 0
+          ? 'ชิป NFC หมดชั่วคราว กรุณาสั่งแบบไม่มี NFC หรือเลือกแบบอื่น'
+          : `ชิป NFC เหลือเพียง ${currentNfcStock} ชิ้น ไม่พอสำหรับยอดสั่งรวม ${totalNfcQty} ชิ้น`,
+      );
+    }
+
+    // Reserve contiguous queue numbers atomically
+    const existingOrders = readOrdersFile();
+    const startSeq = await reserveQueueSequenceInTx(tx, prepared.length, existingOrders);
+    const leadQueueNo = formatQueueNo(startSeq);
+    const now = new Date().toISOString();
+    const totalShippingFee = deliveryMethod === 'shipping' ? cfg.shippingFee : 0;
+    const customerName = body.customerName!.trim();
+    const hasSheetWebhook = Boolean(cfg.sheetWebhookUrl);
+
+    // Build and write orders + stock deductions inside the SAME transaction
+    const upsertStockSql = buildUpsertStockSql(tx.driver);
+    const updatedStockMap = new Map<string, number>();
+
+    for (const [shapeId, totalNeeded] of shapeQtyMap.entries()) {
+      const key = `blank:${shapeId}`;
+      const blank = cfg.blankCatalog.find((b) => b.id === shapeId);
+      const before = lockedStocks.has(key) ? lockedStocks.get(key)! : blank?.stock ?? -1;
+      if (before >= 0) {
+        const after = Math.max(0, before - totalNeeded);
+        updatedStockMap.set(key, after);
+        await tx.execute(upsertStockSql, [key, after, now]);
+        await tx.execute(
+          `INSERT INTO stock_ledger (id, item_key, delta, balance_after, reason, order_id, actor, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            `led-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+            key,
+            -totalNeeded,
+            after,
+            'customer_order',
+            leadQueueNo,
+            customerName.slice(0, 60),
+            now,
+          ],
+        );
+      }
+    }
+
+    let nextNfcStock = currentNfcStock;
+    if (totalNfcQty > 0 && currentNfcStock >= 0) {
+      nextNfcStock = Math.max(0, currentNfcStock - totalNfcQty);
+      await tx.execute(upsertStockSql, ['addon:nfc', nextNfcStock, now]);
+      await tx.execute(
+        `INSERT INTO stock_ledger (id, item_key, delta, balance_after, reason, order_id, actor, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          `led-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+          'addon:nfc',
+          -totalNfcQty,
+          nextNfcStock,
+          'customer_order',
+          leadQueueNo,
+          customerName.slice(0, 60),
+          now,
+        ],
+      );
+    }
+
+    if (updatedStockMap.size > 0 || nextNfcStock !== currentNfcStock) {
+      const nextBlankCatalog = cfg.blankCatalog.map((b) => {
+        const key = `blank:${b.id}`;
+        return updatedStockMap.has(key) ? { ...b, stock: updatedStockMap.get(key)! } : b;
+      });
+      const nextCfg: AppConfig = {
+        ...cfg,
+        nfcStock: nextNfcStock,
+        blankCatalog: nextBlankCatalog,
+      };
+      await tx.execute(buildUpsertKvSql(tx.driver), ['shop_settings', JSON.stringify(nextCfg), now]);
+    }
+
+    const preparedRecords: Array<{
+      order: OrderItem;
+      input: CreateOrderInput;
+      tracedSvg: string | null;
+    }> = [];
+
+    for (let idx = 0; idx < prepared.length; idx++) {
+      const { item, blank, category, quantity, hasNfc, unitPrice, unitCost, tracedSvg } = prepared[idx];
+      const isFirst = idx === 0;
+      const queueNo = formatQueueNo(startSeq + idx);
+      const orderGroup = prepared.length > 1 ? `${leadQueueNo} (${idx + 1}/${prepared.length})` : undefined;
+      const id = `ord-${Date.now().toString(36)}-${idx}-${crypto.randomBytes(2).toString('hex')}`;
+      const shippingFee = isFirst ? totalShippingFee : 0;
+      const shippingAddress = deliveryMethod === 'shipping' ? body.shippingAddress?.trim() || '' : '';
+      const totalPrice = Number((quantity * unitPrice + shippingFee).toFixed(2));
+      const totalCost = Number((quantity * unitCost).toFixed(2));
+      const profit = Number((quantity * unitPrice - totalCost).toFixed(2));
+      const woodShape = item.woodShape || blank?.label || (category === 'coaster' ? 'ที่รองแก้วไม้' : 'พวงกุญแจไม้');
+      const styleType = item.styleType || 'ออกแบบเองหน้าเว็บ';
+      const engravedText = (item.engravedText || '').trim();
+
+      const { nfcLinks, nfcLinkSummary } = hasNfc
+        ? sanitizeNfcLinks(item.nfcLinks, item.nfcLink)
+        : { nfcLinks: [], nfcLinkSummary: '' };
+
+      const hasDesignAssets = Boolean(item.designSnapshot || item.mockupDataUrl || item.laserSvgParams);
+      const hasPaymentSlip = Boolean(isFirst && body.paymentSlipDataUrl);
+
+      const createInput: CreateOrderInput = {
+        source: 'customer',
+        productCategory: category,
+        customerName,
+        contact: body.contact,
+        woodShape,
+        styleType,
+        engravedText,
+        hasNfc,
+        nfcLink: item.nfcLink,
+        nfcLinks: item.nfcLinks,
+        quantity,
+        unitPrice,
+        unitCost,
+        paymentStatus: body.paymentStatus || 'unpaid',
+        status: 'pending',
+        notes: body.notes,
+        deliveryMethod,
+        shippingFee,
+        shippingAddress,
+        orderGroup,
+        paymentSlipDataUrl: isFirst ? body.paymentSlipDataUrl : undefined,
+        thumbnailDataUrl: item.thumbnailDataUrl,
+        mockupDataUrl: item.mockupDataUrl,
+        designSnapshot: item.designSnapshot,
+        laserSvgParams: item.laserSvgParams,
+        rawImages: item.rawImages,
+      };
+
+      const order: OrderItem = {
+        id,
+        queueNo,
+        createdAt: now,
+        updatedAt: now,
+        source: 'customer',
+        productCategory: category,
+        customerName,
+        contact: (body.contact || '').trim(),
+        woodShape,
+        styleType,
+        engravedText,
+        hasNfc,
+        nfcLink: nfcLinkSummary,
+        nfcLinks,
+        quantity,
+        unitPrice,
+        unitCost,
+        totalPrice,
+        totalCost,
+        profit,
+        paymentStatus: body.paymentStatus || 'unpaid',
+        status: 'pending',
+        notes: (body.notes || '').trim(),
+        deliveryMethod,
+        shippingFee,
+        shippingAddress,
+        orderGroup,
+        hasPaymentSlip,
+        hasDesignFile: Boolean(item.designSnapshot),
+        hasSvgFile: Boolean(item.laserSvgParams && tracedSvg !== null),
+        rawFileCount: Array.isArray(item.rawImages) ? item.rawImages.length : 0,
+        ...(hasDesignAssets
+          ? {
+              designs: [
+                {
+                  id: 'd-1',
+                  label: 'แบบที่ 1',
+                  copies: quantity,
+                  woodShape,
+                  styleType,
+                  engravedText,
+                  hasDesignFile: Boolean(item.designSnapshot),
+                  hasSvgFile: Boolean(item.laserSvgParams && tracedSvg !== null),
+                  rawFileCount: Array.isArray(item.rawImages) ? item.rawImages.length : 0,
+                  updatedAt: now,
+                },
+              ],
+            }
+          : {}),
+        sheetSynced: false,
+        ...(hasSheetWebhook ? { syncPending: true } : {}),
+      };
+
+      await upsertOrderInTx(tx, order);
+      preparedRecords.push({ order, input: createInput, tracedSvg });
+    }
+
+    return {
+      preparedRecords,
+      updatedStockMap,
+      nextNfcStock,
+      totalShippingFee,
+      hasSheetWebhook,
+      now,
+    };
+  });
+
+  // Step C: Post-commit memory cache sync, disk asset persistence, and SSE broadcast
+  syncStockCacheFromValues(committed.updatedStockMap, committed.nextNfcStock);
+
+  const finalizedOrders: OrderItem[] = [];
+  await ordersWriteQueue.runExclusive(async () => {
+    for (const rec of committed.preparedRecords) {
+      let finalOrder = rec.order;
+      try {
+        const assets = writeOrderDiskAssets({
+          id: rec.order.id,
+          queueNo: rec.order.queueNo,
+          customerName: rec.order.customerName,
+          woodShape: rec.order.woodShape,
+          styleType: rec.order.styleType,
+          engravedText: rec.order.engravedText,
+          quantity: rec.order.quantity,
+          now: committed.now,
+          input: rec.input,
+          tracedSvg: rec.tracedSvg,
+        });
+        finalOrder = {
+          ...rec.order,
+          hasPaymentSlip: assets.hasPaymentSlip,
+          thumbnailDataUrl: assets.storedThumbUrl,
+          hasDesignFile: assets.hasDesignFile,
+          hasSvgFile: assets.hasSvgFile,
+          rawFileCount: assets.rawFileCount,
+          ...(assets.initialDesigns ? { designs: assets.initialDesigns } : {}),
+        };
+        writePerOrderMeta(finalOrder);
+        await persistOrderToDb(finalOrder);
+      } catch {
+        // DB transaction already committed; keep committed metadata
+      }
+      finalizedOrders.push(finalOrder);
+    }
+
+    const current = readOrdersFile();
+    const reversedNew = [...finalizedOrders].reverse();
+    writeOrdersFile([...reversedNew, ...current]);
+  });
+
+  if (committed.hasSheetWebhook) {
+    for (const o of finalizedOrders) {
+      enqueueOrderSync(o.id, true);
+    }
+  }
+
+  publishCatalogUpdated('order_checkout');
+  if (finalizedOrders[0]) {
+    publishOrdersChanged({
+      reason: 'order_created',
+      orderId: finalizedOrders[0].id,
+      queueNo: finalizedOrders[0].queueNo,
+      customerName: finalizedOrders[0].customerName,
+    });
+  }
+
+  const createdOrders = finalizedOrders.map((order) => ({
+    id: order.id,
+    queueNo: order.queueNo,
+    createdAt: order.createdAt,
+    customerName: order.customerName,
+    woodShape: order.woodShape,
+    engravedText: order.engravedText,
+    hasNfc: order.hasNfc,
+    quantity: order.quantity,
+    unitPrice: order.unitPrice,
+    totalPrice: order.totalPrice,
+    shippingFee: order.shippingFee || 0,
+    deliveryMethod: order.deliveryMethod || 'pickup',
+    orderGroup: order.orderGroup,
+    status: order.status,
+  }));
+
+  const grandTotal = Number(createdOrders.reduce((sum, o) => sum + o.totalPrice, 0).toFixed(2));
+
+  return {
+    ok: true,
+    order: createdOrders[0],
+    orders: createdOrders,
+    grandTotal,
+    shippingFee: committed.totalShippingFee,
+    deliveryMethod,
   };
 }
 
@@ -1734,8 +2330,8 @@ export async function saveOrderDesign(
     await runAutoPruneIfNeeded('low-disk');
   }
 
-  const result = await ordersWriteQueue.runExclusive(() => {
-    const executeSaveDesign = () => {
+  const result = await ordersWriteQueue.runExclusive(async () => {
+    const executeSaveDesign = async () => {
       const orders = readOrdersFile();
       const idx = orders.findIndex((o) => o.id === orderId);
       if (idx === -1) {
@@ -1886,18 +2482,19 @@ export async function saveOrderDesign(
       next[idx] = updated;
       writeOrdersFile(next);
       writePerOrderMeta(updated);
+      await persistOrderToDb(updated);
 
       return { order: updated, design: savedVariant, summary: computeOrderSummary(next), hasSheetWebhook };
     };
 
     try {
-      return executeSaveDesign();
+      return await executeSaveDesign();
     } catch (err) {
       if (isEnospcError(err)) {
         const pruned = runAutoPruneUnlocked('enospc', true);
         if (pruned && pruned.cleanedOrders > 0) {
           try {
-            return executeSaveDesign();
+            return await executeSaveDesign();
           } catch (retryErr) {
             throw new Error(formatStorageAwareError(retryErr, 'บันทึกแบบลงออเดอร์ไม่สำเร็จ'));
           }
@@ -1910,6 +2507,11 @@ export async function saveOrderDesign(
   if (result.hasSheetWebhook) {
     enqueueOrderSync(result.order.id, true);
   }
+  publishOrdersChanged({
+    reason: 'order_design_saved',
+    orderId: result.order.id,
+    queueNo: result.order.queueNo,
+  });
 
   return { order: result.order, design: result.design, summary: result.summary };
 }
@@ -1919,7 +2521,7 @@ export async function updateOrderDesignMeta(
   designId: string,
   patch: { label?: string; copies?: number },
 ): Promise<{ order: OrderItem; design: OrderDesignVariant; summary: OrderSummary }> {
-  const result = await ordersWriteQueue.runExclusive(() => {
+  const result = await ordersWriteQueue.runExclusive(async () => {
     const orders = readOrdersFile();
     const idx = orders.findIndex((o) => o.id === orderId);
     if (idx === -1) {
@@ -1957,6 +2559,7 @@ export async function updateOrderDesignMeta(
     next[idx] = updated;
     writeOrdersFile(next);
     writePerOrderMeta(updated);
+    await persistOrderToDb(updated);
 
     return { order: updated, design: updatedVariant, summary: computeOrderSummary(next), hasSheetWebhook };
   });
@@ -1964,6 +2567,11 @@ export async function updateOrderDesignMeta(
   if (result.hasSheetWebhook) {
     enqueueOrderSync(result.order.id, false);
   }
+  publishOrdersChanged({
+    reason: 'order_design_updated',
+    orderId: result.order.id,
+    queueNo: result.order.queueNo,
+  });
 
   return { order: result.order, design: result.design, summary: result.summary };
 }
@@ -1972,7 +2580,7 @@ export async function deleteOrderDesign(
   orderId: string,
   designId: string,
 ): Promise<{ order: OrderItem; summary: OrderSummary }> {
-  const result = await ordersWriteQueue.runExclusive(() => {
+  const result = await ordersWriteQueue.runExclusive(async () => {
     const orders = readOrdersFile();
     const idx = orders.findIndex((o) => o.id === orderId);
     if (idx === -1) {
@@ -2010,6 +2618,7 @@ export async function deleteOrderDesign(
     next[idx] = updated;
     writeOrdersFile(next);
     writePerOrderMeta(updated);
+    await persistOrderToDb(updated);
 
     return { order: updated, summary: computeOrderSummary(next), hasSheetWebhook };
   });
@@ -2017,6 +2626,11 @@ export async function deleteOrderDesign(
   if (result.hasSheetWebhook) {
     enqueueOrderSync(result.order.id, true);
   }
+  publishOrdersChanged({
+    reason: 'order_design_deleted',
+    orderId: result.order.id,
+    queueNo: result.order.queueNo,
+  });
 
   return { order: result.order, summary: result.summary };
 }
@@ -2025,7 +2639,7 @@ export async function updateOrder(
   id: string,
   patch: Partial<CreateOrderInput> & { status?: OrderStatus; paymentStatus?: PaymentStatus },
 ): Promise<{ order: OrderItem; summary: OrderSummary }> {
-  const result = await ordersWriteQueue.runExclusive(() => {
+  const result = await ordersWriteQueue.runExclusive(async () => {
     const orders = readOrdersFile();
     const idx = orders.findIndex((o) => o.id === id);
     if (idx === -1) {
@@ -2138,6 +2752,7 @@ export async function updateOrder(
     next[idx] = updated;
     writeOrdersFile(next);
     writePerOrderMeta(updated);
+    await persistOrderToDb(updated);
 
     return { order: updated, summary: computeOrderSummary(next), hasSheetWebhook, slipAdded };
   });
@@ -2145,16 +2760,22 @@ export async function updateOrder(
   if (result.hasSheetWebhook) {
     enqueueOrderSync(result.order.id, result.slipAdded);
   }
+  publishOrdersChanged({
+    reason: 'order_updated',
+    orderId: result.order.id,
+    queueNo: result.order.queueNo,
+  });
 
   return { order: result.order, summary: result.summary };
 }
 
 export async function deleteOrder(id: string): Promise<{ orders: OrderItem[]; summary: OrderSummary }> {
-  const { target, orders, summary } = await ordersWriteQueue.runExclusive(() => {
+  const { target, orders, summary } = await ordersWriteQueue.runExclusive(async () => {
     const currentOrders = readOrdersFile();
     const found = currentOrders.find((o) => o.id === id);
     const next = currentOrders.filter((o) => o.id !== id);
     writeOrdersFile(next);
+    await deleteOrderFromDb(id);
     syncQueue.delete(id);
 
     try {
@@ -2176,6 +2797,11 @@ export async function deleteOrder(id: string): Promise<{ orders: OrderItem[]; su
       queueNo: target.queueNo,
     });
   }
+  publishOrdersChanged({
+    reason: 'order_deleted',
+    orderId: id,
+    queueNo: target?.queueNo,
+  });
 
   return { orders, summary };
 }
@@ -2458,7 +3084,8 @@ export async function pullSettingsFromGoogleSheet() {
       delete payload[key];
     }
   }
-  const updated = saveSettings(payload);
+  const updated = await saveSettingsAsync(payload);
+  publishCatalogUpdated('settings_pulled');
   return {
     ok: true,
     settings: updated,
@@ -3109,11 +3736,12 @@ export function getStorageStatus(): StorageStatusResponse {
 export async function cleanupOrderFiles(
   options: CleanupOrderFilesOptions = {},
 ): Promise<CleanupOrderFilesResult> {
-  const { cleanedOrders, freedBytes, orders, summary } = await ordersWriteQueue.runExclusive(() => {
+  const { cleanedOrders, freedBytes, orders, summary } = await ordersWriteQueue.runExclusive(async () => {
     const currentOrders = readOrdersFile();
     const now = new Date().toISOString();
     let count = 0;
     let freed = 0;
+    const touchedOrders: OrderItem[] = [];
 
     const nextOrders = currentOrders.map((order) => {
       if (!isOrderCleanable(order, options)) return order;
@@ -3159,11 +3787,15 @@ export async function cleanupOrderFiles(
         filesCleanedAt: now,
       };
       writePerOrderMeta(updated);
+      touchedOrders.push(updated);
       return updated;
     });
 
     if (count > 0) {
       writeOrdersFile(nextOrders);
+      for (const touched of touchedOrders) {
+        await persistOrderToDb(touched);
+      }
     }
 
     return {
@@ -3324,4 +3956,86 @@ export function initOrdersStorage(): {
     deduplicatedOrders,
     orderCount: nextOrders.length,
   };
+}
+
+export async function initOrdersFromDb(): Promise<{
+  migratedThumbnails: number;
+  deduplicatedOrders: number;
+  orderCount: number;
+}> {
+  if (!isDbReady()) {
+    return initOrdersStorage();
+  }
+
+  const db = getDb();
+  const rows = await db.query<{ payload_json: string }>(
+    'SELECT payload_json FROM orders ORDER BY created_at DESC',
+  );
+
+  if (rows.length > 0) {
+    const parsed: OrderItem[] = [];
+    for (const row of rows) {
+      try {
+        const item = JSON.parse(row.payload_json) as OrderItem;
+        if (item && typeof item.id === 'string') {
+          parsed.push(item);
+        }
+      } catch {
+        // skip corrupted row
+      }
+    }
+    parsed.sort((a, b) => {
+      const timeDiff = String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+      if (timeDiff !== 0) return timeDiff;
+      return String(b.queueNo || '').localeCompare(String(a.queueNo || ''));
+    });
+    ordersCache = parsed;
+
+    const maxSeq = getMaxQueueNumber(parsed);
+    const counterRow = await db.queryOne<{ current_value: number }>(
+      'SELECT current_value FROM app_counters WHERE counter_key = ?',
+      ['order_queue_seq'],
+    );
+    if (maxSeq > Number(counterRow?.current_value ?? 0)) {
+      await db.execute(buildUpsertCounterSql(db.driver), [
+        'order_queue_seq',
+        maxSeq,
+        new Date().toISOString(),
+      ]);
+    }
+
+    const cfg = getConfig();
+    if (cfg.sheetWebhookUrl) {
+      for (const o of parsed) {
+        if (o.syncPending && !o.sheetSynced) {
+          enqueueOrderSync(o.id, true);
+        }
+      }
+    }
+
+    return {
+      migratedThumbnails: 0,
+      deduplicatedOrders: 0,
+      orderCount: parsed.length,
+    };
+  }
+
+  // First DB initialization: migrate legacy orders.json / order-designs into DB
+  const legacyInfo = initOrdersStorage();
+  const legacyOrders = readOrdersFile();
+  if (legacyOrders.length > 0) {
+    await db.transaction(async (tx) => {
+      for (const o of legacyOrders) {
+        await upsertOrderInTx(tx, o);
+      }
+      const maxSeq = getMaxQueueNumber(legacyOrders);
+      await tx.execute(buildUpsertCounterSql(tx.driver), [
+        'order_queue_seq',
+        maxSeq,
+        new Date().toISOString(),
+      ]);
+    });
+  }
+
+  return legacyInfo;
 }

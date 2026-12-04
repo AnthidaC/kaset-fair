@@ -345,10 +345,20 @@ function AdminStudioApp({ currentUser, onLogout, onRefreshAuth }: AdminStudioApp
       .catch(() => {});
 
     refreshOrders(false);
+    let es: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      es = new EventSource(withUrlBase('/api/events/orders'));
+      es.addEventListener('orders-changed', () => {
+        refreshOrders(true);
+      });
+    }
     const timer = window.setInterval(() => {
       refreshOrders(true);
-    }, 5000);
-    return () => window.clearInterval(timer);
+    }, 30000);
+    return () => {
+      es?.close();
+      window.clearInterval(timer);
+    };
   }, [refreshOrders]);
 
   const addOrReplaceProcessedImageLayer = useCallback(

@@ -4,14 +4,15 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { z } from 'zod';
 import {
-  decrementStockOnOrder,
   getConfig,
   getFullSettingsExport,
   getPortableSettingsSnapshot,
   getPublicSettings,
-  saveSettings,
+  initConfigFromDb,
+  saveSettingsAsync,
   type SettingsUpdatePayload,
 } from './config.js';
+import { getDb, initDatabase } from './db/database.js';
 import {
   AuthError,
   changePassword,
@@ -31,7 +32,7 @@ import {
   setSessionCookie,
   updateUser,
 } from './authService.js';
-import { listAuditLogs, recordAudit } from './auditService.js';
+import { initAuditFromDb, listAuditLogsAsync, recordAudit } from './auditService.js';
 import { AiGuardError, checkPublicAiRateLimit, runWithAiConcurrencyLimit } from './aiGuard.js';
 import {
   attachAuthContext,
@@ -52,6 +53,7 @@ import {
   type ExportSvgParams,
 } from './exportService.js';
 import {
+  atomicPublicCheckout,
   cleanupOrderFiles,
   createOrder,
   createOrdersBatch,
@@ -66,11 +68,10 @@ import {
   getOrderSvgFileWithDriveFallback,
   getOrderThumbFile,
   getStorageStatus,
-  initOrdersStorage,
+  initOrdersFromDb,
   listDriveOrderFilesForJig,
   listOrders,
   ordersToCsv,
-  peekNextQueueNo,
   pullSettingsFromGoogleSheet,
   saveOrderDesign,
   startStorageWatchdog,
@@ -82,7 +83,7 @@ import {
   updateOrderDesignMeta,
   type CleanupOrderFilesOptions,
   type CreateOrderInput,
-  type RawOrderImageInput,
+  type PublicCheckoutInput,
   type SaveOrderDesignInput,
 } from './ordersService.js';
 
@@ -90,10 +91,17 @@ import {
   ackUploadSession,
   createUploadSession,
   getUploadSessionState,
+  initUploadSessionsFromDb,
   submitUploadToSession,
   type UploadKind,
   type UploadPurpose,
 } from './uploadSessionService.js';
+import {
+  publishCatalogUpdated,
+  subscribeCatalogEvents,
+  subscribeOrderEvents,
+  subscribeUploadEvents,
+} from './sseService.js';
 import { buildPublicAppUrl, getUrlBase, resolveDataPath } from './runtimePaths.js';
 
 function resolvePort(): number {
@@ -230,12 +238,13 @@ app.get('/healthz', (_req, res) => {
 
 const appRouter = express.Router();
 
-appRouter.get('/api/health', (req, res) => {
+appRouter.get('/api/health', async (req, res) => {
+  const dbHealth = req.authUser ? await getDb().healthCheck().catch(() => null) : null;
   res.json({
     ok: true,
     port: PORT,
     urlBase: URL_BASE,
-    ...(req.authUser ? { lanUrls: getLanUrls(PORT) } : {}),
+    ...(req.authUser ? { lanUrls: getLanUrls(PORT), ...(dbHealth ? { db: dbHealth } : {}) } : {}),
   });
 });
 
@@ -440,9 +449,10 @@ appRouter.delete('/api/admin/users/:id', requireRole('owner'), async (req, res) 
   }
 });
 
-appRouter.get('/api/admin/audit-logs', requireRole('owner'), (req, res) => {
+appRouter.get('/api/admin/audit-logs', requireRole('owner'), async (req, res) => {
   const limit = Number(req.query.limit) || 100;
-  res.json({ logs: listAuditLogs(limit) });
+  const logs = await listAuditLogsAsync(limit);
+  res.json({ logs });
 });
 
 appRouter.get('/api/styles', requireRole('owner', 'staff', 'operator'), (_req, res) => {
@@ -481,7 +491,7 @@ appRouter.get('/api/settings/export', requireRole('owner'), (req, res) => {
 appRouter.post('/api/settings', requireRole('owner'), async (req, res) => {
   try {
     const body = req.body as SettingsUpdatePayload;
-    const updated = saveSettings(body);
+    const updated = await saveSettingsAsync(body);
     recordAudit({
       actorId: req.authUser!.id,
       actorUsername: req.authUser!.username,
@@ -490,6 +500,7 @@ appRouter.post('/api/settings', requireRole('owner'), async (req, res) => {
       ip: req.ip,
       detail: `keys=${Object.keys(body || {}).slice(0, 12).join(',')}`,
     });
+    publishCatalogUpdated('settings_updated');
     let cloudSynced = false;
     if (getConfig().sheetWebhookUrl) {
       const sync = await syncSettingsToGoogleSheet().catch(() => ({ ok: false }));
@@ -1058,44 +1069,77 @@ appRouter.get('/api/public/catalog', (req, res) => {
   });
 });
 
-// QR Phone-to-Kiosk Ephemeral Photo Upload Sessions
-appRouter.post('/api/upload-sessions', uploadSessionLimiter, (req, res) => {
-  const cfg = getConfig();
-  const body = (req.body || {}) as { purpose?: UploadPurpose };
-  const requestedPurpose: UploadPurpose = body?.purpose === 'slip' ? 'slip' : 'design';
-  const { sessionId, expiresAt, purpose } = createUploadSession(requestedPurpose);
-  const lanUrls = getLanUrls(PORT);
-  const hostHeader = req.get('host') || `localhost:${PORT}`;
-  const isLocalHost = hostHeader.startsWith('localhost') || hostHeader.startsWith('127.0.0.1');
-
-  let baseUrl = '';
-  if (cfg.publicBaseUrl) {
-    baseUrl = cfg.publicBaseUrl;
-  } else if (!isLocalHost) {
-    baseUrl = `${req.protocol}://${hostHeader}`;
-  } else if (lanUrls.length > 0) {
-    baseUrl = lanUrls[0];
-  } else {
-    baseUrl = `http://${hostHeader}`;
+// Real-time Server-Sent Events (SSE)
+appRouter.get('/api/events/upload/:sessionId', async (req, res) => {
+  const sessionId = routeParam(req.params.sessionId);
+  const state = await getUploadSessionState(sessionId);
+  if (!state.exists) {
+    res.status(404).json({ error: 'Upload session not found or expired' });
+    return;
   }
-
-  res.json({
-    sessionId,
-    expiresAt,
-    purpose,
-    uploadUrl: buildPublicAppUrl(baseUrl, URL_BASE, `/upload/${sessionId}`),
-    lanUploadUrls: lanUrls.map((u) => buildPublicAppUrl(u, URL_BASE, `/upload/${sessionId}`)),
-  });
+  const initialReady =
+    state.ready && state.uploadId && state.imageDataUrl
+      ? {
+          uploadId: state.uploadId,
+          kind: state.kind,
+          imageDataUrl: state.imageDataUrl,
+        }
+      : null;
+  subscribeUploadEvents(sessionId, req, res, initialReady);
 });
 
-appRouter.get('/api/upload-sessions/:sessionId', (req, res) => {
-  res.json(getUploadSessionState(req.params.sessionId));
+appRouter.get('/api/events/catalog', (req, res) => {
+  subscribeCatalogEvents(req, res);
 });
 
-appRouter.post('/api/upload-sessions/:sessionId/image', (req, res) => {
+appRouter.get('/api/events/orders', requireRole('owner', 'staff', 'operator'), (req, res) => {
+  subscribeOrderEvents(req, res);
+});
+
+// QR Phone-to-Kiosk Ephemeral Photo Upload Sessions (Disk-backed + DB metadata + SSE)
+appRouter.post('/api/upload-sessions', uploadSessionLimiter, async (req, res) => {
+  try {
+    const cfg = getConfig();
+    const body = (req.body || {}) as { purpose?: UploadPurpose };
+    const requestedPurpose: UploadPurpose = body?.purpose === 'slip' ? 'slip' : 'design';
+    const { sessionId, expiresAt, purpose } = await createUploadSession(requestedPurpose);
+    const lanUrls = getLanUrls(PORT);
+    const hostHeader = req.get('host') || `localhost:${PORT}`;
+    const isLocalHost = hostHeader.startsWith('localhost') || hostHeader.startsWith('127.0.0.1');
+
+    let baseUrl = '';
+    if (cfg.publicBaseUrl) {
+      baseUrl = cfg.publicBaseUrl;
+    } else if (!isLocalHost) {
+      baseUrl = `${req.protocol}://${hostHeader}`;
+    } else if (lanUrls.length > 0) {
+      baseUrl = lanUrls[0];
+    } else {
+      baseUrl = `http://${hostHeader}`;
+    }
+
+    res.json({
+      sessionId,
+      expiresAt,
+      purpose,
+      uploadUrl: buildPublicAppUrl(baseUrl, URL_BASE, `/upload/${sessionId}`),
+      lanUploadUrls: lanUrls.map((u) => buildPublicAppUrl(u, URL_BASE, `/upload/${sessionId}`)),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'สร้าง QR session ไม่สำเร็จ';
+    res.status(500).json({ error: message });
+  }
+});
+
+appRouter.get('/api/upload-sessions/:sessionId', async (req, res) => {
+  const state = await getUploadSessionState(routeParam(req.params.sessionId));
+  res.json(state);
+});
+
+appRouter.post('/api/upload-sessions/:sessionId/image', async (req, res) => {
   try {
     const body = req.body as { imageDataUrl?: string; kind?: UploadKind };
-    const result = submitUploadToSession(req.params.sessionId, {
+    const result = await submitUploadToSession(routeParam(req.params.sessionId), {
       imageDataUrl: body?.imageDataUrl || '',
       kind: body?.kind,
     });
@@ -1106,193 +1150,17 @@ appRouter.post('/api/upload-sessions/:sessionId/image', (req, res) => {
   }
 });
 
-appRouter.post('/api/upload-sessions/:sessionId/ack', (req, res) => {
+appRouter.post('/api/upload-sessions/:sessionId/ack', async (req, res) => {
   const body = req.body as { uploadId?: string };
-  res.json(ackUploadSession(req.params.sessionId, body?.uploadId));
+  const result = await ackUploadSession(routeParam(req.params.sessionId), body?.uploadId);
+  res.json(result);
 });
-
-interface PublicOrderItemInput {
-  productCategory?: 'keychain' | 'coaster';
-  shapeId?: string;
-  woodShape?: string;
-  styleType?: string;
-  engravedText?: string;
-  hasNfc?: boolean;
-  nfcLink?: string;
-  nfcLinks?: Array<{ label: string; url: string }>;
-  quantity?: number;
-  thumbnailDataUrl?: string;
-  mockupDataUrl?: string;
-  designSnapshot?: { wood: unknown; layers: unknown[] };
-  laserSvgParams?: ExportSvgParams;
-  rawImages?: RawOrderImageInput[];
-}
 
 appRouter.post('/api/public/orders', async (req, res) => {
   try {
-    const cfg = getConfig();
-    const body = req.body as PublicOrderItemInput & {
-      customerName?: string;
-      contact?: string;
-      paymentStatus?: 'unpaid' | 'transfer' | 'cash';
-      notes?: string;
-      deliveryMethod?: 'pickup' | 'shipping';
-      shippingAddress?: string;
-      paymentSlipDataUrl?: string;
-      items?: PublicOrderItemInput[];
-    };
-
-    if (!body?.customerName?.trim()) {
-      res.status(400).json({ error: 'กรุณากรอกชื่อของคุณลูกค้าก่อนยืนยันสั่งทำ' });
-      return;
-    }
-
-    const deliveryMethod = body.deliveryMethod === 'shipping' ? 'shipping' : 'pickup';
-    if (deliveryMethod === 'shipping') {
-      if (!cfg.enableShipping) {
-        res.status(400).json({ error: 'ขณะนี้ปิดบริการจัดส่งกลับบ้านชั่วคราว' });
-        return;
-      }
-      if (!body.shippingAddress?.trim()) {
-        res.status(400).json({ error: 'กรุณากรอกที่อยู่สำหรับจัดส่งกลับบ้าน' });
-        return;
-      }
-    }
-
-    const rawItems: PublicOrderItemInput[] =
-      Array.isArray(body.items) && body.items.length > 0 ? body.items.slice(0, 20) : [body];
-
-    // Atomic pre-validation across all cart items (category, enabled, blank stock, and total NFC stock)
-    const shapeQtyMap = new Map<string, number>();
-    let totalNfcQty = 0;
-
-    const prepared = rawItems.map((item) => {
-      const blank = item.shapeId ? cfg.blankCatalog.find((b) => b.id === item.shapeId) : undefined;
-      const category = blank ? blank.category : item.productCategory === 'coaster' ? 'coaster' : 'keychain';
-
-      if (category === 'coaster' && !cfg.enableCoasters) {
-        throw new Error('ขณะนี้ปิดรับสั่งทำที่รองแก้วไม้ชั่วคราว');
-      }
-      if (category === 'keychain' && !cfg.enableKeychains) {
-        throw new Error('ขณะนี้ปิดรับสั่งทำพวงกุญแจไม้ชั่วคราว');
-      }
-      if (blank && !blank.enabled) {
-        throw new Error(`รูปทรง "${blank.label}" ปิดจำหน่ายชั่วคราว`);
-      }
-
-      const quantity = Math.max(1, Math.min(99, Math.floor(Number(item.quantity) || 1)));
-      const shapeKey = blank?.id || item.shapeId || '';
-      if (shapeKey) {
-        shapeQtyMap.set(shapeKey, (shapeQtyMap.get(shapeKey) || 0) + quantity);
-      }
-
-      const hasNfc = category === 'keychain' ? Boolean(item.hasNfc) : false;
-      if (hasNfc && !cfg.enableNfc) {
-        throw new Error('ขณะนี้ปิดตัวเลือกชิป NFC ชั่วคราว');
-      }
-      if (hasNfc) {
-        totalNfcQty += quantity;
-      }
-
-      const basePrice =
-        blank && typeof blank.priceOverride === 'number'
-          ? blank.priceOverride
-          : category === 'coaster'
-            ? cfg.coasterPrice
-            : cfg.keychainPrice;
-      const unitPrice = basePrice + (hasNfc ? cfg.nfcAddonPrice : 0);
-      const unitCost =
-        category === 'coaster' ? cfg.coasterCost : cfg.keychainCost + (hasNfc ? cfg.nfcChipCost : 0);
-
-      return { item, blank, category, quantity, hasNfc, unitPrice, unitCost };
-    });
-
-    for (const [shapeId, totalNeeded] of shapeQtyMap.entries()) {
-      const blank = cfg.blankCatalog.find((b) => b.id === shapeId);
-      if (blank && blank.stock >= 0 && blank.stock < totalNeeded) {
-        throw new Error(
-          blank.stock === 0
-            ? `ไม้รูปทรง "${blank.label}" หมดชั่วคราว`
-            : `ไม้รูปทรง "${blank.label}" เหลือเพียง ${blank.stock} ชิ้น ไม่พอสำหรับยอดสั่งรวม ${totalNeeded} ชิ้น`,
-        );
-      }
-    }
-
-    if (totalNfcQty > 0 && cfg.nfcStock >= 0 && cfg.nfcStock < totalNfcQty) {
-      throw new Error(
-        cfg.nfcStock === 0
-          ? 'ชิป NFC หมดชั่วคราว กรุณาสั่งแบบไม่มี NFC หรือเลือกแบบอื่น'
-          : `ชิป NFC เหลือเพียง ${cfg.nfcStock} ชิ้น ไม่พอสำหรับยอดสั่งรวม ${totalNfcQty} ชิ้น`,
-      );
-    }
-
-    const totalShippingFee = deliveryMethod === 'shipping' ? cfg.shippingFee : 0;
-    const leadQueueNo = prepared.length > 1 ? peekNextQueueNo() : '';
-
-    const createdOrders = [];
-    for (let idx = 0; idx < prepared.length; idx++) {
-      const { item, blank, category, quantity, hasNfc, unitPrice, unitCost } = prepared[idx];
-      const isFirst = idx === 0;
-      const orderGroup = prepared.length > 1 ? `${leadQueueNo} (${idx + 1}/${prepared.length})` : undefined;
-
-      const { order } = await createOrder({
-        source: 'customer',
-        productCategory: category,
-        customerName: body.customerName,
-        contact: body.contact,
-        woodShape: item.woodShape || blank?.label || (category === 'coaster' ? 'ที่รองแก้วไม้' : 'พวงกุญแจไม้'),
-        styleType: item.styleType || 'ออกแบบเองหน้าเว็บ',
-        engravedText: item.engravedText,
-        hasNfc,
-        nfcLink: item.nfcLink,
-        nfcLinks: item.nfcLinks,
-        quantity,
-        unitPrice,
-        unitCost,
-        paymentStatus: body.paymentStatus || 'unpaid',
-        status: 'pending',
-        notes: body.notes,
-        deliveryMethod,
-        shippingFee: isFirst ? totalShippingFee : 0,
-        shippingAddress: deliveryMethod === 'shipping' ? body.shippingAddress?.trim() : '',
-        orderGroup,
-        paymentSlipDataUrl: isFirst ? body.paymentSlipDataUrl : undefined,
-        thumbnailDataUrl: item.thumbnailDataUrl,
-        mockupDataUrl: item.mockupDataUrl,
-        designSnapshot: item.designSnapshot,
-        laserSvgParams: item.laserSvgParams,
-        rawImages: item.rawImages,
-      });
-
-      decrementStockOnOrder(blank?.id || item.shapeId, order.quantity, hasNfc);
-      createdOrders.push({
-        id: order.id,
-        queueNo: order.queueNo,
-        createdAt: order.createdAt,
-        customerName: order.customerName,
-        woodShape: order.woodShape,
-        engravedText: order.engravedText,
-        hasNfc: order.hasNfc,
-        quantity: order.quantity,
-        unitPrice: order.unitPrice,
-        totalPrice: order.totalPrice,
-        shippingFee: order.shippingFee || 0,
-        deliveryMethod: order.deliveryMethod || 'pickup',
-        orderGroup: order.orderGroup,
-        status: order.status,
-      });
-    }
-
-    const grandTotal = Number(createdOrders.reduce((sum, o) => sum + o.totalPrice, 0).toFixed(2));
-
-    res.json({
-      ok: true,
-      order: createdOrders[0],
-      orders: createdOrders,
-      grandTotal,
-      shippingFee: totalShippingFee,
-      deliveryMethod,
-    });
+    const body = (req.body || {}) as PublicCheckoutInput;
+    const result = await atomicPublicCheckout(body);
+    res.json(result);
   } catch (error) {
     const message = formatStorageAwareError(error, 'ส่งคำสั่งทำไม่สำเร็จ');
     res.status(400).json({ error: message });
@@ -1334,33 +1202,46 @@ if (URL_BASE) {
 }
 app.use('/', appRouter);
 
-const authInit = initAuth();
-const migrationInfo = initOrdersStorage();
-startStorageWatchdog();
+async function startServer() {
+  const db = await initDatabase();
+  const dbHealth = await db.healthCheck();
+  await initConfigFromDb();
+  await initAuditFromDb();
+  const authInit = await initAuth();
+  const migrationInfo = await initOrdersFromDb();
+  await initUploadSessionsFromDb();
+  startStorageWatchdog();
 
-app.listen(PORT, '0.0.0.0', () => {
-  const lanUrls = getLanUrls(PORT);
-  const basePathSuffix = URL_BASE || '/';
-  console.log(`\n  WoodLaser Studio API running at: http://localhost:${PORT}${basePathSuffix}`);
-  console.log(
-    `  Orders storage ready:           ${migrationInfo.orderCount} orders (migrated ${migrationInfo.migratedThumbnails} thumbs, deduped ${migrationInfo.deduplicatedOrders} legacy dirs)`,
-  );
-  if (authInit.autoCreatedOwner) {
-    console.log('  Admin auth initialized:         Owner account auto-created from ADMIN_INIT_PASSWORD');
-  } else if (!authInit.initialized) {
-    const code = getSetupCodeForLog() || authInit.setupCode || '';
-    console.log('  ============================================================');
-    console.log('  FIRST-RUN ADMIN SETUP REQUIRED');
-    console.log(`  Open Admin UI and enter Setup Code: ${code}`);
-    console.log('  ============================================================');
-  } else {
-    console.log('  Admin auth active:              Protected by session login');
-  }
-  if (URL_BASE) {
-    console.log(`  URL_BASE active:                ${URL_BASE}`);
-  }
-  for (const url of lanUrls) {
-    console.log(`  Booth Tablet / LAN URL:         ${url}${URL_BASE}`);
-  }
-  console.log('');
+  app.listen(PORT, '0.0.0.0', () => {
+    const lanUrls = getLanUrls(PORT);
+    const basePathSuffix = URL_BASE || '/';
+    console.log(`\n  WoodLaser Studio API running at: http://localhost:${PORT}${basePathSuffix}`);
+    console.log(`  Database active (${dbHealth.driver}):      ${dbHealth.target}`);
+    console.log(
+      `  Orders storage ready:           ${migrationInfo.orderCount} orders (migrated ${migrationInfo.migratedThumbnails} thumbs, deduped ${migrationInfo.deduplicatedOrders} legacy dirs)`,
+    );
+    if (authInit.autoCreatedOwner) {
+      console.log('  Admin auth initialized:         Owner account auto-created from ADMIN_INIT_PASSWORD');
+    } else if (!authInit.initialized) {
+      const code = getSetupCodeForLog() || authInit.setupCode || '';
+      console.log('  ============================================================');
+      console.log('  FIRST-RUN ADMIN SETUP REQUIRED');
+      console.log(`  Open Admin UI and enter Setup Code: ${code}`);
+      console.log('  ============================================================');
+    } else {
+      console.log('  Admin auth active:              Protected by session login');
+    }
+    if (URL_BASE) {
+      console.log(`  URL_BASE active:                ${URL_BASE}`);
+    }
+    for (const url of lanUrls) {
+      console.log(`  Booth Tablet / LAN URL:         ${url}${URL_BASE}`);
+    }
+    console.log('');
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start WoodLaser Studio server:', err);
+  process.exit(1);
 });

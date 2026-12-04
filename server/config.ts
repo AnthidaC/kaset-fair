@@ -1,4 +1,5 @@
 import dotenv from 'dotenv';
+import { buildUpsertKvSql, buildUpsertStockSql, getDb, isDbReady } from './db/database.js';
 import { resolveDataPath } from './runtimePaths.js';
 import { atomicWriteFileSync, readJsonWithBackupFallback } from './safeStorage.js';
 
@@ -247,9 +248,98 @@ function isPlainObject(val: unknown): val is Partial<AppConfig> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
+let configCache: Partial<AppConfig> | null = null;
+
 function readLocalFile(): Partial<AppConfig> {
+  if (configCache !== null) return configCache;
   const { value } = readJsonWithBackupFallback<Partial<AppConfig>>(CONFIG_PATH, isPlainObject, {});
+  configCache = value;
   return value;
+}
+
+export async function initConfigFromDb(): Promise<void> {
+  if (!isDbReady()) return;
+  const db = getDb();
+  const row = await db.queryOne<{ value_json: string }>(
+    'SELECT value_json FROM app_kv WHERE key_name = ?',
+    ['shop_settings'],
+  );
+
+  let base: Partial<AppConfig> = {};
+  if (row?.value_json) {
+    try {
+      const parsed = JSON.parse(row.value_json) as unknown;
+      if (isPlainObject(parsed)) {
+        base = parsed;
+      }
+    } catch {
+      base = {};
+    }
+  } else {
+    base = readJsonWithBackupFallback<Partial<AppConfig>>(CONFIG_PATH, isPlainObject, {}).value;
+  }
+
+  configCache = base;
+  const resolved = getConfig();
+  const stockRows = await db.query<{ item_key: string; stock_qty: number }>(
+    'SELECT item_key, stock_qty FROM stock_items',
+  );
+  const stockMap = new Map(stockRows.map((r) => [r.item_key, Number(r.stock_qty)]));
+
+  const now = new Date().toISOString();
+  const upsertKvSql = buildUpsertKvSql(db.driver);
+  const upsertStockSql = buildUpsertStockSql(db.driver);
+
+  const syncedBlankCatalog = resolved.blankCatalog.map((item) => {
+    const key = `blank:${item.id}`;
+    if (stockMap.has(key)) {
+      return { ...item, stock: normalizeStock(stockMap.get(key), item.stock) };
+    }
+    return item;
+  });
+
+  const syncedNfcStock = stockMap.has('addon:nfc')
+    ? normalizeStock(stockMap.get('addon:nfc'), resolved.nfcStock)
+    : resolved.nfcStock;
+
+  const finalResolved: AppConfig = {
+    ...resolved,
+    nfcStock: syncedNfcStock,
+    blankCatalog: syncedBlankCatalog,
+  };
+
+  await db.transaction(async (tx) => {
+    if (!row) {
+      await tx.execute(upsertKvSql, ['shop_settings', JSON.stringify(finalResolved), now]);
+    }
+    for (const item of finalResolved.blankCatalog) {
+      const key = `blank:${item.id}`;
+      if (!stockMap.has(key)) {
+        await tx.execute(upsertStockSql, [key, item.stock, now]);
+      }
+    }
+    if (!stockMap.has('addon:nfc')) {
+      await tx.execute(upsertStockSql, ['addon:nfc', finalResolved.nfcStock, now]);
+    }
+  });
+
+  configCache = finalResolved;
+}
+
+export function syncStockCacheFromValues(blankStocks: Map<string, number>, nfcStock: number): void {
+  const current = getConfig();
+  const nextCatalog = current.blankCatalog.map((item) => {
+    const key = `blank:${item.id}`;
+    if (blankStocks.has(key)) {
+      return { ...item, stock: normalizeStock(blankStocks.get(key), item.stock) };
+    }
+    return item;
+  });
+  configCache = {
+    ...current,
+    nfcStock: normalizeStock(nfcStock, current.nfcStock),
+    blankCatalog: nextCatalog,
+  };
 }
 
 export function getConfig(): AppConfig {
@@ -547,9 +637,9 @@ export function getPortableSettingsSnapshot(): SettingsUpdatePayload {
   };
 }
 
-export function saveSettings(update: SettingsUpdatePayload): PublicSettings {
+function computeNextConfig(update: SettingsUpdatePayload): AppConfig {
   const current = getConfig();
-  const next: AppConfig = {
+  return {
     provider:
       update.provider === 'hf-kontext' ||
       update.provider === 'fal-kontext' ||
@@ -655,8 +745,41 @@ export function saveSettings(update: SettingsUpdatePayload): PublicSettings {
         ? normalizeBlankCatalog(update.blankCatalog, current.blankCatalog)
         : current.blankCatalog,
   };
+}
 
-  atomicWriteFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
+async function persistAppConfigToDb(next: AppConfig): Promise<void> {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const upsertKvSql = buildUpsertKvSql(db.driver);
+  const upsertStockSql = buildUpsertStockSql(db.driver);
+  await db.transaction(async (tx) => {
+    await tx.execute(upsertKvSql, ['shop_settings', JSON.stringify(next), now]);
+    for (const item of next.blankCatalog) {
+      await tx.execute(upsertStockSql, [`blank:${item.id}`, item.stock, now]);
+    }
+    await tx.execute(upsertStockSql, ['addon:nfc', next.nfcStock, now]);
+  });
+}
+
+export async function saveSettingsAsync(update: SettingsUpdatePayload): Promise<PublicSettings> {
+  const next = computeNextConfig(update);
+  configCache = next;
+  if (isDbReady()) {
+    await persistAppConfigToDb(next);
+  } else {
+    atomicWriteFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
+  }
+  return getPublicSettings();
+}
+
+export function saveSettings(update: SettingsUpdatePayload): PublicSettings {
+  const next = computeNextConfig(update);
+  configCache = next;
+  if (isDbReady()) {
+    void persistAppConfigToDb(next).catch(() => {});
+  } else {
+    atomicWriteFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
+  }
   return getPublicSettings();
 }
 
@@ -689,5 +812,10 @@ export function decrementStockOnOrder(shapeId?: string, quantity = 1, hasNfc = f
     nfcStock: nextNfcStock,
     blankCatalog: nextCatalog,
   };
-  atomicWriteFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
+  configCache = next;
+  if (isDbReady()) {
+    void persistAppConfigToDb(next).catch(() => {});
+  } else {
+    atomicWriteFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
+  }
 }

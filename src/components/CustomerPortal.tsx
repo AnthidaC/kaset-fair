@@ -429,6 +429,14 @@ export function CustomerPortal() {
 
   useEffect(() => {
     refreshCatalog();
+    if (typeof EventSource === 'undefined') return;
+    const es = new EventSource(withUrlBase('/api/events/catalog'));
+    es.addEventListener('stock-updated', () => {
+      refreshCatalog();
+    });
+    return () => {
+      es.close();
+    };
   }, [refreshCatalog]);
 
   useEffect(() => {
@@ -1364,6 +1372,47 @@ export function CustomerPortal() {
   useEffect(() => {
     if (step !== 2 || !qrSession?.sessionId) return;
     const sessionId = qrSession.sessionId;
+    const ingestUpload = (data: {
+      uploadId?: string;
+      imageDataUrl?: string;
+      kind?: 'photo' | 'signature' | 'signature-draw' | 'slip';
+    }) => {
+      if (!data.uploadId || !data.imageDataUrl || data.uploadId === lastHandledUploadIdRef.current) return;
+      lastHandledUploadIdRef.current = data.uploadId;
+      void fetch(withUrlBase(`/api/upload-sessions/${encodeURIComponent(sessionId)}/ack`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uploadId: data.uploadId }),
+      }).catch(() => {});
+      handleIncomingMobileUploadRef.current({
+        uploadId: data.uploadId,
+        imageDataUrl: data.imageDataUrl,
+        kind:
+          data.kind === 'signature-draw'
+            ? 'signature-draw'
+            : data.kind === 'signature'
+              ? 'signature'
+              : 'photo',
+      });
+    };
+
+    let es: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      es = new EventSource(withUrlBase(`/api/events/upload/${encodeURIComponent(sessionId)}`));
+      es.addEventListener('upload', (evt) => {
+        try {
+          const parsed = JSON.parse((evt as MessageEvent<string>).data) as {
+            uploadId?: string;
+            imageDataUrl?: string;
+            kind?: 'photo' | 'signature' | 'signature-draw';
+          };
+          ingestUpload(parsed);
+        } catch {
+          // ignore malformed SSE payload
+        }
+      });
+    }
+
     const timer = window.setInterval(async () => {
       try {
         const res = await fetch(withUrlBase(`/api/upload-sessions/${encodeURIComponent(sessionId)}`));
@@ -1379,34 +1428,54 @@ export function CustomerPortal() {
           setQrSession(null);
           return;
         }
-        if (data.ready && data.uploadId && data.imageDataUrl && data.uploadId !== lastHandledUploadIdRef.current) {
-          lastHandledUploadIdRef.current = data.uploadId;
-          await fetch(withUrlBase(`/api/upload-sessions/${encodeURIComponent(sessionId)}/ack`), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ uploadId: data.uploadId }),
-          }).catch(() => {});
-          handleIncomingMobileUploadRef.current({
-            uploadId: data.uploadId,
-            imageDataUrl: data.imageDataUrl,
-            kind:
-              data.kind === 'signature-draw'
-                ? 'signature-draw'
-                : data.kind === 'signature'
-                  ? 'signature'
-                  : 'photo',
-          });
+        if (data.ready) {
+          ingestUpload(data);
         }
       } catch {
         // ignore transient poll errors
       }
-    }, 1500);
-    return () => window.clearInterval(timer);
+    }, 8000);
+
+    return () => {
+      es?.close();
+      window.clearInterval(timer);
+    };
   }, [step, qrSession?.sessionId]);
 
   useEffect(() => {
     if (step !== 3 || paymentStatus !== 'transfer' || !slipQrSession?.sessionId) return;
     const sessionId = slipQrSession.sessionId;
+    const ingestSlip = (data: { uploadId?: string; imageDataUrl?: string }) => {
+      if (!data.uploadId || !data.imageDataUrl || data.uploadId === lastHandledSlipUploadIdRef.current) return;
+      lastHandledSlipUploadIdRef.current = data.uploadId;
+      void fetch(withUrlBase(`/api/upload-sessions/${encodeURIComponent(sessionId)}/ack`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uploadId: data.uploadId }),
+      }).catch(() => {});
+      setPaymentSlipDataUrl(data.imageDataUrl);
+      setSlipQrReceivedNotice(true);
+      window.setTimeout(() => {
+        setSlipQrReceivedNotice(false);
+      }, 4000);
+    };
+
+    let es: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      es = new EventSource(withUrlBase(`/api/events/upload/${encodeURIComponent(sessionId)}`));
+      es.addEventListener('upload', (evt) => {
+        try {
+          const parsed = JSON.parse((evt as MessageEvent<string>).data) as {
+            uploadId?: string;
+            imageDataUrl?: string;
+          };
+          ingestSlip(parsed);
+        } catch {
+          // ignore malformed SSE payload
+        }
+      });
+    }
+
     const timer = window.setInterval(async () => {
       try {
         const res = await fetch(withUrlBase(`/api/upload-sessions/${encodeURIComponent(sessionId)}`));
@@ -1421,24 +1490,18 @@ export function CustomerPortal() {
           setSlipQrSession(null);
           return;
         }
-        if (data.ready && data.uploadId && data.imageDataUrl && data.uploadId !== lastHandledSlipUploadIdRef.current) {
-          lastHandledSlipUploadIdRef.current = data.uploadId;
-          await fetch(withUrlBase(`/api/upload-sessions/${encodeURIComponent(sessionId)}/ack`), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ uploadId: data.uploadId }),
-          }).catch(() => {});
-          setPaymentSlipDataUrl(data.imageDataUrl);
-          setSlipQrReceivedNotice(true);
-          window.setTimeout(() => {
-            setSlipQrReceivedNotice(false);
-          }, 4000);
+        if (data.ready) {
+          ingestSlip(data);
         }
       } catch {
         // ignore transient poll errors
       }
-    }, 1500);
-    return () => window.clearInterval(timer);
+    }, 8000);
+
+    return () => {
+      es?.close();
+      window.clearInterval(timer);
+    };
   }, [step, paymentStatus, slipQrSession?.sessionId]);
 
   async function handleUpdateSelectedImageOptions(patch: Partial<ImageProcessOptions>) {

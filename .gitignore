@@ -8,6 +8,7 @@ server/local-config.json
 server/back-logo-config.json
 server/orders.json
 server/order-designs
+server/upload-temp
 server/auth.json
 server/audit-log.jsonl
 server/*.db

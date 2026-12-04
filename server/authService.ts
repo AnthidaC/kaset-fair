@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import type { Request, Response } from 'express';
 import { recordAudit } from './auditService.js';
+import { buildUpsertKvSql, buildUpsertUserSql, getDb, isDbReady } from './db/database.js';
 import { resolveDataPath } from './runtimePaths.js';
 import { atomicWriteFileSync, createWriteQueue, readJsonWithBackupFallback } from './safeStorage.js';
 
@@ -149,7 +151,7 @@ function readAuthStore(): AuthStore {
     users: [],
     sessions: [],
   };
-  const { value, source } = readJsonWithBackupFallback<AuthStore>(AUTH_PATH, isValidAuthStore, fallback);
+  const { value } = readJsonWithBackupFallback<AuthStore>(AUTH_PATH, isValidAuthStore, fallback);
   const envSecret = process.env.AUTH_SESSION_SECRET?.trim();
   const normalized: AuthStore = {
     version: 1,
@@ -157,29 +159,72 @@ function readAuthStore(): AuthStore {
     users: Array.isArray(value.users) ? value.users : [],
     sessions: Array.isArray(value.sessions) ? value.sessions : [],
   };
-  if (source !== 'primary') {
-    try {
-      atomicWriteFileSync(AUTH_PATH, JSON.stringify(normalized, null, 2), 'utf8');
-    } catch {
-      // ignore initial write error if read-only; mutations will surface clearly
-    }
-  }
   authStoreCache = normalized;
   return normalized;
 }
 
-function writeAuthStore(store: AuthStore): void {
-  const now = Date.now();
+async function persistAuthStoreToDb(store: AuthStore): Promise<AuthStore> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const prunedSessions = store.sessions.filter((s) => {
     const exp = Date.parse(s.expiresAt);
-    return Number.isFinite(exp) && exp > now;
+    return Number.isFinite(exp) && exp > nowMs;
   });
   const next: AuthStore = {
     ...store,
     sessions: prunedSessions,
   };
-  atomicWriteFileSync(AUTH_PATH, JSON.stringify(next, null, 2), 'utf8');
+
+  if (isDbReady()) {
+    const db = getDb();
+    await db.transaction(async (tx) => {
+      await tx.execute(buildUpsertKvSql(tx.driver), [
+        'auth_meta',
+        JSON.stringify({ version: 1, sessionSecret: next.sessionSecret }),
+        nowIso,
+      ]);
+
+      await tx.execute('DELETE FROM user_sessions');
+      await tx.execute('DELETE FROM users');
+
+      const upsertUserSql = buildUpsertUserSql(tx.driver);
+      for (const u of next.users) {
+        await tx.execute(upsertUserSql, [
+          u.id,
+          u.username,
+          u.displayName,
+          u.role,
+          u.passwordHash,
+          u.pinHash ?? null,
+          u.active ? 1 : 0,
+          u.createdAt,
+          u.updatedAt,
+          u.lastLoginAt ?? null,
+        ]);
+      }
+
+      for (const s of next.sessions) {
+        await tx.execute(
+          `INSERT INTO user_sessions (id, token_hash, user_id, created_at, expires_at, user_agent, ip)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [
+            s.id,
+            s.tokenHash,
+            s.userId,
+            s.createdAt,
+            s.expiresAt,
+            s.userAgent ?? null,
+            s.ip ?? null,
+          ],
+        );
+      }
+    });
+  } else {
+    atomicWriteFileSync(AUTH_PATH, JSON.stringify(next, null, 2), 'utf8');
+  }
+
   authStoreCache = next;
+  return next;
 }
 
 export function toPublicUser(user: AuthUser): PublicAuthUser {
@@ -261,7 +306,6 @@ function createSessionInStore(
     userAgent: meta?.userAgent?.slice(0, 200),
   };
 
-  // Keep at most 20 recent sessions per user to prevent unbounded growth
   const sameUser = store.sessions.filter((s) => s.userId === user.id);
   const otherUsers = store.sessions.filter((s) => s.userId !== user.id);
   const keptSameUser = sameUser.slice(-19);
@@ -276,15 +320,95 @@ function createSessionInStore(
   };
 }
 
-export function initAuth(): {
+export async function initAuth(): Promise<{
   initialized: boolean;
   autoCreatedOwner: boolean;
   setupCode: string | null;
-} {
+}> {
+  if (isDbReady()) {
+    const db = getDb();
+    const metaRow = await db.queryOne<{ value_json: string }>(
+      'SELECT value_json FROM app_kv WHERE key_name = ?',
+      ['auth_meta'],
+    );
+    const userRows = await db.query<{
+      id: string;
+      username: string;
+      display_name: string;
+      role: string;
+      password_hash: string;
+      pin_hash: string | null;
+      active: number;
+      created_at: string;
+      updated_at: string;
+      last_login_at: string | null;
+    }>('SELECT * FROM users');
+    const sessRows = await db.query<{
+      id: string;
+      token_hash: string;
+      user_id: string;
+      created_at: string;
+      expires_at: string;
+      user_agent: string | null;
+      ip: string | null;
+    }>('SELECT * FROM user_sessions');
+
+    const envSecret = process.env.AUTH_SESSION_SECRET?.trim();
+    let metaSecret = '';
+    if (metaRow?.value_json) {
+      try {
+        const parsed = JSON.parse(metaRow.value_json) as { sessionSecret?: string };
+        metaSecret = parsed.sessionSecret || '';
+      } catch {
+        // ignore malformed meta
+      }
+    }
+
+    if (userRows.length > 0 || metaRow) {
+      const store: AuthStore = {
+        version: 1,
+        sessionSecret: envSecret || metaSecret || crypto.randomBytes(32).toString('hex'),
+        users: userRows.map((r) => ({
+          id: r.id,
+          username: r.username,
+          displayName: r.display_name,
+          role: (r.role === 'owner' || r.role === 'staff' || r.role === 'operator' ? r.role : 'staff') as UserRole,
+          passwordHash: r.password_hash,
+          ...(r.pin_hash ? { pinHash: r.pin_hash } : {}),
+          active: Boolean(r.active),
+          createdAt: r.created_at,
+          updatedAt: r.updated_at,
+          ...(r.last_login_at ? { lastLoginAt: r.last_login_at } : {}),
+        })),
+        sessions: sessRows.map((s) => ({
+          id: s.id,
+          tokenHash: s.token_hash,
+          userId: s.user_id,
+          createdAt: s.created_at,
+          expiresAt: s.expires_at,
+          ...(s.user_agent ? { userAgent: s.user_agent } : {}),
+          ...(s.ip ? { ip: s.ip } : {}),
+        })),
+      };
+      authStoreCache = store;
+    } else if (fs.existsSync(AUTH_PATH)) {
+      const legacy = readAuthStore();
+      await persistAuthStoreToDb(legacy);
+    } else {
+      const emptyStore: AuthStore = {
+        version: 1,
+        sessionSecret: envSecret || crypto.randomBytes(32).toString('hex'),
+        users: [],
+        sessions: [],
+      };
+      await persistAuthStoreToDb(emptyStore);
+    }
+  }
+
   const store = readAuthStore();
   if (store.users.length > 0) {
     activeSetupCode = null;
-    writeAuthStore(store);
+    await persistAuthStoreToDb(store);
     return { initialized: true, autoCreatedOwner: false, setupCode: null };
   }
 
@@ -303,7 +427,7 @@ export function initAuth(): {
       createdAt: now,
       updatedAt: now,
     };
-    writeAuthStore({ ...store, users: [owner] });
+    await persistAuthStoreToDb({ ...store, users: [owner] });
     activeSetupCode = null;
     recordAudit({
       actorId: owner.id,
@@ -342,7 +466,7 @@ export async function completeFirstRunSetup(input: {
   ip?: string;
   userAgent?: string;
 }): Promise<{ user: PublicAuthUser; token: string; maxAgeSec: number }> {
-  return authWriteQueue.runExclusive(() => {
+  return authWriteQueue.runExclusive(async () => {
     const store = readAuthStore();
     if (store.users.length > 0) {
       throw new AuthError('ระบบได้ตั้งค่าบัญชีเจ้าของร้านเรียบร้อยแล้ว กรุณาเข้าสู่ระบบปกติ', 409, 'ALREADY_INITIALIZED');
@@ -382,7 +506,7 @@ export async function completeFirstRunSetup(input: {
       ip: input.ip,
       userAgent: input.userAgent,
     });
-    writeAuthStore(nextStore);
+    await persistAuthStoreToDb(nextStore);
     activeSetupCode = null;
 
     recordAudit({
@@ -413,7 +537,7 @@ export async function loginWithPassword(input: {
   const lockKey = `${input.ip || 'unknown'}::${username}`;
   checkLockout(lockKey);
 
-  return authWriteQueue.runExclusive(() => {
+  return authWriteQueue.runExclusive(async () => {
     const store = readAuthStore();
     if (store.users.length === 0) {
       throw new AuthError('กรุณาตั้งค่าบัญชีเจ้าของร้านครั้งแรกก่อนเข้าสู่ระบบ', 400, 'NOT_INITIALIZED');
@@ -446,7 +570,7 @@ export async function loginWithPassword(input: {
       updatedUser,
       { ip: input.ip, userAgent: input.userAgent },
     );
-    writeAuthStore(nextStore);
+    await persistAuthStoreToDb(nextStore);
 
     recordAudit({
       actorId: updatedUser.id,
@@ -473,7 +597,7 @@ export async function loginWithPin(input: {
   const lockKey = `${input.ip || 'unknown'}::pin`;
   checkLockout(lockKey);
 
-  return authWriteQueue.runExclusive(() => {
+  return authWriteQueue.runExclusive(async () => {
     const store = readAuthStore();
     if (store.users.length === 0) {
       throw new AuthError('กรุณาตั้งค่าบัญชีเจ้าของร้านครั้งแรกก่อนเข้าสู่ระบบ', 400, 'NOT_INITIALIZED');
@@ -505,7 +629,7 @@ export async function loginWithPin(input: {
       updatedUser,
       { ip: input.ip, userAgent: input.userAgent },
     );
-    writeAuthStore(nextStore);
+    await persistAuthStoreToDb(nextStore);
 
     recordAudit({
       actorId: updatedUser.id,
@@ -545,21 +669,21 @@ export function authenticateToken(rawToken: string): { user: PublicAuthUser; ses
 
 export async function logoutToken(rawToken: string): Promise<void> {
   if (!rawToken.trim()) return;
-  await authWriteQueue.runExclusive(() => {
+  await authWriteQueue.runExclusive(async () => {
     const store = readAuthStore();
     const tokenHash = hashSessionToken(rawToken.trim(), store.sessionSecret);
     const remaining = store.sessions.filter((s) => s.tokenHash !== tokenHash);
     if (remaining.length !== store.sessions.length) {
-      writeAuthStore({ ...store, sessions: remaining });
+      await persistAuthStoreToDb({ ...store, sessions: remaining });
     }
   });
 }
 
 export async function logoutAllForUser(userId: string): Promise<void> {
-  await authWriteQueue.runExclusive(() => {
+  await authWriteQueue.runExclusive(async () => {
     const store = readAuthStore();
     const remaining = store.sessions.filter((s) => s.userId !== userId);
-    writeAuthStore({ ...store, sessions: remaining });
+    await persistAuthStoreToDb({ ...store, sessions: remaining });
   });
 }
 
@@ -569,7 +693,7 @@ export async function changePassword(
   newPassword: string,
   ip?: string,
 ): Promise<void> {
-  await authWriteQueue.runExclusive(() => {
+  await authWriteQueue.runExclusive(async () => {
     const store = readAuthStore();
     const idx = store.users.findIndex((u) => u.id === userId);
     if (idx === -1) throw new AuthError('ไม่พบบัญชีผู้ใช้', 404, 'NOT_FOUND');
@@ -586,9 +710,8 @@ export async function changePassword(
       updatedAt: new Date().toISOString(),
     };
 
-    // Revoke existing sessions on password change
     const remainingSessions = store.sessions.filter((s) => s.userId !== userId);
-    writeAuthStore({ ...store, users: nextUsers, sessions: remainingSessions });
+    await persistAuthStoreToDb({ ...store, users: nextUsers, sessions: remainingSessions });
 
     recordAudit({
       actorId: user.id,
@@ -616,7 +739,7 @@ export async function createUser(
   actor: PublicAuthUser,
   ip?: string,
 ): Promise<PublicAuthUser> {
-  return authWriteQueue.runExclusive(() => {
+  return authWriteQueue.runExclusive(async () => {
     const store = readAuthStore();
     const username = input.username.trim().toLowerCase();
     if (store.users.some((u) => u.username.toLowerCase() === username)) {
@@ -641,7 +764,7 @@ export async function createUser(
       updatedAt: now,
     };
 
-    writeAuthStore({ ...store, users: [...store.users, created] });
+    await persistAuthStoreToDb({ ...store, users: [...store.users, created] });
     recordAudit({
       actorId: actor.id,
       actorUsername: actor.username,
@@ -669,7 +792,7 @@ export async function updateUser(
   actor: PublicAuthUser,
   ip?: string,
 ): Promise<PublicAuthUser> {
-  return authWriteQueue.runExclusive(() => {
+  return authWriteQueue.runExclusive(async () => {
     const store = readAuthStore();
     const idx = store.users.findIndex((u) => u.id === targetId);
     if (idx === -1) throw new AuthError('ไม่พบบัญชีผู้ใช้', 404, 'NOT_FOUND');
@@ -705,13 +828,12 @@ export async function updateUser(
     const nextUsers = [...store.users];
     nextUsers[idx] = updated;
 
-    // If user was deactivated or password changed, revoke their sessions
     const nextSessions =
       !updated.active || patch.password
         ? store.sessions.filter((s) => s.userId !== targetId)
         : store.sessions;
 
-    writeAuthStore({ ...store, users: nextUsers, sessions: nextSessions });
+    await persistAuthStoreToDb({ ...store, users: nextUsers, sessions: nextSessions });
     recordAudit({
       actorId: actor.id,
       actorUsername: actor.username,
@@ -727,7 +849,7 @@ export async function updateUser(
 }
 
 export async function deleteUser(targetId: string, actor: PublicAuthUser, ip?: string): Promise<void> {
-  return authWriteQueue.runExclusive(() => {
+  return authWriteQueue.runExclusive(async () => {
     if (targetId === actor.id) {
       throw new AuthError('ไม่สามารถลบบัญชีที่กำลังใช้งานอยู่ได้', 400, 'SELF_DELETE');
     }
@@ -744,7 +866,7 @@ export async function deleteUser(targetId: string, actor: PublicAuthUser, ip?: s
       }
     }
 
-    writeAuthStore({
+    await persistAuthStoreToDb({
       ...store,
       users: store.users.filter((u) => u.id !== targetId),
       sessions: store.sessions.filter((s) => s.userId !== targetId),
