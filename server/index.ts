@@ -158,6 +158,7 @@ import {
   deleteMachine,
   deleteMaterial,
   getJig,
+  getLaserJob,
   getMachine,
   getMaterial,
   initLaserProfilesFromDb,
@@ -1627,6 +1628,7 @@ appRouter.post('/api/laser/sim/:machineId/run', requireRole('owner', 'operator')
       assignments?: LaserSlotAssignment[];
       gcode?: string;
       safetyChecklistConfirmed?: boolean;
+      transitionOrdersToLasering?: boolean;
       tickMs?: number;
     };
 
@@ -1685,6 +1687,10 @@ appRouter.post('/api/laser/sim/:machineId/run', requireRole('owner', 'operator')
       },
     });
 
+    const transitionedOrderIds = body.transitionOrdersToLasering
+      ? await transitionAssignedOrdersToLasering(assignments)
+      : [];
+
     recordAudit({
       actorId: req.authUser!.id,
       actorUsername: req.authUser!.username,
@@ -1695,7 +1701,7 @@ appRouter.post('/api/laser/sim/:machineId/run', requireRole('owner', 'operator')
       detail: `machine=${machine.id}, slots=${assignments.length}, maxS=${result.preflight.maxPowerS}`,
     });
 
-    res.json({ ok: true, jobId: createdJob.id, ...result });
+    res.json({ ok: true, jobId: createdJob.id, transitionedOrderIds, ...result });
   } catch (error) {
     handleLaserSafetyError(res, error, 'ไม่สามารถเริ่มรัน Virtual Simulator ได้');
   }
@@ -1759,6 +1765,181 @@ appRouter.post('/api/laser/sim/:machineId/fault', requireRole('owner', 'operator
   const fault = body.fault === 'Door:0' || body.fault === 'DISCONNECT' ? body.fault : 'ALARM:1';
   const status = virtualGrblManager.getOrCreate(machine).injectFault(fault);
   res.json({ ok: true, status });
+});
+
+async function transitionAssignedOrdersToLasering(assignments: LaserSlotAssignment[]): Promise<string[]> {
+  const { orders: currentOrders } = listOrders();
+  const orderMap = new Map(currentOrders.map((o) => [o.id, o]));
+  const uniqueIds = Array.from(new Set(assignments.map((a) => a.orderId).filter(Boolean)));
+  const transitioned: string[] = [];
+
+  for (const orderId of uniqueIds) {
+    const order = orderMap.get(orderId);
+    if (order && order.status === 'pending') {
+      await updateOrder(orderId, { status: 'lasering' }).catch(() => {});
+      transitioned.push(orderId);
+    }
+  }
+  return transitioned;
+}
+
+const jobStartSchema = z.object({
+  machineId: z.string().min(1).max(64),
+  jigId: z.string().max(64).optional(),
+  materialId: z.string().max(64).optional(),
+  driverType: z.string().min(1).max(32).default('local_bridge'),
+  assignments: z.array(slotAssignmentSchema).min(1),
+  safetyChecklistConfirmed: z.boolean(),
+  gcodeStats: z.record(z.string(), z.unknown()).optional(),
+});
+
+appRouter.post('/api/laser/jobs/start', requireRole('owner', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  try {
+    const parsed = jobStartSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'ข้อมูลเริ่มงานไม่ถูกต้อง' });
+      return;
+    }
+    if (!parsed.data.safetyChecklistConfirmed) {
+      res.status(400).json({ error: 'ต้องยืนยันเช็กลิสต์ความปลอดภัยก่อนเริ่มงาน', code: 'SAFETY_CHECKLIST_REQUIRED' });
+      return;
+    }
+
+    const job = await createLaserJob({
+      machineId: parsed.data.machineId,
+      jigProfileId: parsed.data.jigId,
+      materialPresetId: parsed.data.materialId,
+      operatorUserId: req.authUser?.id,
+      operatorUsername: req.authUser?.username,
+      driverType: parsed.data.driverType,
+      status: 'running',
+      slotAssignments: parsed.data.assignments,
+      safetyCheck: { safetyChecklistConfirmed: true },
+      gcodeStats: parsed.data.gcodeStats,
+      startedAt: new Date().toISOString(),
+    });
+
+    const transitionedOrderIds = await transitionAssignedOrdersToLasering(parsed.data.assignments);
+
+    recordAudit({
+      actorId: req.authUser!.id,
+      actorUsername: req.authUser!.username,
+      actorRole: req.authUser!.role,
+      action: 'laser.job.start',
+      target: job.id,
+      ip: req.ip,
+      detail: `driver=${job.driverType}, slots=${job.slotAssignments.length}, laseringOrders=${transitionedOrderIds.length}`,
+    });
+
+    res.json({ ok: true, job, transitionedOrderIds });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'บันทึกการเริ่มงานเลเซอร์ไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
+});
+
+const jobStatusPatchSchema = z.object({
+  status: z.enum(['running', 'paused', 'completed', 'aborted', 'estop']),
+  abortReason: z.string().max(500).optional(),
+});
+
+appRouter.patch('/api/laser/jobs/:id/status', requireRole('owner', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  const parsed = jobStatusPatchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'สถานะงานไม่ถูกต้อง' });
+    return;
+  }
+  const updated = await updateLaserJob(routeParam(req.params.id), {
+    status: parsed.data.status,
+    abortReason: parsed.data.abortReason,
+    finishedAt:
+      parsed.data.status === 'completed' || parsed.data.status === 'aborted' || parsed.data.status === 'estop'
+        ? new Date().toISOString()
+        : undefined,
+  });
+  if (!updated) {
+    res.status(404).json({ error: 'ไม่พบประวัติงานเลเซอร์นี้' });
+    return;
+  }
+  res.json({ ok: true, job: updated });
+});
+
+const jobQcSchema = z.object({
+  results: z
+    .array(
+      z.object({
+        slotId: z.string().min(1).max(64),
+        orderId: z.string().min(1).max(64),
+        outcome: z.enum(['pass', 'rework']),
+        note: z.string().max(300).optional(),
+      }),
+    )
+    .min(1),
+  qcNotes: z.string().max(1000).optional(),
+});
+
+appRouter.post('/api/laser/jobs/:id/qc', requireRole('owner', 'operator'), requireFeature('laserJig'), async (req, res) => {
+  try {
+    const jobId = routeParam(req.params.id);
+    const existing = await getLaserJob(jobId);
+    if (!existing) {
+      res.status(404).json({ error: 'ไม่พบประวัติงานเลเซอร์นี้' });
+      return;
+    }
+
+    const parsed = jobQcSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'ข้อมูลผลการตรวจ QC ไม่ถูกต้อง' });
+      return;
+    }
+
+    const { orders: currentOrders } = listOrders();
+    const orderMap = new Map(currentOrders.map((o) => [o.id, o]));
+
+    const orderOutcomes = new Map<string, { hasRework: boolean; allPass: boolean }>();
+    const reworkSlotIds = new Set<string>();
+    for (const item of parsed.data.results) {
+      const entry = orderOutcomes.get(item.orderId) || { hasRework: false, allPass: true };
+      if (item.outcome === 'rework') {
+        entry.hasRework = true;
+        entry.allPass = false;
+        reworkSlotIds.add(item.slotId);
+      }
+      orderOutcomes.set(item.orderId, entry);
+    }
+
+    const updatedOrders: Array<{ orderId: string; nextStatus: string }> = [];
+    for (const [orderId, outcome] of orderOutcomes.entries()) {
+      const order = orderMap.get(orderId);
+      if (!order || order.status === 'cancelled') continue;
+      const nextStatus = outcome.hasRework ? 'pending' : order.hasNfc ? 'nfc' : 'done';
+      await updateOrder(orderId, { status: nextStatus });
+      updatedOrders.push({ orderId, nextStatus });
+    }
+
+    const reworkSlots = existing.slotAssignments.filter((s) => reworkSlotIds.has(s.slotId));
+    const finalJobStatus = reworkSlots.length > 0 ? 'qc_rework' : 'qc_passed';
+    const updatedJob = await updateLaserJob(jobId, {
+      status: finalJobStatus,
+      finishedAt: existing.finishedAt || new Date().toISOString(),
+      qcNotes: parsed.data.qcNotes,
+    });
+
+    recordAudit({
+      actorId: req.authUser!.id,
+      actorUsername: req.authUser!.username,
+      actorRole: req.authUser!.role,
+      action: 'laser.job.qc',
+      target: jobId,
+      ip: req.ip,
+      detail: `status=${finalJobStatus}, updatedOrders=${updatedOrders.length}, reworkSlots=${reworkSlots.length}`,
+    });
+
+    res.json({ ok: true, job: updatedJob, updatedOrders, reworkSlots });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'บันทึกผล QC ไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
 });
 
 // Public Customer Storefront API (safe: never exposes API keys, computes authoritative prices server-side)

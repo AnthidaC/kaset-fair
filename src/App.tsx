@@ -1384,6 +1384,7 @@ function AdminStudioApp({ currentUser, onLogout, onRefreshAuth }: AdminStudioApp
             pendingBackLogoBatch={pendingBackLogoBatch}
             onConsumedPendingBackLogoBatch={() => setPendingBackLogoBatch(null)}
             onOpenBackLogoStudio={() => setActivePage('back-logo')}
+            onRefreshOrders={() => refreshOrders(true)}
             onShowToast={showToast}
           />
         </div>

@@ -121,6 +121,7 @@ interface JigLaserPageProps {
   pendingBackLogoBatch: PendingBackLogoJigBatch | null;
   onConsumedPendingBackLogoBatch: () => void;
   onOpenBackLogoStudio: () => void;
+  onRefreshOrders?: () => void;
   onShowToast: (msg: string) => void;
 }
 
@@ -188,6 +189,7 @@ export function JigLaserPage({
   pendingBackLogoBatch,
   onConsumedPendingBackLogoBatch,
   onOpenBackLogoStudio,
+  onRefreshOrders,
   onShowToast,
 }: JigLaserPageProps) {
   const [studioMode, setStudioMode] = useState<'v2' | 'classic'>('v2');
@@ -748,7 +750,13 @@ export function JigLaserPage({
       </div>
 
       {studioMode === 'v2' && (
-        <LaserStudioV2 orders={orders} settings={settings} userRole={userRole} onShowToast={onShowToast} />
+        <LaserStudioV2
+          orders={orders}
+          settings={settings}
+          userRole={userRole}
+          onRefreshOrders={onRefreshOrders}
+          onShowToast={onShowToast}
+        />
       )}
 
       <div className={studioMode === 'classic' ? 'flex flex-1 overflow-hidden bg-stone-900' : 'hidden'}>

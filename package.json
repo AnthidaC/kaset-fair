@@ -8,6 +8,7 @@
     "dev": "concurrently -n API,WEB -c blue,green \"tsx watch server/index.ts --port 3001\" \"vite --host\"",
     "build": "tsc --noEmit && vite build",
     "start": "tsx server/index.ts --port 3000",
+    "bridge": "tsx server/laser/bridge/cli.ts",
     "test": "tsx --test --test-concurrency=2 server/__tests__/*.test.ts",
     "tunnel": "npx -y cloudflared tunnel --url http://localhost:3000"
   },

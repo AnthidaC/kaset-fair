@@ -11,8 +11,8 @@
 - [x] **Phase 3: Flexible Product Catalog, Storage Adapter, Packages & White-Label Engine** *(เสร็จแล้ว — Commit `b4cf0c5`)*
 - [x] **Phase 4: Commercial POS, Slip Verification, Packaging & Licensing** *(เสร็จแล้ว — Commit `ebba640`)*
 - [x] **Phase 5: QA, Automated Load/Concurrency Testing, Backup & PDPA** *(เสร็จแล้ว — Commit `ce62b0d`)*
-- [x] **Phase 6.1: Laser Core Engine, Dynamic Jig, Auto-Nesting, Hard Safety Pre-Flight, LightBurn `.lbrn2` & Virtual Simulator** *(เสร็จแล้ว)*
-- [ ] **Phase 6.2: Local Laser Bridge Agent (`serialport`/TCP/WS), Live Execution Console & Closed-Loop Production QC** *(รอบถัดไป)*
+- [x] **Phase 6.1: Laser Core Engine, Dynamic Jig, Auto-Nesting, Hard Safety Pre-Flight, LightBurn `.lbrn2` & Virtual Simulator** *(เสร็จแล้ว — Commit `ce5433f`)*
+- [x] **Phase 6.2: Local Laser Bridge Agent (`serialport`/TCP/Virtual), Live Execution Console & Closed-Loop Production QC** *(เสร็จแล้ว — ครบทั้ง 6 Phases!)*
 
 ---
 
@@ -140,9 +140,14 @@
 6. **Virtual GRBL Simulator (`server/laser/drivers/virtualGrblDriver.ts`) & Safety Tests**:
    - บังคับ Flow `Connect $$` → `Home ($H)` → `Frame Preview` → เช็กลิสต์นิรภัย 4 ข้อ → `ARM & START`, รองรับ E-STOP (`!`, `M5 S0`, `0x18`) และจำลอง Fault (`Door:0`, `ALARM:1`) โดยเก็บ `public/jig-tool.html` ไว้ในปุ่มสลับโหมด Classic.
 
-#### รอบที่ 6.2 (⏳ รอบถัดไป): Local Laser Bridge Agent, Live Execution Console & Closed-Loop QC
-1. **Local Laser Bridge Agent (`bridge/`)**: ตัวกลางฝั่งเครื่องต่อ USB/TCP/WebSocket (`serialport`, `net`, `ws`) รันบน `127.0.0.1:3880` พร้อม Physical Pairing Token และ Watchdog ไม่หลุดเมื่อสลับแท็บเบราว์เซอร์.
-2. **Live Execution Console & Closed-Loop QC**: อัปเดตสถานะ `pending` → `lasering` อัตโนมัติ พร้อม Modal ตรวจคุณภาพหลังยิง (`qc_passed` → `nfc`/`done` + LINE Notify / `qc_rework` ยิงซ่อมเฉพาะช่องที่เสีย).
+#### รอบที่ 6.2 (✅ เสร็จแล้ว): Local Laser Bridge Agent, Live Execution Console & Closed-Loop QC
+1. **Local Laser Bridge Agent (`server/laser/bridge/` · รันด้วย `npm run bridge`)**:
+   - Bind เฉพาะ `127.0.0.1:3880` พร้อม **Physical Pairing Token (`X-Bridge-Token`)** เพื่อป้องกันการยิงข้ามอินเทอร์เน็ต
+   - รองรับ `SerialGrblTransport` (`serialport` USB COM Port โหลดแบบ optional), `TcpGrblTransport` (grblHAL / FluidNC พอร์ต 23), และ `VirtualBridgeTransport`
+   - ใช้ Character-Counting RX Buffer (`<= 127` bytes) ตามมาตรฐาน GRBL 1.1, ตรวจ `$$` (`$32=1` / `$30` / `$130` / `$131`), ตัวตัด Pointer อัตโนมัติ (`60s`), Heartbeat Watchdog, และหยุดฉุกเฉินเมื่อเจอ `ALARM:` / `Door:` / ขาดการเชื่อมต่อ
+2. **Live Execution Console & Closed-Loop QC (`src/components/LaserStudioV2.tsx`, `server/index.ts`)**:
+   - สตรีมสถานะ Real-time จาก Bridge ผ่าน SSE (`/api/bridge/events`) อัปเดตตำแหน่งหัวเลเซอร์ `(X, Y)` และกำลังไฟบนผังจิ๊ก
+   - เริ่มงาน (`POST /api/laser/jobs/start`) เปลี่ยนสถานะออเดอร์ `pending` → `lasering` อัตโนมัติ และเปิดหน้าต่าง **ตรวจ QC รายช่อง** (`POST /api/laser/jobs/:id/qc`): ช่องที่ **ผ่าน** ปรับเป็น `nfc` หรือ `done` (พร้อมยิงแจ้งเตือน LINE/Webhook), ช่องที่ **ยิงซ้ำ** คืนเป็น `pending` และโหลดเฉพาะช่องที่เสียกลับลงจิ๊กให้ทันที.
 
 ---
 

@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ClipboardCheck,
   Cpu,
+  Crosshair,
   Download,
   FolderOutput,
   Layers,
@@ -11,11 +13,13 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Sliders,
   Sparkles,
   Upload,
+  Usb,
   Wrench,
 } from 'lucide-react';
 import type { OrderItem, PublicSettings, UserRole } from '../types';
@@ -174,6 +178,7 @@ interface LaserStudioV2Props {
   orders: OrderItem[];
   settings: PublicSettings | null;
   userRole?: UserRole;
+  onRefreshOrders?: () => void;
   onShowToast: (msg: string) => void;
 }
 
@@ -190,7 +195,7 @@ const STATE_BADGE: Record<string, string> = {
   ESTOP: 'bg-red-700 text-white',
 };
 
-export function LaserStudioV2({ orders, userRole = 'owner', onShowToast }: LaserStudioV2Props) {
+export function LaserStudioV2({ orders, userRole = 'owner', onRefreshOrders, onShowToast }: LaserStudioV2Props) {
   const canOperateLaser = userRole === 'owner' || userRole === 'operator';
   const isOwner = userRole === 'owner';
 
@@ -207,6 +212,35 @@ export function LaserStudioV2({ orders, userRole = 'owner', onShowToast }: Laser
   const [preflight, setPreflight] = useState<GcodePreflightReport | null>(null);
   const [compiledGcode, setCompiledGcode] = useState<string>('');
   const [framingGcode, setFramingGcode] = useState<string>('');
+
+  const [execDriverMode, setExecDriverMode] = useState<'bridge' | 'sim'>('bridge');
+  const [bridgeUrl, setBridgeUrl] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem('wl_bridge_url') || 'http://127.0.0.1:3880';
+    } catch {
+      return 'http://127.0.0.1:3880';
+    }
+  });
+  const [bridgeToken, setBridgeToken] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem('wl_bridge_token') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [bridgeTransport, setBridgeTransport] = useState<'serial' | 'tcp' | 'virtual'>('serial');
+  const [serialPath, setSerialPath] = useState<string>('COM3');
+  const [availablePorts, setAvailablePorts] = useState<Array<{ path: string; manufacturer?: string }>>([]);
+  const [tcpHost, setTcpHost] = useState<string>('192.168.1.50');
+  const [tcpPort, setTcpPort] = useState<number>(23);
+  const [bridgeStatus, setBridgeStatus] = useState<
+    (VirtualGrblStatus & { pointerOn?: boolean; inFlightBytes?: number }) | null
+  >(null);
+  const [activeTrackedJobId, setActiveTrackedJobId] = useState<string | null>(null);
+
+  const [qcModalJob, setQcModalJob] = useState<LaserJobRow | null>(null);
+  const [qcOutcomes, setQcOutcomes] = useState<Record<string, 'pass' | 'rework'>>({});
+  const [qcNotes, setQcNotes] = useState<string>('');
 
   const [simStatus, setSimStatus] = useState<VirtualGrblStatus | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -334,6 +368,33 @@ export function LaserStudioV2({ orders, userRole = 'owner', onShowToast }: Laser
 
   const handleEstop = useCallback(async () => {
     if (!activeMachine || !canOperateLaser) return;
+    if (execDriverMode === 'bridge' && bridgeStatus?.connected && bridgeToken.trim()) {
+      try {
+        const bResp = await fetch(`${bridgeUrl.replace(/\/+$/, '')}/api/bridge/estop`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': bridgeToken.trim() },
+          body: JSON.stringify({ reason: 'Operator pressed E-STOP / Esc' }),
+        });
+        const bData = await bResp.json();
+        if (bResp.ok && bData.status) {
+          setBridgeStatus(bData.status);
+        }
+      } catch {
+        // continue to sync tracked job
+      }
+      if (activeTrackedJobId) {
+        await fetch(withUrlBase(`/api/laser/jobs/${encodeURIComponent(activeTrackedJobId)}/status`), {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: 'estop', abortReason: 'Operator pressed E-STOP / Esc' }),
+        }).catch(() => {});
+        setActiveTrackedJobId(null);
+      }
+      onShowToast('E-STOP ทำงานแล้ว: หยุด Local Bridge (M5 S0 + 0x18) ทันที');
+      void fetchProfilesAndJobs();
+      return;
+    }
+
     try {
       const resp = await fetch(withUrlBase(`/api/laser/sim/${encodeURIComponent(activeMachine.id)}/estop`), {
         method: 'POST',
@@ -349,19 +410,102 @@ export function LaserStudioV2({ orders, userRole = 'owner', onShowToast }: Laser
     } catch {
       onShowToast('ส่งคำสั่ง E-STOP ไม่สำเร็จ');
     }
-  }, [activeMachine, canOperateLaser, fetchProfilesAndJobs, onShowToast]);
+  }, [
+    activeMachine,
+    activeTrackedJobId,
+    bridgeStatus?.connected,
+    bridgeToken,
+    bridgeUrl,
+    canOperateLaser,
+    execDriverMode,
+    fetchProfilesAndJobs,
+    onShowToast,
+  ]);
+
+  const activeLiveStatus = execDriverMode === 'bridge' ? bridgeStatus : simStatus;
+
+  // Live SSE subscription to Local Laser Bridge when bridge mode & token are active
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('wl_bridge_url', bridgeUrl);
+      sessionStorage.setItem('wl_bridge_token', bridgeToken);
+    } catch {
+      // ignore storage errors
+    }
+    if (execDriverMode !== 'bridge' || !bridgeToken.trim()) return;
+    const url = `${bridgeUrl.replace(/\/+$/, '')}/api/bridge/events?token=${encodeURIComponent(bridgeToken.trim())}`;
+    const es = new EventSource(url);
+    es.addEventListener('status', (ev) => {
+      try {
+        const next = JSON.parse((ev as MessageEvent).data) as VirtualGrblStatus & {
+          pointerOn?: boolean;
+          inFlightBytes?: number;
+        };
+        setBridgeStatus(next);
+      } catch {
+        // ignore parse errors
+      }
+    });
+    return () => {
+      es.close();
+    };
+  }, [execDriverMode, bridgeUrl, bridgeToken]);
+
+  // Closed-Loop tracking: when Bridge job completes or faults, update server laser_jobs & open QC Modal
+  useEffect(() => {
+    if (!activeTrackedJobId || execDriverMode !== 'bridge' || !bridgeStatus) return;
+    if (bridgeStatus.state === 'COMPLETED') {
+      const jobId = activeTrackedJobId;
+      setActiveTrackedJobId(null);
+      fetch(withUrlBase(`/api/laser/jobs/${encodeURIComponent(jobId)}/status`), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'completed' }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          void fetchProfilesAndJobs();
+          if (d?.job) {
+            const initQc: Record<string, 'pass' | 'rework'> = {};
+            for (const s of d.job.slotAssignments || []) initQc[s.slotId] = 'pass';
+            setQcOutcomes(initQc);
+            setQcNotes('');
+            setQcModalJob(d.job);
+            onShowToast('ยิงงานเสร็จสมบูรณ์ กรุณาตรวจ QC เพื่อปิดคิวงาน');
+          }
+        })
+        .catch(() => {});
+    } else if (bridgeStatus.state === 'ALARM' || bridgeStatus.state === 'ESTOP') {
+      const jobId = activeTrackedJobId;
+      setActiveTrackedJobId(null);
+      fetch(withUrlBase(`/api/laser/jobs/${encodeURIComponent(jobId)}/status`), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          status: bridgeStatus.state === 'ESTOP' ? 'estop' : 'aborted',
+          abortReason: bridgeStatus.lastError || bridgeStatus.state,
+        }),
+      })
+        .then(() => fetchProfilesAndJobs())
+        .catch(() => {});
+    }
+  }, [activeTrackedJobId, bridgeStatus, execDriverMode, fetchProfilesAndJobs, onShowToast]);
 
   // Global Esc shortcut for E-STOP while working
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && simStatus && (simStatus.state === 'RUNNING' || simStatus.state === 'FRAMING')) {
+      if (
+        e.key === 'Escape' &&
+        activeLiveStatus &&
+        (activeLiveStatus.state === 'RUNNING' || activeLiveStatus.state === 'FRAMING')
+      ) {
         e.preventDefault();
         void handleEstop();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [simStatus, handleEstop]);
+  }, [activeLiveStatus, handleEstop]);
 
   const pendingOrders = useMemo(
     () => orders.filter((o) => o.status === 'pending'),
@@ -519,6 +663,211 @@ export function LaserStudioV2({ orders, userRole = 'owner', onShowToast }: Laser
       }
     } catch (err) {
       onShowToast(err instanceof Error ? err.message : 'คำสั่ง Simulator ล้มเหลว');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const callBridgeEndpoint = async (pathSuffix: string, body?: Record<string, unknown>) => {
+    if (!bridgeToken.trim()) {
+      onShowToast('กรุณากรอก Pairing Token จากหน้าต่าง Bridge บนเครื่องที่ต่อสายเลเซอร์');
+      return null;
+    }
+    setBusyAction(`bridge-${pathSuffix}`);
+    try {
+      const resp = await fetch(`${bridgeUrl.replace(/\/+$/, '')}/api/bridge/${pathSuffix}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Bridge-Token': bridgeToken.trim(),
+        },
+        body: JSON.stringify(body || {}),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `คำสั่ง Bridge (${pathSuffix}) ไม่สำเร็จ`);
+      if (data.status) setBridgeStatus(data.status);
+      return data;
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'เชื่อมต่อ Local Bridge ไม่สำเร็จ');
+      return null;
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleScanBridgePorts = async () => {
+    if (!bridgeToken.trim()) {
+      onShowToast('กรุณากรอก Pairing Token ก่อนสแกน COM Port');
+      return;
+    }
+    try {
+      const resp = await fetch(`${bridgeUrl.replace(/\/+$/, '')}/api/bridge/ports`, {
+        headers: { 'X-Bridge-Token': bridgeToken.trim() },
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'สแกนพอร์ตไม่สำเร็จ');
+      setAvailablePorts(data.ports || []);
+      if (data.ports?.length > 0) {
+        setSerialPath(data.ports[0].path);
+        onShowToast(`พบ ${data.ports.length} พอร์ต (${data.ports[0].path})`);
+      } else {
+        onShowToast(data.installHint || 'ยังไม่พบอุปกรณ์ USB Serial');
+      }
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'สแกนพอร์ตไม่สำเร็จ');
+    }
+  };
+
+  const handleConnectBridge = async () => {
+    if (!activeMachine) return;
+    await callBridgeEndpoint('connect', {
+      transport: bridgeTransport,
+      path: serialPath,
+      host: tcpHost,
+      port: tcpPort,
+      machine: activeMachine,
+    });
+  };
+
+  const handleFrameBridge = async () => {
+    if (!activeMachine || !activeJig || !activeMaterial) return;
+    let frameCmd = framingGcode;
+    if (!frameCmd) {
+      const resp = await fetch(withUrlBase('/api/laser/compile'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          machineId: activeMachine.id,
+          jigId: activeJig.id,
+          materialId: activeMaterial.id,
+          assignments,
+        }),
+      });
+      const data = await resp.json();
+      if (resp.ok) {
+        frameCmd = data.framingGcode;
+        setFramingGcode(data.framingGcode || '');
+        setCompiledGcode(data.gcode || '');
+        setPreflight(data.preflight || null);
+      }
+    }
+    if (frameCmd) {
+      await callBridgeEndpoint('frame', { framingGcode: frameCmd });
+      onShowToast('Framing ผ่าน Local Bridge เสร็จสิ้น');
+    }
+  };
+
+  const handleStartLiveBridgeJob = async () => {
+    if (!activeMachine || !activeJig || !activeMaterial) return;
+    if (assignments.length === 0) {
+      onShowToast('กรุณาวางงานลงช่องจิ๊กอย่างน้อย 1 ช่อง');
+      return;
+    }
+    setBusyAction('bridge-start');
+    try {
+      let gcodeToRun = compiledGcode;
+      let report = preflight;
+      if (!gcodeToRun) {
+        const compResp = await fetch(withUrlBase('/api/laser/compile'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            machineId: activeMachine.id,
+            jigId: activeJig.id,
+            materialId: activeMaterial.id,
+            assignments,
+          }),
+        });
+        const compData = await compResp.json();
+        if (!compResp.ok || !compData.preflight?.passed) {
+          throw new Error(compData.preflight?.violations?.[0]?.message || compData.error || 'Pre-Flight ไม่ผ่าน');
+        }
+        gcodeToRun = compData.gcode;
+        report = compData.preflight;
+        setCompiledGcode(gcodeToRun);
+        setFramingGcode(compData.framingGcode || '');
+        setPreflight(report);
+      }
+
+      const startResp = await fetch(withUrlBase('/api/laser/jobs/start'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          machineId: activeMachine.id,
+          jigId: activeJig.id,
+          materialId: activeMaterial.id,
+          driverType: `bridge_${bridgeTransport}`,
+          assignments,
+          safetyChecklistConfirmed: allSafetyChecked,
+          gcodeStats: report ? { lineCount: report.lineCount, maxPowerS: report.maxPowerS } : undefined,
+        }),
+      });
+      const startData = await startResp.json();
+      if (!startResp.ok) throw new Error(startData.error || 'บันทึกการเริ่มงานไม่สำเร็จ');
+      const createdJobId = startData.job?.id as string;
+      setActiveTrackedJobId(createdJobId);
+      onRefreshOrders?.();
+
+      const bridgeData = await callBridgeEndpoint('run', {
+        gcode: gcodeToRun,
+        safetyChecklistConfirmed: allSafetyChecked,
+      });
+      if (!bridgeData) {
+        await fetch(withUrlBase(`/api/laser/jobs/${encodeURIComponent(createdJobId)}/status`), {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: 'aborted', abortReason: 'Bridge rejected or failed to start' }),
+        }).catch(() => {});
+        setActiveTrackedJobId(null);
+        return;
+      }
+      onShowToast('เริ่มยิงงานผ่าน Local Laser Bridge แล้ว (อัปเดตสถานะเป็นกำลังยิง)');
+      void fetchProfilesAndJobs();
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'เริ่มงานผ่าน Local Bridge ไม่สำเร็จ');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const openQcModal = (job: LaserJobRow) => {
+    const init: Record<string, 'pass' | 'rework'> = {};
+    for (const s of job.slotAssignments || []) init[s.slotId] = 'pass';
+    setQcOutcomes(init);
+    setQcNotes('');
+    setQcModalJob(job);
+  };
+
+  const handleSubmitQc = async () => {
+    if (!qcModalJob) return;
+    setBusyAction('qc-submit');
+    try {
+      const results = (qcModalJob.slotAssignments || []).map((s) => ({
+        slotId: s.slotId,
+        orderId: s.orderId,
+        outcome: qcOutcomes[s.slotId] || 'pass',
+      }));
+      const resp = await fetch(withUrlBase(`/api/laser/jobs/${encodeURIComponent(qcModalJob.id)}/qc`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ results, qcNotes }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'บันทึกผล QC ไม่สำเร็จ');
+      setQcModalJob(null);
+      onRefreshOrders?.();
+      await fetchProfilesAndJobs();
+
+      if (Array.isArray(data.reworkSlots) && data.reworkSlots.length > 0) {
+        setAssignments(data.reworkSlots);
+        setPreflight(null);
+        setCompiledGcode('');
+        onShowToast(`บันทึก QC แล้ว: โหลดเฉพาะช่องที่ต้องยิงซ้ำ ${data.reworkSlots.length} ช่องกลับลงจิ๊กให้แล้ว`);
+      } else {
+        onShowToast('บันทึก QC ผ่านครบทุกช่อง และอัปเดตคิวลูกค้ารียบร้อยแล้ว!');
+      }
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'บันทึก QC ไม่สำเร็จ');
     } finally {
       setBusyAction(null);
     }
@@ -755,10 +1104,11 @@ export function LaserStudioV2({ orders, userRole = 'owner', onShowToast }: Laser
         <div className="flex items-center gap-2">
           <span
             className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-              STATE_BADGE[simStatus?.state || 'DISCONNECTED'] || 'bg-stone-700 text-white'
+              STATE_BADGE[activeLiveStatus?.state || 'DISCONNECTED'] || 'bg-stone-700 text-white'
             }`}
           >
-            {simStatus?.state || 'DISCONNECTED'}
+            {execDriverMode === 'bridge' ? 'BRIDGE: ' : 'SIM: '}
+            {activeLiveStatus?.state || 'DISCONNECTED'}
           </span>
           {canOperateLaser && (
             <button
@@ -866,9 +1216,9 @@ export function LaserStudioV2({ orders, userRole = 'owner', onShowToast }: Laser
               พื้นที่เครื่อง: <strong className="text-white">{bedW}×{bedH} mm</strong> | จิ๊ก:{' '}
               <strong className="text-amber-300">{activeJig?.plateWidthMm || 0}×{activeJig?.plateHeightMm || 0} mm</strong>
             </span>
-            {simStatus && (
+            {activeLiveStatus && (
               <span className="font-mono text-[11px] text-sky-300">
-                หัวเลเซอร์: X={simStatus.position.x.toFixed(1)} Y={simStatus.position.y.toFixed(1)} | S={simStatus.laserPowerS}
+                หัวเลเซอร์: X={activeLiveStatus.position.x.toFixed(1)} Y={activeLiveStatus.position.y.toFixed(1)} | S={activeLiveStatus.laserPowerS}
               </span>
             )}
           </div>
@@ -978,12 +1328,12 @@ export function LaserStudioV2({ orders, userRole = 'owner', onShowToast }: Laser
               )}
 
               {/* Live Laser Head Crosshair */}
-              {simStatus && simStatus.connected && (
-                <g transform={`translate(${simStatus.position.x}, ${simStatus.position.y})`}>
+              {activeLiveStatus && activeLiveStatus.connected && (
+                <g transform={`translate(${activeLiveStatus.position.x}, ${activeLiveStatus.position.y})`}>
                   <circle
-                    r={simStatus.laserPowerS > 0 ? 5 : 4}
-                    fill={simStatus.laserPowerS > 0 ? '#ef4444' : '#38bdf8'}
-                    fillOpacity={simStatus.laserPowerS > 0 ? 0.85 : 0.4}
+                    r={activeLiveStatus.laserPowerS > 0 ? 5 : 4}
+                    fill={activeLiveStatus.laserPowerS > 0 ? '#ef4444' : '#38bdf8'}
+                    fillOpacity={activeLiveStatus.laserPowerS > 0 ? 0.85 : 0.4}
                     stroke="#ffffff"
                     strokeWidth={0.8}
                   />
@@ -1086,16 +1436,229 @@ export function LaserStudioV2({ orders, userRole = 'owner', onShowToast }: Laser
             </div>
           </section>
 
-          {/* Section 3: Virtual GRBL Simulator (Phase 6.1 Safe Dry-Run) */}
+          {/* Section 3: Live Execution Console (Local Laser Bridge vs Virtual Simulator) */}
           <section className="rounded-xl border border-stone-200 p-3">
-            <h3 className="flex items-center gap-1.5 font-extrabold text-stone-900">
-              <Play className="h-4 w-4 text-sky-700" />
-              3. Virtual GRBL Simulator (ซ้อมยิง / เทสความปลอดภัย)
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="flex items-center gap-1.5 font-extrabold text-stone-900">
+                {execDriverMode === 'bridge' ? (
+                  <Usb className="h-4 w-4 text-emerald-700" />
+                ) : (
+                  <Play className="h-4 w-4 text-sky-700" />
+                )}
+                3. ควบคุมการยิงเลเซอร์
+              </h3>
+              <div className="flex rounded-lg bg-stone-100 p-0.5 text-[10px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => setExecDriverMode('bridge')}
+                  className={`rounded-md px-2 py-0.5 ${
+                    execDriverMode === 'bridge' ? 'bg-emerald-700 text-white' : 'text-stone-600'
+                  }`}
+                >
+                  Local Bridge
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExecDriverMode('sim')}
+                  className={`rounded-md px-2 py-0.5 ${
+                    execDriverMode === 'sim' ? 'bg-sky-700 text-white' : 'text-stone-600'
+                  }`}
+                >
+                  Simulator
+                </button>
+              </div>
+            </div>
 
             {!canOperateLaser ? (
               <div className="mt-2 rounded-lg bg-amber-50 p-2 text-[11px] text-amber-900">
                 สิทธิ์ <strong>{userRole}</strong> สามารถจัดคิวและส่งออกไฟล์ได้ แต่การสั่งควบคุมเครื่องจำกัดเฉพาะ <strong>owner</strong> หรือ <strong>operator</strong> เท่านั้น
+              </div>
+            ) : execDriverMode === 'bridge' ? (
+              <div className="mt-2.5 space-y-2">
+                <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                  <input
+                    value={bridgeUrl}
+                    onChange={(e) => setBridgeUrl(e.target.value)}
+                    placeholder="http://127.0.0.1:3880"
+                    className="rounded-lg border border-stone-300 px-2 py-1 font-mono text-[10px]"
+                  />
+                  <input
+                    value={bridgeToken}
+                    onChange={(e) => setBridgeToken(e.target.value)}
+                    placeholder="Pairing Token (XXXX-XXXX)"
+                    className="rounded-lg border border-stone-300 px-2 py-1 font-mono text-[10px] uppercase"
+                  />
+                </div>
+
+                <div className="flex items-center gap-1.5 text-[11px]">
+                  <select
+                    value={bridgeTransport}
+                    onChange={(e) => setBridgeTransport(e.target.value as 'serial' | 'tcp' | 'virtual')}
+                    className="rounded-lg border border-stone-300 bg-stone-50 px-2 py-1 font-semibold"
+                  >
+                    <option value="serial">USB Serial</option>
+                    <option value="tcp">TCP LAN (grblHAL)</option>
+                    <option value="virtual">Bridge Test</option>
+                  </select>
+                  {bridgeTransport === 'serial' ? (
+                    <>
+                      <input
+                        value={serialPath}
+                        onChange={(e) => setSerialPath(e.target.value)}
+                        list="bridge-serial-ports"
+                        placeholder="COM3"
+                        className="flex-1 rounded-lg border border-stone-300 px-2 py-1 font-mono text-[10px]"
+                      />
+                      <datalist id="bridge-serial-ports">
+                        {availablePorts.map((p) => (
+                          <option key={p.path} value={p.path} />
+                        ))}
+                      </datalist>
+                      <button
+                        type="button"
+                        onClick={handleScanBridgePorts}
+                        className="rounded-lg border border-stone-300 px-2 py-1 text-[10px] font-bold hover:bg-stone-100"
+                      >
+                        สแกน
+                      </button>
+                    </>
+                  ) : bridgeTransport === 'tcp' ? (
+                    <>
+                      <input
+                        value={tcpHost}
+                        onChange={(e) => setTcpHost(e.target.value)}
+                        placeholder="192.168.1.50"
+                        className="flex-1 rounded-lg border border-stone-300 px-2 py-1 font-mono text-[10px]"
+                      />
+                      <input
+                        type="number"
+                        value={tcpPort}
+                        onChange={(e) => setTcpPort(Number(e.target.value) || 23)}
+                        className="w-14 rounded-lg border border-stone-300 px-1.5 py-1 font-mono text-[10px]"
+                      />
+                    </>
+                  ) : (
+                    <span className="text-[10px] text-stone-500">จำลองโพรโตคอล GRBL ผ่าน Bridge</span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-4 gap-1">
+                  <button
+                    type="button"
+                    onClick={handleConnectBridge}
+                    className="rounded-lg border border-stone-300 bg-stone-50 py-1.5 text-[10px] font-bold hover:bg-stone-100"
+                  >
+                    1. Connect
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!bridgeStatus?.connected}
+                    onClick={() => callBridgeEndpoint('home')}
+                    className="rounded-lg border border-stone-300 bg-stone-50 py-1.5 text-[10px] font-bold hover:bg-stone-100 disabled:opacity-40"
+                  >
+                    2. Home
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!bridgeStatus?.connected}
+                    onClick={handleFrameBridge}
+                    className="rounded-lg border border-stone-300 bg-stone-50 py-1.5 text-[10px] font-bold hover:bg-stone-100 disabled:opacity-40"
+                  >
+                    3. Frame
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!bridgeStatus?.connected}
+                    onClick={() => callBridgeEndpoint('pointer', { on: !bridgeStatus?.pointerOn, timeoutMs: 60000 })}
+                    className={`rounded-lg border py-1.5 text-[10px] font-bold disabled:opacity-40 ${
+                      bridgeStatus?.pointerOn
+                        ? 'border-amber-500 bg-amber-100 text-amber-900'
+                        : 'border-stone-300 bg-stone-50 hover:bg-stone-100'
+                    }`}
+                    title="แสงจุดชี้ตำแหน่ง (ดับอัตโนมัติใน 60 วินาที)"
+                  >
+                    <Crosshair className="inline h-3 w-3 mr-0.5" />
+                    {bridgeStatus?.pointerOn ? 'ปิดจุด' : 'จุดเล็ง'}
+                  </button>
+                </div>
+
+                {/* Mandatory Safety Checklist */}
+                <div className="space-y-1 rounded-lg border border-amber-200 bg-amber-50/70 p-2 text-[11px]">
+                  <p className="font-bold text-amber-950">เช็กลิสต์ความปลอดภัยหน้างาน (บังคับก่อนยิง):</p>
+                  <label className="flex cursor-pointer items-center gap-1.5">
+                    <input type="checkbox" checked={checkGoggles} onChange={(e) => setCheckGoggles(e.target.checked)} />
+                    สวมแว่นนิรภัยกันแสงเลเซอร์แล้ว
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-1.5">
+                    <input type="checkbox" checked={checkExhaust} onChange={(e) => setCheckExhaust(e.target.checked)} />
+                    เปิดพัดลมดูดควัน / Air Assist แล้ว
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-1.5">
+                    <input type="checkbox" checked={checkEnclosure} onChange={(e) => setCheckEnclosure(e.target.checked)} />
+                    ไม่มีวัสดุไวไฟขวางทางเดินหัวเลเซอร์
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={checkMaterialPlaced}
+                      onChange={(e) => setCheckMaterialPlaced(e.target.checked)}
+                    />
+                    วางชิ้นงานตรงช่องจิ๊กและทดสอบ Frame แล้ว
+                  </label>
+                </div>
+
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    disabled={
+                      !bridgeStatus?.connected ||
+                      !allSafetyChecked ||
+                      bridgeStatus?.state === 'RUNNING' ||
+                      busyAction === 'bridge-start'
+                    }
+                    onClick={handleStartLiveBridgeJob}
+                    className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-emerald-700 py-2 font-bold text-white hover:bg-emerald-800 disabled:opacity-40"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    ARM &amp; START LIVE JOB
+                  </button>
+                  {bridgeStatus?.state === 'RUNNING' ? (
+                    <button
+                      type="button"
+                      onClick={() => callBridgeEndpoint('pause')}
+                      className="rounded-lg bg-amber-500 px-3 font-bold text-white hover:bg-amber-600"
+                    >
+                      <Pause className="h-4 w-4" />
+                    </button>
+                  ) : bridgeStatus?.state === 'PAUSED' ? (
+                    <button
+                      type="button"
+                      onClick={() => callBridgeEndpoint('resume')}
+                      className="rounded-lg bg-sky-600 px-3 font-bold text-white hover:bg-sky-700"
+                    >
+                      <Play className="h-4 w-4" />
+                    </button>
+                  ) : null}
+                </div>
+
+                {bridgeStatus && bridgeStatus.totalLines > 0 && (
+                  <div>
+                    <div className="mb-1 flex justify-between text-[11px] font-semibold">
+                      <span>RX Buffer ({bridgeStatus.inFlightBytes ?? 0}/127B) · {bridgeStatus.currentLine}/{bridgeStatus.totalLines}</span>
+                      <span>{bridgeStatus.progressPct}%</span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-stone-200">
+                      <div className="h-full bg-emerald-600 transition-all" style={{ width: `${bridgeStatus.progressPct}%` }} />
+                    </div>
+                  </div>
+                )}
+
+                {bridgeStatus?.lastError && (
+                  <div className="flex items-start gap-1.5 rounded-lg bg-rose-50 p-2 text-[11px] text-rose-800">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{bridgeStatus.lastError}</span>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="mt-2.5 space-y-2">
@@ -1238,21 +1801,33 @@ export function LaserStudioV2({ orders, userRole = 'owner', onShowToast }: Laser
             )}
           </section>
 
-          {/* Section 4: Recent Laser Jobs Log */}
+          {/* Section 4: Recent Laser Jobs Log + Closed-Loop QC Button */}
           <section className="rounded-xl border border-stone-200 p-3">
             <h3 className="font-extrabold text-stone-900">ประวัติงานยิงล่าสุด ({jobs.length})</h3>
-            <div className="mt-2 max-h-36 space-y-1 overflow-y-auto text-[11px]">
+            <div className="mt-2 max-h-40 space-y-1 overflow-y-auto text-[11px]">
               {jobs.length === 0 ? (
                 <p className="text-stone-400">ยังไม่มีประวัติงานในระบบ</p>
               ) : (
                 jobs.slice(0, 8).map((j) => (
-                  <div key={j.id} className="flex items-center justify-between rounded bg-stone-50 px-2 py-1">
+                  <div key={j.id} className="flex items-center justify-between gap-1 rounded bg-stone-50 px-2 py-1">
                     <span className="truncate font-mono text-[10px] text-stone-700">
                       {j.driverType} ({j.slotAssignments?.length || 0} ช่อง)
                     </span>
-                    <span className="rounded bg-stone-200 px-1.5 py-0.5 text-[10px] font-bold text-stone-800">
-                      {j.status}
-                    </span>
+                    <div className="flex items-center gap-1">
+                      {canOperateLaser && (j.slotAssignments?.length || 0) > 0 && j.status !== 'qc_passed' && (
+                        <button
+                          type="button"
+                          onClick={() => openQcModal(j)}
+                          className="flex items-center gap-0.5 rounded bg-amber-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-amber-700"
+                        >
+                          <ClipboardCheck className="h-3 w-3" />
+                          QC
+                        </button>
+                      )}
+                      <span className="rounded bg-stone-200 px-1.5 py-0.5 text-[10px] font-bold text-stone-800">
+                        {j.status}
+                      </span>
+                    </div>
                   </div>
                 ))
               )}
@@ -1545,6 +2120,94 @@ export function LaserStudioV2({ orders, userRole = 'owner', onShowToast }: Laser
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Closed-Loop Production QC Modal */}
+      {qcModalJob && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-5 shadow-xl">
+            <div className="flex items-center justify-between border-b border-stone-200 pb-3">
+              <h3 className="flex items-center gap-1.5 text-sm font-extrabold text-stone-900">
+                <ClipboardCheck className="h-4 w-4 text-amber-700" />
+                ตรวจคุณภาพงานหลังยิง (Closed-Loop QC)
+              </h3>
+              <button
+                type="button"
+                onClick={() => setQcModalJob(null)}
+                className="rounded-lg px-2 py-1 text-xs font-bold text-stone-500 hover:bg-stone-100"
+              >
+                ปิด
+              </button>
+            </div>
+
+            <div className="mt-3 space-y-2 text-xs">
+              {(qcModalJob.slotAssignments || []).map((slot) => {
+                const outcome = qcOutcomes[slot.slotId] || 'pass';
+                return (
+                  <div
+                    key={slot.slotId}
+                    className={`flex items-center justify-between gap-2 rounded-xl border p-2.5 ${
+                      outcome === 'pass' ? 'border-emerald-200 bg-emerald-50/40' : 'border-rose-300 bg-rose-50/50'
+                    }`}
+                  >
+                    <div>
+                      <p className="font-bold text-stone-900">
+                        <span className="mr-1.5 rounded bg-stone-900 px-1.5 py-0.5 font-mono text-[10px] text-white">
+                          {slot.queueNo}
+                        </span>
+                        {slot.customerName}
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-stone-600">
+                        ช่อง {slot.slotId} · {slot.woodShape}
+                      </p>
+                    </div>
+                    <div className="flex gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setQcOutcomes((prev) => ({ ...prev, [slot.slotId]: 'pass' }))}
+                        className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-bold ${
+                          outcome === 'pass' ? 'bg-emerald-700 text-white' : 'border border-stone-300 bg-white text-stone-700'
+                        }`}
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        ผ่าน
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setQcOutcomes((prev) => ({ ...prev, [slot.slotId]: 'rework' }))}
+                        className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-bold ${
+                          outcome === 'rework' ? 'bg-rose-600 text-white' : 'border border-stone-300 bg-white text-stone-700'
+                        }`}
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        ยิงซ้ำ
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              <label className="block pt-1">
+                <span className="font-bold text-stone-700">หมายเหตุ QC (ถ้ามี)</span>
+                <input
+                  value={qcNotes}
+                  onChange={(e) => setQcNotes(e.target.value)}
+                  placeholder="เช่น ช่อง k1l ไม้มีตาไม้ เปลี่ยนชิ้นใหม่..."
+                  className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5"
+                />
+              </label>
+
+              <button
+                type="button"
+                disabled={busyAction === 'qc-submit'}
+                onClick={handleSubmitQc}
+                className="mt-2 w-full rounded-xl bg-amber-700 py-2 font-bold text-white hover:bg-amber-800 disabled:opacity-50"
+              >
+                {busyAction === 'qc-submit' ? 'กำลังบันทึก...' : 'ยืนยันผล QC และอัปเดตคิวอัตโนมัติ'}
+              </button>
+            </div>
           </div>
         </div>
       )}
