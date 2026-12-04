@@ -127,6 +127,7 @@ interface CartDesignItem {
 interface SubmittedReceiptItem {
   id: string;
   queueNo: string;
+  publicToken?: string;
   shapeId?: AnyShapeId;
   woodShape: string;
   hasNfc: boolean;
@@ -3644,6 +3645,16 @@ export function CustomerPortal() {
                     <div className="text-[11px] text-stone-500">
                       {copy.receipt.piecesText(item.quantity)} {item.hasNfc ? copy.receipt.withNfc : ''}
                     </div>
+                    {item.publicToken && (
+                      <a
+                        href={withUrlBase(`/track/${item.publicToken}`)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="mt-1 inline-block text-[11px] font-bold text-amber-800 hover:underline"
+                      >
+                        ติดตามสถานะคิว (/track) →
+                      </a>
+                    )}
                   </div>
                   <div className="font-bold text-stone-900">฿{item.totalPrice.toLocaleString()}</div>
                 </div>

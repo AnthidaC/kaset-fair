@@ -32,6 +32,8 @@ import {
   type DiskSpaceInfo,
 } from './safeStorage.js';
 import { publishCatalogUpdated, publishOrdersChanged } from './sseService.js';
+import { notifyOrderReady } from './notifyService.js';
+import { checkSlipHashDuplicate } from './slipVerifyService.js';
 import {
   purgeExpiredOrderAssets,
   resolveStorageDriver,
@@ -114,6 +116,13 @@ export interface OrderItem {
   selectedAddons?: Array<{ id: string; label: string; price: number }>;
   discountAmount?: number;
   discountLabel?: string;
+  shapeId?: string;
+  publicToken?: string;
+  stockRefundedAt?: string;
+  slipVerifiedAt?: string;
+  slipTransRef?: string;
+  slipVerifiedAmount?: number;
+  slipProvider?: string;
 }
 
 export interface SaveOrderDesignInput {
@@ -1849,6 +1858,7 @@ export async function createOrder(
           shippingFee,
           shippingAddress,
           orderGroup: input.orderGroup,
+          publicToken: crypto.randomBytes(8).toString('hex'),
           hasPaymentSlip: assets.hasPaymentSlip,
           thumbnailDataUrl: assets.storedThumbUrl,
           hasDesignFile: assets.hasDesignFile,
@@ -2012,6 +2022,13 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
     totalIncomingBytes += estimateOrderIncomingBytes(item);
   }
   await ensureLocalStorageQuotaForIncomingBytes(totalIncomingBytes);
+
+  if (body.paymentSlipDataUrl) {
+    const parsedSlip = parseDataUrl(body.paymentSlipDataUrl);
+    if (parsedSlip) {
+      await checkSlipHashDuplicate(parsedSlip.buffer);
+    }
+  }
 
   const db = getDb();
   const committed = await db.transaction(async (tx) => {
@@ -2291,6 +2308,7 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
       const queueNo = formatQueueNo(startSeq + idx);
       const orderGroup = prepared.length > 1 ? `${leadQueueNo} (${idx + 1}/${prepared.length})` : undefined;
       const id = `ord-${Date.now().toString(36)}-${idx}-${crypto.randomBytes(2).toString('hex')}`;
+      const publicToken = crypto.randomBytes(8).toString('hex');
       const shippingFee = isFirst ? totalShippingFee : 0;
       const shippingAddress = deliveryMethod === 'shipping' ? body.shippingAddress?.trim() || '' : '';
       const subtotal = quantity * unitPrice;
@@ -2377,6 +2395,8 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
         shippingFee,
         shippingAddress,
         orderGroup,
+        shapeId: blank?.id || item.shapeId,
+        publicToken,
         hasPaymentSlip,
         hasDesignFile: Boolean(item.designSnapshot),
         hasSvgFile: Boolean(item.laserSvgParams && tracedSvg !== null),
@@ -2498,6 +2518,7 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
     shippingFee: order.shippingFee || 0,
     deliveryMethod: order.deliveryMethod || 'pickup',
     orderGroup: order.orderGroup,
+    publicToken: order.publicToken,
     status: order.status,
     ...(order.selectedAddons ? { selectedAddons: order.selectedAddons } : {}),
     ...(order.discountAmount ? { discountAmount: order.discountAmount, discountLabel: order.discountLabel } : {}),
@@ -2880,7 +2901,14 @@ export async function deleteOrderDesign(
 
 export async function updateOrder(
   id: string,
-  patch: Partial<CreateOrderInput> & { status?: OrderStatus; paymentStatus?: PaymentStatus },
+  patch: Partial<CreateOrderInput> & {
+    status?: OrderStatus;
+    paymentStatus?: PaymentStatus;
+    slipVerifiedAt?: string;
+    slipTransRef?: string;
+    slipVerifiedAmount?: number;
+    slipProvider?: string;
+  },
 ): Promise<{ order: OrderItem; summary: OrderSummary }> {
   const result = await ordersWriteQueue.runExclusive(async () => {
     const orders = readOrdersFile();
@@ -2963,6 +2991,156 @@ export async function updateOrder(
 
     const cfg = getConfig();
     const hasSheetWebhook = Boolean(cfg.sheetWebhookUrl);
+    const now = new Date().toISOString();
+    const nextStatus = patch.status ?? current.status;
+    const transitioningToDone = current.status !== 'done' && nextStatus === 'done';
+    const shouldRefundStock =
+      current.status !== 'cancelled' && nextStatus === 'cancelled' && !current.stockRefundedAt;
+
+    let refundCacheUpdate: {
+      updatedStockMap: Map<string, number>;
+      updatedAddonStockMap: Map<string, number>;
+      nextNfcStock: number;
+    } | null = null;
+    let stockRefundedAt = current.stockRefundedAt;
+
+    if (shouldRefundStock && isDbReady()) {
+      const db = getDb();
+      refundCacheUpdate = await db.transaction(async (tx) => {
+        const kvRow = await tx.queryOne<{ value_json: string }>(
+          `SELECT value_json FROM app_kv WHERE key_name = ?${buildForUpdateSuffix(tx.driver)}`,
+          ['shop_settings'],
+        );
+        let txCfg: AppConfig = cfg;
+        if (kvRow?.value_json) {
+          try {
+            txCfg = { ...cfg, ...(JSON.parse(kvRow.value_json) as Partial<AppConfig>) };
+          } catch {
+            txCfg = cfg;
+          }
+        }
+
+        const upsertStockSql = buildUpsertStockSql(tx.driver);
+        const updatedStockMap = new Map<string, number>();
+        const updatedAddonStockMap = new Map<string, number>();
+        const qtyToRestore = Math.max(1, Number(current.quantity) || 1);
+
+        const targetBlank = (txCfg.blankCatalog || []).find(
+          (b) => (current.shapeId && b.id === current.shapeId) || b.label === current.woodShape,
+        );
+        if (targetBlank) {
+          const key = `blank:${targetBlank.id}`;
+          const row = await tx.queryOne<{ stock_qty: number }>(
+            `SELECT stock_qty FROM stock_items WHERE item_key = ?${buildForUpdateSuffix(tx.driver)}`,
+            [key],
+          );
+          const before = row ? Number(row.stock_qty) : targetBlank.stock;
+          if (before >= 0) {
+            const after = before + qtyToRestore;
+            updatedStockMap.set(key, after);
+            await tx.execute(upsertStockSql, [key, after, now]);
+            await tx.execute(
+              `INSERT INTO stock_ledger (id, item_key, delta, balance_after, reason, order_id, actor, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                `led-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+                key,
+                qtyToRestore,
+                after,
+                'order_cancelled_refund',
+                current.queueNo,
+                'system',
+                now,
+              ],
+            );
+          }
+        }
+
+        const nfcRow = await tx.queryOne<{ stock_qty: number }>(
+          `SELECT stock_qty FROM stock_items WHERE item_key = ?${buildForUpdateSuffix(tx.driver)}`,
+          ['addon:nfc'],
+        );
+        let nextNfcStock = nfcRow ? Number(nfcRow.stock_qty) : txCfg.nfcStock;
+        if (current.hasNfc && nextNfcStock >= 0) {
+          nextNfcStock = nextNfcStock + qtyToRestore;
+          await tx.execute(upsertStockSql, ['addon:nfc', nextNfcStock, now]);
+          await tx.execute(
+            `INSERT INTO stock_ledger (id, item_key, delta, balance_after, reason, order_id, actor, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              `led-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+              'addon:nfc',
+              qtyToRestore,
+              nextNfcStock,
+              'order_cancelled_refund',
+              current.queueNo,
+              'system',
+              now,
+            ],
+          );
+        }
+
+        if (Array.isArray(current.selectedAddons)) {
+          for (const sa of current.selectedAddons) {
+            const key = `addon:${sa.id}`;
+            const addonRow = await tx.queryOne<{ stock_qty: number }>(
+              `SELECT stock_qty FROM stock_items WHERE item_key = ?${buildForUpdateSuffix(tx.driver)}`,
+              [key],
+            );
+            const cfgAddon = (txCfg.customAddons || []).find((a) => a.id === sa.id);
+            const before = addonRow ? Number(addonRow.stock_qty) : cfgAddon?.stock ?? -1;
+            if (before >= 0) {
+              const after = before + qtyToRestore;
+              updatedAddonStockMap.set(key, after);
+              await tx.execute(upsertStockSql, [key, after, now]);
+              await tx.execute(
+                `INSERT INTO stock_ledger (id, item_key, delta, balance_after, reason, order_id, actor, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                [
+                  `led-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+                  key,
+                  qtyToRestore,
+                  after,
+                  'order_cancelled_refund',
+                  current.queueNo,
+                  'system',
+                  now,
+                ],
+              );
+            }
+          }
+        }
+
+        if (
+          updatedStockMap.size > 0 ||
+          updatedAddonStockMap.size > 0 ||
+          nextNfcStock !== txCfg.nfcStock
+        ) {
+          const nextBlankCatalog = txCfg.blankCatalog.map((b) => {
+            const key = `blank:${b.id}`;
+            return updatedStockMap.has(key) ? { ...b, stock: updatedStockMap.get(key)! } : b;
+          });
+          const nextCustomAddons = (txCfg.customAddons || []).map((a) => {
+            const key = `addon:${a.id}`;
+            return updatedAddonStockMap.has(key) ? { ...a, stock: updatedAddonStockMap.get(key)! } : a;
+          });
+          const nextTxCfg: AppConfig = {
+            ...txCfg,
+            nfcStock: nextNfcStock,
+            blankCatalog: nextBlankCatalog,
+            customAddons: nextCustomAddons,
+          };
+          await tx.execute(buildUpsertKvSql(tx.driver), [
+            'shop_settings',
+            JSON.stringify(nextTxCfg),
+            now,
+          ]);
+        }
+
+        return { updatedStockMap, updatedAddonStockMap, nextNfcStock };
+      });
+      stockRefundedAt = now;
+    }
 
     const updated: OrderItem = {
       ...current,
@@ -2981,13 +3159,20 @@ export async function updateOrder(
       totalCost,
       profit: Number((quantity * unitPrice - totalCost).toFixed(2)),
       paymentStatus: patch.paymentStatus ?? current.paymentStatus,
-      status: patch.status ?? current.status,
+      status: nextStatus,
       notes: patch.notes !== undefined ? patch.notes.trim() : current.notes,
       deliveryMethod: nextDeliveryMethod,
       shippingFee: nextShippingFee,
       shippingAddress: nextShippingAddress,
       hasPaymentSlip: nextHasPaymentSlip,
-      updatedAt: new Date().toISOString(),
+      ...(stockRefundedAt ? { stockRefundedAt } : {}),
+      ...(patch.slipVerifiedAt ? { slipVerifiedAt: patch.slipVerifiedAt } : {}),
+      ...(patch.slipTransRef ? { slipTransRef: patch.slipTransRef } : {}),
+      ...(typeof patch.slipVerifiedAmount === 'number'
+        ? { slipVerifiedAmount: patch.slipVerifiedAmount }
+        : {}),
+      ...(patch.slipProvider ? { slipProvider: patch.slipProvider } : {}),
+      updatedAt: now,
       ...(hasSheetWebhook ? { sheetSynced: false, syncPending: true, syncError: undefined } : {}),
     };
 
@@ -2997,8 +3182,34 @@ export async function updateOrder(
     writePerOrderMeta(updated);
     await persistOrderToDb(updated);
 
-    return { order: updated, summary: computeOrderSummary(next), hasSheetWebhook, slipAdded };
+    return {
+      order: updated,
+      summary: computeOrderSummary(next),
+      hasSheetWebhook,
+      slipAdded,
+      refundCacheUpdate,
+      transitioningToDone,
+    };
   });
+
+  if (result.refundCacheUpdate) {
+    syncStockCacheFromValues(
+      result.refundCacheUpdate.updatedStockMap,
+      result.refundCacheUpdate.nextNfcStock,
+      result.refundCacheUpdate.updatedAddonStockMap,
+    );
+    publishCatalogUpdated('order_cancelled_refund');
+  }
+
+  if (result.transitioningToDone) {
+    void notifyOrderReady({
+      id: result.order.id,
+      queueNo: result.order.queueNo,
+      customerName: result.order.customerName,
+      woodShape: result.order.woodShape,
+      publicToken: result.order.publicToken,
+    });
+  }
 
   if (result.hasSheetWebhook) {
     enqueueOrderSync(result.order.id, result.slipAdded);
@@ -4327,4 +4538,76 @@ export async function initOrdersFromDb(): Promise<{
   }
 
   return legacyInfo;
+}
+
+function maskCustomerDisplayName(rawName: string): string {
+  const clean = (rawName || '').trim();
+  if (!clean) return 'ลูกค้า';
+  const parts = clean.split(/\s+/);
+  const first = parts[0] || clean;
+  return first.length > 16 ? `${first.slice(0, 14)}…` : first;
+}
+
+export function getPublicQueueSnapshot() {
+  const cfg = getConfig();
+  const orders = readOrdersFile();
+  const active = orders
+    .filter((o) => o.status !== 'cancelled')
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+
+  const toPublicItem = (o: OrderItem) => ({
+    queueNo: o.queueNo,
+    customerFirstName: maskCustomerDisplayName(o.customerName),
+    woodShape: o.woodShape,
+    quantity: o.quantity,
+    status: o.status,
+    updatedAt: o.updatedAt,
+  });
+
+  const preparing = active
+    .filter((o) => o.status === 'pending' || o.status === 'lasering' || o.status === 'nfc')
+    .slice(0, 24)
+    .map(toPublicItem);
+
+  const ready = active
+    .filter((o) => o.status === 'done')
+    .slice(-16)
+    .reverse()
+    .map(toPublicItem);
+
+  return {
+    shopName: cfg.branding?.appTitle || cfg.shopName,
+    boothInfo: cfg.boothInfo,
+    branding: cfg.branding,
+    preparing,
+    ready,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function getPublicOrderByToken(token: string) {
+  const clean = (token || '').trim();
+  if (!clean || clean.length < 8) return null;
+  const orders = readOrdersFile();
+  const order = orders.find((o) => o.publicToken === clean);
+  if (!order) return null;
+
+  const cfg = getConfig();
+  return {
+    queueNo: order.queueNo,
+    customerFirstName: maskCustomerDisplayName(order.customerName),
+    woodShape: order.woodShape,
+    quantity: order.quantity,
+    hasNfc: order.hasNfc,
+    status: order.status,
+    paymentStatus: order.paymentStatus,
+    slipVerified: Boolean(order.slipVerifiedAt),
+    deliveryMethod: order.deliveryMethod || 'pickup',
+    totalPrice: order.totalPrice,
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
+    shopName: cfg.branding?.appTitle || cfg.shopName,
+    boothInfo: cfg.boothInfo,
+    branding: cfg.branding,
+  };
 }

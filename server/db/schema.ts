@@ -119,6 +119,34 @@ export function buildSchemaStatements(driver: DbDriver): string[] {
         INDEX idx_order_assets_order (order_id),
         INDEX idx_order_assets_exp (expires_at)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS slip_verifications (
+        trans_ref VARCHAR(128) PRIMARY KEY,
+        order_id VARCHAR(64) NOT NULL,
+        provider VARCHAR(32) NOT NULL,
+        amount DOUBLE NOT NULL,
+        sender_name VARCHAR(191) NULL,
+        receiver_name VARCHAR(191) NULL,
+        receiver_account VARCHAR(128) NULL,
+        slip_hash VARCHAR(64) NOT NULL,
+        status VARCHAR(32) NOT NULL,
+        raw_json LONGTEXT NULL,
+        verified_at VARCHAR(40) NOT NULL,
+        INDEX idx_slip_verif_order (order_id),
+        INDEX idx_slip_verif_hash (slip_hash)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS credit_ledger (
+        id VARCHAR(64) PRIMARY KEY,
+        delta INT NOT NULL,
+        balance_after INT NOT NULL,
+        reason VARCHAR(64) NOT NULL,
+        ref_id VARCHAR(128) NULL,
+        actor VARCHAR(128) NULL,
+        note TEXT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        INDEX idx_credit_ledger_at (created_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     ];
   }
 
@@ -239,6 +267,34 @@ export function buildSchemaStatements(driver: DbDriver): string[] {
     )`,
     `CREATE INDEX IF NOT EXISTS idx_order_assets_order ON order_assets (order_id)`,
     `CREATE INDEX IF NOT EXISTS idx_order_assets_exp ON order_assets (expires_at)`,
+
+    `CREATE TABLE IF NOT EXISTS slip_verifications (
+      trans_ref TEXT PRIMARY KEY,
+      order_id TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      amount REAL NOT NULL,
+      sender_name TEXT,
+      receiver_name TEXT,
+      receiver_account TEXT,
+      slip_hash TEXT NOT NULL,
+      status TEXT NOT NULL,
+      raw_json TEXT,
+      verified_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_slip_verif_order ON slip_verifications (order_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_slip_verif_hash ON slip_verifications (slip_hash)`,
+
+    `CREATE TABLE IF NOT EXISTS credit_ledger (
+      id TEXT PRIMARY KEY,
+      delta INTEGER NOT NULL,
+      balance_after INTEGER NOT NULL,
+      reason TEXT NOT NULL,
+      ref_id TEXT,
+      actor TEXT,
+      note TEXT,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_credit_ledger_at ON credit_ledger (created_at)`,
   ];
 }
 

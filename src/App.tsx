@@ -11,6 +11,9 @@ import { LeftPanel, type LeftTab } from './components/LeftPanel';
 import { MobileUploadPage } from './components/MobileUploadPage';
 import { OrderDesignBar } from './components/OrderDesignBar';
 import { OrderTracker } from './components/OrderTracker';
+import { OrderTrackPage } from './components/OrderTrackPage';
+import { QueueDisplayPage } from './components/QueueDisplayPage';
+import { ReportsPage } from './components/ReportsPage';
 import { RightPanel } from './components/RightPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { ShopSettingsPage } from './components/ShopSettingsPage';
@@ -130,6 +133,13 @@ export function App() {
   const uploadMatch = path.match(/^\/upload\/([a-zA-Z0-9_-]+)/);
   if (uploadMatch) {
     return <MobileUploadPage sessionId={uploadMatch[1]} />;
+  }
+  const trackMatch = path.match(/^\/track\/([a-zA-Z0-9_-]+)/);
+  if (trackMatch) {
+    return <OrderTrackPage token={trackMatch[1]} />;
+  }
+  if (path.startsWith('/display')) {
+    return <QueueDisplayPage />;
   }
   if (path.startsWith('/shop') || path.startsWith('/customer')) {
     return <CustomerPortal />;
@@ -1403,6 +1413,19 @@ function AdminStudioApp({ currentUser, onLogout, onRefreshAuth }: AdminStudioApp
         />
       ) : activePage === 'banners' ? (
         <BannerStudio onShowToast={showToast} settings={settings} />
+      ) : activePage === 'reports' ? (
+        <ReportsPage
+          currentUser={currentUser}
+          onShowToast={showToast}
+          onLicenseActivated={() => {
+            fetch(withUrlBase('/api/settings'))
+              .then((r) => (r.ok ? r.json() : null))
+              .then((data) => {
+                if (data?.settings) setSettings(data.settings as PublicSettings);
+              })
+              .catch(() => {});
+          }}
+        />
       ) : activePage === 'orders' ? (
         <OrderTracker
           orders={orders}

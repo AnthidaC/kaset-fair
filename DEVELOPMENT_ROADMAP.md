@@ -8,8 +8,8 @@
 
 - [x] **Phase 1: Security Hardening, Hybrid Auth, RBAC, Audit Log & AI Guardrails** *(เสร็จแล้ว — Commit `5f84f9f`)*
 - [x] **Phase 2: Dual Database (`SQLite` ↔ `MySQL/XAMPP`), Concurrency & Real-time SSE** *(เสร็จแล้ว — Commit `4db082d`)*
-- [x] **Phase 3: Flexible Product Catalog, Storage Adapter, Packages & White-Label Engine** *(เสร็จแล้ว)*
-- [ ] **Phase 4: Commercial POS, Slip Verification, Packaging & Licensing**
+- [x] **Phase 3: Flexible Product Catalog, Storage Adapter, Packages & White-Label Engine** *(เสร็จแล้ว — Commit `b4cf0c5`)*
+- [x] **Phase 4: Commercial POS, Slip Verification, Packaging & Licensing** *(เสร็จแล้ว)*
 - [ ] **Phase 5: QA, Automated Load/Concurrency Testing, Backup & PDPA**
 - [ ] **Phase 6: Laser Execution Engine, Dynamic Jig & Safety Interlocks** *(พัฒนาหลังสุด)*
 
@@ -91,20 +91,20 @@
 
 ---
 
-### Phase 4: Commercial POS Operations, Payment, Packaging & Licensing
+### Phase 4: Commercial POS Operations, Payment, Packaging & Licensing ✅ *(เสร็จแล้ว)*
 *เป้าหมาย: เติมเต็มความสามารถระดับระบบขายหน้าร้าน (POS) และวางกลไกการขายต่อเชิงพาณิชย์*
 
-1. **Slip Verification & Anti-Replay Protection**:
-   - เชื่อมต่อ API ตรวจสลิป (เช่น SlipOK / EasySlip) ตรวจสอบยอดเงิน, เลขบัญชี/PromptPay ปลายทาง และบันทึก `transRef` ลงฐานข้อมูลเพื่อกันการนำสลิปเดิมมาใช้ซ้ำ
-2. **Customer Queue Experience & LINE Notification**:
-   - จอแสดงคิวหน้าร้าน (`/display`) สำหรับต่อทีวี/มอนิเตอร์แสดงสถานะ `กำลังทำ / พร้อมรับ`
-   - ลิงก์ติดตามสถานะงานรายคิว (`/track/:publicToken`) + ส่งแจ้งเตือนเข้า LINE ลูกค้าเมื่อยิงเลเซอร์เสร็จ
-3. **Financial Reports & Stock Ledger**:
-   - Dashboard สรุปยอดขาย, ต้นทุน, กำไรสุทธิ, แยกช่องทางชำระเงิน, Export รายงาน Excel/PDF
-   - ระบบ Stock Ledger บันทึกประวัติเข้า-ออก และคืนสต็อกอัตโนมัติเมื่อยกเลิกออเดอร์
-4. **Packaging & Monetization Architecture (โมเดล Hybrid)**:
-   - **ฝั่งตัวโปรแกรม (ขายขาด On-Premise / รายปี):** แพ็กเป็น **Docker Compose 1-Click** และ **Windows Desktop Launcher** พร้อมระบบ **License Key (Signed Ed25519)** ผูกสิทธิ์โมดูลตามแพ็กเกจ
-   - **ฝั่งบริการเสริม (Pay-as-you-go Top-up):** รองรับระบบ **Credit Wallet** สำหรับร้านที่ต้องการเติมเครดิต AI แปลงภาพและตรวจสลิปโดยไม่ต้องสมัคร API Key เอง
+1. **Slip Verification & Anti-Replay Protection** (`server/slipVerifyService.ts`, `slip_verifications`):
+   - รองรับ `SLIP_VERIFY_PROVIDER=none | slipok | easyslip | mock` ตรวจสอบยอดเงินกับยอดออเดอร์, ตรวจจับภาพสลิปซ้ำด้วย SHA-256 (`slip_hash`) ตั้งแต่ตอน Checkout และกันเลขที่อ้างอิงซ้ำ (`trans_ref`) ด้วย HTTP `409 SLIP_REPLAY_DETECTED`
+2. **Customer Queue Display, Live Tracking & Notifications** (`server/notifyService.ts`, `/display`, `/track/:token`, `/api/events/queue`):
+   - จอแสดงคิวหน้าร้าน (`/display`) อัปเดตเรียลไทม์ผ่าน Public SSE (`/api/events/queue`) แบบไม่เปิดเผยข้อมูลส่วนตัวลูกค้า (เบอร์/ที่อยู่/ต้นทุน)
+   - ลิงก์ติดตามสถานะงานรายคิว (`/track/:publicToken`) พร้อมตัวแจ้งเตือน LINE Messaging API / Webhook เมื่อสถานะเปลี่ยนเป็น `done`
+3. **Financial Reports & Auto Stock Refund** (`server/reportService.ts`, `server/ordersService.ts`, `src/components/ReportsPage.tsx`):
+   - หน้า `รายงาน & บัญชี` แสดงยอดขายสุทธิ ต้นทุน กำไรสุทธิ Margin % แยกตามวัน/สินค้า/ช่องทางชำระเงิน พร้อม Export CSV (UTF-8 BOM) และตาราง `Stock Ledger`
+   - คืนสต็อกสินค้า/NFC/Add-ons อัตโนมัติลง `stock_items` และ `stock_ledger` (`order_cancelled_refund`) เมื่อยกเลิกออเดอร์ (`status: 'cancelled'`)
+4. **Ed25519 Signed License Keys & Credit Wallet** (`server/licenseService.ts`, `server/creditWalletService.ts`, `credit_ledger`):
+   - รองรับ License Key แบบลงนาม Ed25519 (`WL1.<payload>.<sig>`) ตรวจวันหมดอายุ/ลายเซ็น และปรับระดับแพ็กเกจ (`starter`/`pro`/`enterprise`) อัตโนมัติ
+   - ระบบ **Credit Wallet** (`CREDIT_WALLET_ENFORCED=true`) บันทึกประวัติเติม/ใช้ใน `credit_ledger` หักเครดิตงาน AI (`402 INSUFFICIENT_CREDITS`) และตรวจสลิป พร้อมคืนเครดิตอัตโนมัติหากงานล้มเหลว
 
 ---
 

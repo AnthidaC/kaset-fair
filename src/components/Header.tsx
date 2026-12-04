@@ -1,8 +1,8 @@
-import { ClipboardList, Crosshair, ExternalLink, Eye, Flame, LayoutGrid, LogOut, MonitorPlay, PenTool, Settings2, SlidersHorizontal, Sparkles, Stamp, Store, User } from 'lucide-react';
+import { BarChart3, ClipboardList, Crosshair, ExternalLink, Eye, Flame, LayoutGrid, LogOut, MonitorPlay, PenTool, Settings2, SlidersHorizontal, Sparkles, Stamp, Store, Tv, User } from 'lucide-react';
 import type { AuthUserInfo, FeatureFlags, PublicSettings, UserRole, ViewMode } from '../types';
 import { withUrlBase } from '../utils/urlBase';
 
-export type AppPage = 'studio' | 'orders' | 'banners' | 'store-settings' | 'back-logo' | 'jig';
+export type AppPage = 'studio' | 'orders' | 'banners' | 'store-settings' | 'back-logo' | 'jig' | 'reports';
 
 const ROLE_SHORT: Record<UserRole, string> = {
   owner: 'เจ้าของร้าน',
@@ -13,8 +13,8 @@ const ROLE_SHORT: Record<UserRole, string> = {
 export function getAllowedPagesForRole(role?: UserRole, featureFlags?: FeatureFlags): AppPage[] {
   let pages: AppPage[];
   if (role === 'operator') pages = ['orders', 'back-logo', 'jig'];
-  else if (role === 'staff') pages = ['studio', 'orders', 'banners', 'back-logo', 'jig'];
-  else pages = ['studio', 'orders', 'banners', 'store-settings', 'back-logo', 'jig'];
+  else if (role === 'staff') pages = ['studio', 'orders', 'banners', 'back-logo', 'jig', 'reports'];
+  else pages = ['studio', 'orders', 'banners', 'store-settings', 'back-logo', 'jig', 'reports'];
 
   if (featureFlags) {
     pages = pages.filter((p) => {
@@ -200,6 +200,20 @@ export function Header({
               ยิงเลเซอร์ (Jig)
             </button>
           )}
+          {canUsePage('reports') && (
+            <button
+              type="button"
+              onClick={() => onChangePage('reports')}
+              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                activePage === 'reports'
+                  ? 'bg-amber-700 text-white shadow-xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              รายงาน & บัญชี
+            </button>
+          )}
         </div>
       </div>
 
@@ -245,6 +259,16 @@ export function Header({
           <Store className="h-3.5 w-3.5" />
           หน้าลูกค้า (/shop)
           <ExternalLink className="h-3 w-3 opacity-70" />
+        </a>
+        <a
+          href={withUrlBase('/display')}
+          target="_blank"
+          rel="noreferrer"
+          className="flex items-center gap-1.5 rounded-xl border border-stone-300 bg-stone-50 px-2.5 py-1.5 text-xs font-semibold text-stone-800 transition hover:bg-stone-100"
+          title="เปิดจอแสดงคิวหน้าร้าน (/display) สำหรับขึ้นจอทีวีหรือมอนิเตอร์"
+        >
+          <Tv className="h-3.5 w-3.5" />
+          จอคิว (/display)
         </a>
         {activePage === 'studio' && (
           <button

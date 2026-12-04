@@ -62,6 +62,21 @@ export function normalizePackageEdition(raw?: string | null): PackageEdition | n
   return null;
 }
 
+let featureFlagsGetter: (() => FeatureFlags) | null = null;
+let licenseOverrideGetter:
+  | (() => { edition?: Exclude<PackageEdition, 'custom'>; features?: Partial<FeatureFlags> } | null)
+  | null = null;
+
+export function registerLicenseOverrideGetter(
+  fn: () => { edition?: Exclude<PackageEdition, 'custom'>; features?: Partial<FeatureFlags> } | null,
+): void {
+  licenseOverrideGetter = fn;
+}
+
+export function registerFeatureFlagsGetter(fn: () => FeatureFlags): void {
+  featureFlagsGetter = fn;
+}
+
 export function isPackageLockedByEnv(): boolean {
   return normalizePackageEdition(process.env.APP_PACKAGE) !== null;
 }
@@ -69,6 +84,8 @@ export function isPackageLockedByEnv(): boolean {
 export function resolvePackageEdition(savedEdition?: string | null): PackageEdition {
   const envEdition = normalizePackageEdition(process.env.APP_PACKAGE);
   if (envEdition) return envEdition;
+  const lic = licenseOverrideGetter?.();
+  if (lic?.edition) return lic.edition;
   return normalizePackageEdition(savedEdition) ?? 'enterprise';
 }
 
@@ -78,6 +95,17 @@ export function resolveEffectiveFeatureFlags(
 ): FeatureFlags {
   const base: FeatureFlags =
     edition === 'custom' ? { ...PACKAGE_PRESETS.pro } : { ...PACKAGE_PRESETS[edition] };
+
+  const lic = licenseOverrideGetter?.();
+  if (lic?.features && typeof lic.features === 'object') {
+    const keys = Object.keys(base) as Array<keyof FeatureFlags>;
+    for (const key of keys) {
+      const licVal = lic.features[key];
+      if (typeof licVal === 'boolean') {
+        base[key] = licVal;
+      }
+    }
+  }
 
   if (!overrides || typeof overrides !== 'object') {
     return base;
@@ -95,12 +123,6 @@ export function resolveEffectiveFeatureFlags(
     }
   }
   return base;
-}
-
-let featureFlagsGetter: (() => FeatureFlags) | null = null;
-
-export function registerFeatureFlagsGetter(fn: () => FeatureFlags): void {
-  featureFlagsGetter = fn;
 }
 
 export function getActiveFeatureFlags(): FeatureFlags {

@@ -362,6 +362,128 @@ export interface OrderItem {
   selectedAddons?: Array<{ id: string; label: string; price: number }>;
   discountAmount?: number;
   discountLabel?: string;
+  shapeId?: string;
+  publicToken?: string;
+  stockRefundedAt?: string;
+  slipVerifiedAt?: string;
+  slipTransRef?: string;
+  slipVerifiedAmount?: number;
+  slipProvider?: string;
+}
+
+export interface FinancialReportResponse {
+  from: string | null;
+  to: string | null;
+  totals: {
+    orderCount: number;
+    cancelledCount: number;
+    totalUnits: number;
+    grossRevenue: number;
+    discountTotal: number;
+    shippingRevenue: number;
+    netRevenue: number;
+    totalCost: number;
+    netProfit: number;
+    marginPercent: number;
+  };
+  byPaymentMethod: {
+    cash: number;
+    transfer: number;
+    unpaid: number;
+  };
+  byDay: Array<{
+    date: string;
+    orderCount: number;
+    units: number;
+    revenue: number;
+    cost: number;
+    profit: number;
+  }>;
+  byProduct: Array<{
+    woodShape: string;
+    orderCount: number;
+    units: number;
+    revenue: number;
+    profit: number;
+  }>;
+}
+
+export interface StockLedgerEntry {
+  id: string;
+  itemKey: string;
+  delta: number;
+  balanceAfter: number;
+  reason: string;
+  orderId?: string;
+  actor?: string;
+  createdAt: string;
+}
+
+export interface LicenseStatusResponse {
+  active: boolean;
+  valid: boolean;
+  source: 'env' | 'db' | 'none';
+  error?: string;
+  packageEdition?: PackageEdition;
+  packageLockedByEnv?: boolean;
+  payload: {
+    licenseId: string;
+    shopName: string;
+    edition: 'starter' | 'pro' | 'enterprise';
+    issuedAt: string;
+    expiresAt: string | null;
+  } | null;
+}
+
+export interface CreditWalletResponse {
+  balance: number;
+  enforced: boolean;
+  ledger: Array<{
+    id: string;
+    delta: number;
+    balanceAfter: number;
+    reason: string;
+    refId?: string;
+    actor?: string;
+    note?: string;
+    createdAt: string;
+  }>;
+}
+
+export interface PublicQueueItem {
+  queueNo: string;
+  customerFirstName: string;
+  woodShape: string;
+  quantity: number;
+  status: OrderStatus;
+  updatedAt: string;
+}
+
+export interface PublicQueueResponse {
+  shopName: string;
+  boothInfo: string;
+  branding?: ShopBrandingConfig;
+  preparing: PublicQueueItem[];
+  ready: PublicQueueItem[];
+  updatedAt: string;
+}
+
+export interface PublicTrackOrderResponse {
+  queueNo: string;
+  customerFirstName: string;
+  woodShape: string;
+  quantity: number;
+  hasNfc: boolean;
+  status: OrderStatus;
+  paymentStatus: PaymentStatus;
+  slipVerified: boolean;
+  deliveryMethod: DeliveryMethod;
+  totalPrice: number;
+  createdAt: string;
+  updatedAt: string;
+  shopName: string;
+  boothInfo: string;
+  branding?: ShopBrandingConfig;
 }
 
 export interface LocalStorageQuotaStatus {

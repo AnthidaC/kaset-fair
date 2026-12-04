@@ -68,6 +68,8 @@ import {
   getOrderPaymentSlipFileWithDriveFallback,
   getOrderSvgFileWithDriveFallback,
   getOrderThumbFile,
+  getPublicOrderByToken,
+  getPublicQueueSnapshot,
   getStorageStatus,
   initOrdersFromDb,
   listDriveOrderFilesForJig,
@@ -101,12 +103,30 @@ import {
   publishCatalogUpdated,
   subscribeCatalogEvents,
   subscribeOrderEvents,
+  subscribePublicQueueEvents,
   subscribeUploadEvents,
 } from './sseService.js';
 import { buildPublicAppUrl, getUrlBase, resolveDataPath } from './runtimePaths.js';
-import { requireFeature } from './packageConfig.js';
+import { isPackageLockedByEnv, requireFeature } from './packageConfig.js';
 import { getAssetStorageSummary, listOrderAssets, purgeExpiredOrderAssets } from './storageAdapter.js';
 import { estimateDataUrlBytes, StorageQuotaError } from './storageQuota.js';
+import { activateLicenseKey, getLicenseStatus, initLicenseFromDb } from './licenseService.js';
+import {
+  consumeCredits,
+  CreditWalletError,
+  getCreditBalance,
+  isCreditWalletEnforced,
+  listCreditLedger,
+  refundCredits,
+  topUpCredits,
+} from './creditWalletService.js';
+import {
+  getOrderSlipVerification,
+  getSlipVerifyProvider,
+  SlipVerifyError,
+  verifyPaymentSlip,
+} from './slipVerifyService.js';
+import { financialReportToCsv, getFinancialReport, listStockLedger } from './reportService.js';
 
 function sendStorageError(res: express.Response, error: unknown, fallbackMsg: string): void {
   if (error instanceof StorageQuotaError) {
@@ -592,15 +612,37 @@ appRouter.post(
         return;
       }
 
-      const result = await runWithAiConcurrencyLimit(() =>
-        generateLineArt({
-          imageDataUrl,
-          styleId: styleId || 'cute-doodle',
-          extraHint,
-        }),
-      );
-      res.json(result);
+      const creditActor = req.authUser?.username || 'customer';
+      let chargedCredit = false;
+      if (isCreditWalletEnforced()) {
+        await consumeCredits(1, 'ai_convert', undefined, creditActor);
+        chargedCredit = true;
+      }
+
+      try {
+        const result = await runWithAiConcurrencyLimit(() =>
+          generateLineArt({
+            imageDataUrl,
+            styleId: styleId || 'cute-doodle',
+            extraHint,
+          }),
+        );
+        res.json(result);
+      } catch (aiErr) {
+        if (chargedCredit) {
+          await refundCredits(1, 'ai_convert_failed_refund', undefined, creditActor).catch(() => {});
+        }
+        throw aiErr;
+      }
     } catch (error) {
+      if (error instanceof CreditWalletError) {
+        res.status(error.status).json({
+          error: error.message,
+          code: error.code,
+          balance: error.balance,
+        });
+        return;
+      }
       if (error instanceof AiGuardError) {
         res.status(error.status).json({ error: error.message });
         return;
@@ -1140,6 +1182,246 @@ appRouter.get('/api/events/orders', requireRole('owner', 'staff', 'operator'), (
   subscribeOrderEvents(req, res);
 });
 
+appRouter.get('/api/events/queue', (req, res) => {
+  subscribePublicQueueEvents(req, res);
+});
+
+// Phase 4: Public Queue Display & Token Tracking (safe, no contact/address/cost PII)
+appRouter.get('/api/public/queue', (_req, res) => {
+  res.json(getPublicQueueSnapshot());
+});
+
+appRouter.get('/api/public/track/:token', (req, res) => {
+  const item = getPublicOrderByToken(routeParam(req.params.token));
+  if (!item) {
+    res.status(404).json({ error: 'ไม่พบข้อมูลคิวงานนี้' });
+    return;
+  }
+  res.json({ order: item });
+});
+
+// Phase 4: Slip Verification & Anti-Replay
+appRouter.get('/api/orders/:id/slip-verification', requireRole('owner', 'staff'), async (req, res) => {
+  try {
+    const verification = await getOrderSlipVerification(routeParam(req.params.id));
+    res.json({ verification, provider: getSlipVerifyProvider() });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'โหลดผลตรวจสลิปไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
+});
+
+appRouter.post('/api/orders/:id/verify-slip', requireRole('owner', 'staff'), async (req, res) => {
+  const orderId = routeParam(req.params.id);
+  const body = (req.body || {}) as {
+    slipDataUrl?: string;
+    mockMeta?: {
+      transRef?: string;
+      amount?: number;
+      senderName?: string;
+      receiverName?: string;
+      receiverAccount?: string;
+    };
+  };
+
+  let chargedCredit = false;
+  const actor = req.authUser?.username || 'staff';
+  try {
+    const ordersResp = listOrders();
+    const targetOrder = ordersResp.orders.find((o) => o.id === orderId);
+    if (!targetOrder) {
+      res.status(404).json({ error: 'ไม่พบออเดอร์นี้' });
+      return;
+    }
+
+    let slipBuffer: Buffer | null = null;
+    if (body.slipDataUrl && body.slipDataUrl.startsWith('data:image/')) {
+      const base64Part = body.slipDataUrl.split(',')[1] || '';
+      slipBuffer = Buffer.from(base64Part, 'base64');
+    } else {
+      const slipPath = await getOrderPaymentSlipFileWithDriveFallback(orderId).catch(() => null);
+      if (slipPath && fs.existsSync(slipPath)) {
+        slipBuffer = fs.readFileSync(slipPath);
+      }
+    }
+
+    if (!slipBuffer || slipBuffer.length === 0) {
+      res.status(404).json({ error: 'ไม่พบไฟล์สลิปโอนเงินของออเดอร์นี้', code: 'SLIP_NOT_FOUND' });
+      return;
+    }
+
+    if (isCreditWalletEnforced() && getSlipVerifyProvider() !== 'none') {
+      await consumeCredits(1, 'slip_verify', orderId, actor);
+      chargedCredit = true;
+    }
+
+    const verifRes = await verifyPaymentSlip({
+      orderId,
+      slipBuffer,
+      expectedAmount: targetOrder.totalPrice,
+      mockMeta: body.mockMeta,
+    });
+
+    const updated = await updateOrder(orderId, {
+      paymentStatus: 'transfer',
+      slipVerifiedAt: verifRes.record.verifiedAt,
+      slipTransRef: verifRes.record.transRef,
+      slipVerifiedAmount: verifRes.record.amount,
+      slipProvider: verifRes.record.provider,
+    });
+
+    recordAudit({
+      actorId: req.authUser!.id,
+      actorUsername: actor,
+      actorRole: req.authUser!.role,
+      action: 'order.verify_slip',
+      target: orderId,
+      ip: req.ip,
+      detail: `provider=${verifRes.record.provider}, ref=${verifRes.record.transRef}, amount=${verifRes.record.amount}`,
+    });
+
+    res.json({
+      ok: true,
+      verification: verifRes.record,
+      order: updated.order,
+      summary: updated.summary,
+    });
+  } catch (error) {
+    if (chargedCredit) {
+      await refundCredits(1, 'slip_verify_failed_refund', orderId, actor).catch(() => {});
+    }
+    if (error instanceof CreditWalletError) {
+      res.status(error.status).json({ error: error.message, code: error.code, balance: error.balance });
+      return;
+    }
+    if (error instanceof SlipVerifyError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
+    const message = error instanceof Error ? error.message : 'ตรวจสอบสลิปโอนเงินไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
+});
+
+// Phase 4: Financial Reports & Stock Ledger
+appRouter.get('/api/reports/financial', requireRole('owner', 'staff'), (req, res) => {
+  const from = typeof req.query.from === 'string' ? req.query.from : undefined;
+  const to = typeof req.query.to === 'string' ? req.query.to : undefined;
+  const { orders } = listOrders();
+  res.json(getFinancialReport(orders, { from, to }));
+});
+
+appRouter.get('/api/reports/financial/csv', requireRole('owner', 'staff'), (req, res) => {
+  const from = typeof req.query.from === 'string' ? req.query.from : undefined;
+  const to = typeof req.query.to === 'string' ? req.query.to : undefined;
+  const { orders } = listOrders();
+  const report = getFinancialReport(orders, { from, to });
+  const csv = financialReportToCsv(report);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="woodlaser-financial-report.csv"');
+  res.send(csv);
+});
+
+appRouter.get('/api/reports/stock-ledger', requireRole('owner', 'staff'), async (req, res) => {
+  try {
+    const limit = Number(req.query.limit) || 100;
+    const entries = await listStockLedger(limit);
+    res.json({ entries });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'โหลดประวัติสต็อกไม่สำเร็จ';
+    res.status(500).json({ error: message });
+  }
+});
+
+// Phase 4: Ed25519 Signed License Keys & Credit Wallet
+appRouter.get('/api/license/status', requireRole('owner', 'staff'), (_req, res) => {
+  const cfg = getConfig();
+  res.json({
+    ...getLicenseStatus(),
+    packageEdition: cfg.packageEdition,
+    packageLockedByEnv: isPackageLockedByEnv(),
+    featureFlags: cfg.featureFlags,
+  });
+});
+
+appRouter.post('/api/license/activate', requireRole('owner'), async (req, res) => {
+  try {
+    const body = (req.body || {}) as { licenseKey?: string };
+    const status = await activateLicenseKey(body.licenseKey || '');
+    await initConfigFromDb();
+    publishCatalogUpdated('license_activated');
+    recordAudit({
+      actorId: req.authUser!.id,
+      actorUsername: req.authUser!.username,
+      actorRole: req.authUser!.role,
+      action: 'license.activate',
+      target: status.payload?.licenseId,
+      ip: req.ip,
+      detail: `edition=${status.payload?.edition}`,
+    });
+    const cfg = getConfig();
+    res.json({
+      ok: true,
+      ...status,
+      packageEdition: cfg.packageEdition,
+      featureFlags: cfg.featureFlags,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'เปิดใช้งาน License Key ไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
+});
+
+appRouter.get('/api/credits', requireRole('owner', 'staff'), async (_req, res) => {
+  try {
+    const [balance, ledger] = await Promise.all([getCreditBalance(), listCreditLedger(50)]);
+    res.json({
+      balance,
+      enforced: isCreditWalletEnforced(),
+      ledger,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'โหลดข้อมูลเครดิตไม่สำเร็จ';
+    res.status(500).json({ error: message });
+  }
+});
+
+appRouter.post('/api/credits/topup', requireRole('owner'), async (req, res) => {
+  try {
+    const expectedSecret = (process.env.CREDIT_TOPUP_SECRET || '').trim();
+    if (expectedSecret) {
+      const provided = String(req.headers['x-credit-topup-secret'] || '');
+      if (provided !== expectedSecret) {
+        res.status(403).json({ error: 'รหัสยืนยันการเติมเครดิตไม่ถูกต้อง', code: 'FORBIDDEN' });
+        return;
+      }
+    }
+    const body = (req.body || {}) as { amount?: number; note?: string; refId?: string };
+    const result = await topUpCredits(
+      Number(body.amount || 0),
+      req.authUser!.username,
+      body.note,
+      body.refId,
+    );
+    recordAudit({
+      actorId: req.authUser!.id,
+      actorUsername: req.authUser!.username,
+      actorRole: req.authUser!.role,
+      action: 'credits.topup',
+      ip: req.ip,
+      detail: `amount=${body.amount}, balance=${result.balance}`,
+    });
+    res.json({ ok: true, ...result });
+  } catch (error) {
+    if (error instanceof CreditWalletError) {
+      res.status(error.status).json({ error: error.message, code: error.code, balance: error.balance });
+      return;
+    }
+    const message = error instanceof Error ? error.message : 'เติมเครดิตไม่สำเร็จ';
+    res.status(400).json({ error: message });
+  }
+});
+
 // QR Phone-to-Kiosk Ephemeral Photo Upload Sessions (Disk-backed + DB metadata + SSE)
 appRouter.post('/api/upload-sessions', uploadSessionLimiter, async (req, res) => {
   try {
@@ -1205,6 +1487,10 @@ appRouter.post('/api/public/orders', async (req, res) => {
     const result = await atomicPublicCheckout(body);
     res.json(result);
   } catch (error) {
+    if (error instanceof SlipVerifyError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
     sendStorageError(res, error, 'ส่งคำสั่งทำไม่สำเร็จ');
   }
 });
@@ -1247,6 +1533,7 @@ app.use('/', appRouter);
 async function startServer() {
   const db = await initDatabase();
   const dbHealth = await db.healthCheck();
+  await initLicenseFromDb();
   await initConfigFromDb();
   await initAuditFromDb();
   const authInit = await initAuth();

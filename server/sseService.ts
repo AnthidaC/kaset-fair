@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 const uploadSubscribers = new Map<string, Set<Response>>();
 const catalogSubscribers = new Set<Response>();
 const orderSubscribers = new Set<Response>();
+const publicQueueSubscribers = new Set<Response>();
 
 function initSseResponse(res: Response): void {
   res.status(200);
@@ -44,6 +45,13 @@ setInterval(() => {
       res.write(ping);
     } catch {
       orderSubscribers.delete(res);
+    }
+  }
+  for (const res of publicQueueSubscribers) {
+    try {
+      res.write(ping);
+    } catch {
+      publicQueueSubscribers.delete(res);
     }
   }
 }, 25_000).unref();
@@ -114,12 +122,38 @@ export function subscribeOrderEvents(req: Request, res: Response): void {
   });
 }
 
+export function subscribePublicQueueEvents(req: Request, res: Response): void {
+  initSseResponse(res);
+  publicQueueSubscribers.add(res);
+  writeSseEvent(res, 'connected', { at: Date.now() });
+  req.on('close', () => {
+    publicQueueSubscribers.delete(res);
+  });
+}
+
+export function publishPublicQueueChanged(payload: {
+  reason: string;
+  orderId?: string;
+  queueNo?: string;
+}): void {
+  if (publicQueueSubscribers.size === 0) return;
+  const msg = { ...payload, at: Date.now() };
+  for (const res of publicQueueSubscribers) {
+    writeSseEvent(res, 'queue-updated', msg);
+  }
+}
+
 export function publishOrdersChanged(payload: {
   reason: string;
   orderId?: string;
   queueNo?: string;
   customerName?: string;
 }): void {
+  publishPublicQueueChanged({
+    reason: payload.reason,
+    orderId: payload.orderId,
+    queueNo: payload.queueNo,
+  });
   if (orderSubscribers.size === 0) return;
   const msg = { ...payload, at: Date.now() };
   for (const res of orderSubscribers) {
