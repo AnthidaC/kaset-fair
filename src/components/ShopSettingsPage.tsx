@@ -30,10 +30,11 @@ import {
   Wallet,
   Wifi,
 } from 'lucide-react';
-import type { BlankCatalogItem, PublicSettings } from '../types';
+import type { AuthUserInfo, BlankCatalogItem, PublicSettings } from '../types';
 import { fileToDataUrl, resizeImageForUpload } from '../utils/imageProcessing';
 import { buildPromptPayPayload, formatPromptPayIdDisplay } from '../utils/promptPay';
 import { withUrlBase } from '../utils/urlBase';
+import { UserManagementPanel } from './UserManagementPanel';
 
 interface ShopSettingsPageProps {
   settings: PublicSettings | null;
@@ -41,6 +42,8 @@ interface ShopSettingsPageProps {
   onShowToast: (msg: string) => void;
   onOpenAiModal: () => void;
   onOpenSheetSetup?: () => void;
+  currentUser?: AuthUserInfo | null;
+  onRefreshAuth?: () => Promise<void>;
 }
 
 const SHAPE_HINTS: Record<string, string> = {
@@ -60,6 +63,8 @@ export function ShopSettingsPage({
   onShowToast,
   onOpenAiModal,
   onOpenSheetSetup,
+  currentUser,
+  onRefreshAuth,
 }: ShopSettingsPageProps) {
   const [form, setForm] = useState<PublicSettings | null>(settings);
   const [lanUrls, setLanUrls] = useState<string[]>([]);
@@ -231,7 +236,7 @@ export function ShopSettingsPage({
     }
   };
 
-  const handleExportSettingsJson = async () => {
+  const handleExportSettingsJson = async (includeSecrets = false) => {
     let portable: Record<string, unknown> = {
       exportedAt: new Date().toISOString(),
       shopName: form.shopName,
@@ -240,8 +245,6 @@ export function ShopSettingsPage({
       lineId: form.lineId,
       lineAddUrl: form.lineAddUrl,
       publicBaseUrl: form.publicBaseUrl,
-      sheetWebhookUrl: form.sheetWebhookUrl,
-      sheetViewUrl: form.sheetViewUrl,
       driveRootFolderId: form.driveRootFolderId,
       driveRootFolderName: form.driveRootFolderName,
       keychainLabel: form.keychainLabel,
@@ -268,7 +271,8 @@ export function ShopSettingsPage({
       blankCatalog: form.blankCatalog,
     };
     try {
-      const res = await fetch(withUrlBase('/api/settings/export'));
+      const endpoint = includeSecrets ? '/api/settings/export?includeSecrets=1' : '/api/settings/export';
+      const res = await fetch(withUrlBase(endpoint), { credentials: 'same-origin' });
       if (res.ok) {
         portable = (await res.json()) as Record<string, unknown>;
       }
@@ -279,12 +283,16 @@ export function ShopSettingsPage({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'woodlaser-settings-backup.json';
+    a.download = includeSecrets ? 'woodlaser-settings-full-secrets.json' : 'woodlaser-settings-backup.json';
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    onShowToast('ส่งออกไฟล์สำรองตั้งค่าร้าน, API & Google Sheet (.json) เรียบร้อยแล้ว');
+    onShowToast(
+      includeSecrets
+        ? 'ส่งออกไฟล์สำรองรวม API Keys แล้ว (โปรดเก็บรักษาไฟล์นี้อย่างปลอดภัย)'
+        : 'ส่งออกไฟล์สำรองตั้งค่าร้าน (.json • ไม่รวม API Keys) เรียบร้อยแล้ว',
+    );
   };
 
   const handleImportSettingsJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -406,12 +414,21 @@ export function ShopSettingsPage({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handleExportSettingsJson}
+            onClick={() => handleExportSettingsJson(false)}
             className="flex items-center gap-1 rounded-xl border border-stone-200 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50"
-            title="สำรองการตั้งค่าร้าน + API & Google Sheet ทั้งหมดเป็นไฟล์ JSON เพื่อนำไปเปิดเครื่องอื่นได้ทันที"
+            title="สำรองการตั้งค่าร้านเป็นไฟล์ JSON (ไม่รวม API Keys เพื่อความปลอดภัย)"
           >
             <Download className="h-3.5 w-3.5 text-stone-600" />
             Export .json
+          </button>
+          <button
+            type="button"
+            onClick={() => handleExportSettingsJson(true)}
+            className="flex items-center gap-1 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+            title="ส่งออกไฟล์สำรองรวม API Keys & Webhook (ใช้ย้ายเครื่อง)"
+          >
+            <Download className="h-3.5 w-3.5 text-amber-700" />
+            Export + Keys
           </button>
           <button
             type="button"
@@ -1362,7 +1379,7 @@ export function ShopSettingsPage({
         </section>
 
         {/* Bottom Save Confirmation Bar */}
-        <div className="flex items-center justify-end gap-3 pb-6">
+        <div className="flex items-center justify-end gap-3 pb-2">
           {!dirty && (
             <span className="flex items-center gap-1 text-xs font-medium text-emerald-700">
               <Check className="h-4 w-4" />
@@ -1379,6 +1396,17 @@ export function ShopSettingsPage({
             บันทึกการตั้งค่าร้าน & สต็อกทั้งหมด
           </button>
         </div>
+
+        {/* SECTION 5: USER MANAGEMENT & AUDIT LOGS (Owner only) */}
+        {currentUser && currentUser.role === 'owner' && onRefreshAuth && (
+          <div className="pb-6">
+            <UserManagementPanel
+              currentUser={currentUser}
+              onShowToast={onShowToast}
+              onRefreshAuth={onRefreshAuth}
+            />
+          </div>
+        )}
       </div>
     </div>
   );

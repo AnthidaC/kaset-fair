@@ -413,3 +413,36 @@ export interface PendingBackLogoJigBatch {
   label: string;
   nonce: number;
 }
+
+export type UserRole = 'owner' | 'staff' | 'operator';
+
+export interface AuthUserInfo {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  hasPin: boolean;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt?: string;
+}
+
+export interface AuthStatusResponse {
+  initialized: boolean;
+  authenticated: boolean;
+  user: AuthUserInfo | null;
+  hasPinUsers: boolean;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  at: string;
+  actorId: string | null;
+  actorUsername: string;
+  actorRole: string;
+  action: string;
+  target?: string;
+  ip?: string;
+  detail?: string;
+}

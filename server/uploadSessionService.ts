@@ -15,6 +15,8 @@ interface UploadSession {
 }
 
 const SESSION_TTL_MS = 15 * 60 * 1000;
+const MAX_ACTIVE_SESSIONS = 100;
+const MAX_UPLOAD_DATAURL_CHARS = 14_000_000;
 const sessions = new Map<string, UploadSession>();
 
 function purgeExpired() {
@@ -26,12 +28,20 @@ function purgeExpired() {
   }
 }
 
+setInterval(purgeExpired, 60_000).unref();
+
 export function createUploadSession(purpose: UploadPurpose = 'design'): {
   sessionId: string;
   expiresAt: number;
   purpose: UploadPurpose;
 } {
   purgeExpired();
+  if (sessions.size >= MAX_ACTIVE_SESSIONS) {
+    const oldestKey = sessions.keys().next().value;
+    if (oldestKey) {
+      sessions.delete(oldestKey);
+    }
+  }
   const normalizedPurpose: UploadPurpose = purpose === 'slip' ? 'slip' : 'design';
   const sessionId = crypto.randomBytes(6).toString('hex');
   const now = Date.now();
@@ -83,6 +93,9 @@ export function submitUploadToSession(
   }
   if (!payload.imageDataUrl || !payload.imageDataUrl.startsWith('data:image/')) {
     throw new Error('ไฟล์รูปภาพไม่ถูกต้อง');
+  }
+  if (payload.imageDataUrl.length > MAX_UPLOAD_DATAURL_CHARS) {
+    throw new Error('ไฟล์รูปภาพมีขนาดใหญ่เกินไป (สูงสุดไม่เกิน 10 MB)');
   }
 
   const uploadId = crypto.randomBytes(4).toString('hex');

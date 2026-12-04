@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AuthGate, emitAuthExpired } from './components/AuthGate';
 import { BackLogoPage } from './components/BackLogoPage';
 import { BannerStudio } from './components/BannerStudio';
 import { CustomerPortal } from './components/CustomerPortal';
 import { CustomerPreviewModal } from './components/CustomerPreviewModal';
-import { Header, type AppPage } from './components/Header';
+import { getAllowedPagesForRole, Header, type AppPage } from './components/Header';
 import { JigLaserPage } from './components/JigLaserPage';
 import { KeychainCanvas } from './components/KeychainCanvas';
 import { LeftPanel, type LeftTab } from './components/LeftPanel';
@@ -24,6 +25,7 @@ import {
   WOOD_PRESETS,
 } from './data/woodPresets';
 import type {
+  AuthUserInfo,
   ImageLayer,
   ImageProcessMode,
   ImageProcessOptions,
@@ -132,12 +134,45 @@ export function App() {
   if (path.startsWith('/shop') || path.startsWith('/customer')) {
     return <CustomerPortal />;
   }
-  return <AdminStudioApp />;
+  return (
+    <AuthGate>
+      {({ currentUser, onLogout, onRefreshAuth }) => (
+        <AdminStudioApp
+          currentUser={currentUser}
+          onLogout={onLogout}
+          onRefreshAuth={onRefreshAuth}
+        />
+      )}
+    </AuthGate>
+  );
 }
 
-function AdminStudioApp() {
-  const [activePage, setActivePage] = useState<AppPage>('studio');
-  const [jigMounted, setJigMounted] = useState(false);
+interface AdminStudioAppProps {
+  currentUser: AuthUserInfo;
+  onLogout: () => Promise<void>;
+  onRefreshAuth: () => Promise<void>;
+}
+
+function AdminStudioApp({ currentUser, onLogout, onRefreshAuth }: AdminStudioAppProps) {
+  const allowedPages = getAllowedPagesForRole(currentUser.role);
+  const isOwner = currentUser.role === 'owner';
+  const [activePage, setActivePageState] = useState<AppPage>(() =>
+    currentUser.role === 'operator' ? 'jig' : 'studio',
+  );
+  const [jigMounted, setJigMounted] = useState(() => currentUser.role === 'operator');
+  const setActivePage = useCallback(
+    (next: AppPage) => {
+      if (!allowedPages.includes(next)) return;
+      if (next === 'jig') setJigMounted(true);
+      setActivePageState(next);
+    },
+    [allowedPages],
+  );
+  useEffect(() => {
+    if (!allowedPages.includes(activePage)) {
+      setActivePageState(allowedPages[0] ?? 'orders');
+    }
+  }, [activePage, allowedPages]);
   const [pendingJigOrder, setPendingJigOrder] = useState<{
     order: OrderItem;
     designId?: string;
@@ -254,6 +289,10 @@ function AdminStudioApp() {
     async (notifyNew: boolean) => {
       try {
         const res = await fetch(withUrlBase('/api/orders'));
+        if (res.status === 401) {
+          emitAuthExpired();
+          return;
+        }
         if (!res.ok) return;
         const d = (await res.json()) as { orders?: OrderItem[]; summary?: OrderSummary };
         if (d.orders) {
@@ -279,14 +318,20 @@ function AdminStudioApp() {
   // Load backend config, styles, LAN info, and auto-poll orders every 5s
   useEffect(() => {
     fetch(withUrlBase('/api/styles'))
-      .then((r) => r.json())
+      .then((r) => {
+        if (r.status === 401) emitAuthExpired();
+        return r.ok ? r.json() : {};
+      })
       .then((d: { styles?: StylePresetInfo[] }) => {
         if (d.styles?.length) setStyles(d.styles);
       })
       .catch(() => {});
 
     fetch(withUrlBase('/api/settings'))
-      .then((r) => r.json())
+      .then((r) => {
+        if (r.status === 401) emitAuthExpired();
+        return r.ok ? r.json() : {};
+      })
       .then((d: { settings?: PublicSettings }) => {
         if (d.settings) setSettings(d.settings);
       })
@@ -1287,16 +1332,17 @@ function AdminStudioApp() {
     <div className="flex h-screen flex-col overflow-hidden bg-stone-100">
       <Header
         activePage={activePage}
-        onChangePage={(p) => {
-          if (p === 'jig') setJigMounted(true);
-          setActivePage(p);
-        }}
+        onChangePage={setActivePage}
         pendingOrdersCount={orderSummary.activeQueueCount}
         viewMode={viewMode}
         onChangeViewMode={setViewMode}
         onOpenCustomerPreview={() => setShowCustomerPreview(true)}
-        onOpenSettings={() => setShowSettings(true)}
+        onOpenSettings={() => {
+          if (isOwner) setShowSettings(true);
+        }}
         settings={settings}
+        currentUser={currentUser}
+        onLogout={onLogout}
       />
 
       {jigMounted && (
@@ -1324,7 +1370,7 @@ function AdminStudioApp() {
             setActivePage('jig');
           }}
         />
-      ) : activePage === 'store-settings' ? (
+      ) : activePage === 'store-settings' && isOwner ? (
         <ShopSettingsPage
           settings={settings}
           onSettingsSaved={(nextSettings) => setSettings(nextSettings)}
@@ -1334,6 +1380,8 @@ function AdminStudioApp() {
             setActivePage('orders');
             setOpenSheetModalNonce((n) => n + 1);
           }}
+          currentUser={currentUser}
+          onRefreshAuth={onRefreshAuth}
         />
       ) : activePage === 'banners' ? (
         <BannerStudio onShowToast={showToast} settings={settings} />
@@ -1344,6 +1392,7 @@ function AdminStudioApp() {
           settings={settings}
           draft={orderDraft}
           openSheetModalNonce={openSheetModalNonce}
+          userRole={currentUser.role}
           onClearDraft={() => setOrderDraft(null)}
           onOrdersChanged={(nextOrders, nextSummary) => {
             knownOrderIdsRef.current = new Set(nextOrders.map((o) => o.id));
@@ -1468,17 +1517,19 @@ function AdminStudioApp() {
         imageCache={imageCacheRef.current}
       />
 
-      <SettingsModal
-        open={showSettings}
-        onClose={() => setShowSettings(false)}
-        settings={settings}
-        styles={styles}
-        lanUrls={lanUrls}
-        onSaved={(nextSettings, nextStyles) => {
-          setSettings(nextSettings);
-          setStyles(nextStyles);
-        }}
-      />
+      {isOwner && (
+        <SettingsModal
+          open={showSettings}
+          onClose={() => setShowSettings(false)}
+          settings={settings}
+          styles={styles}
+          lanUrls={lanUrls}
+          onSaved={(nextSettings, nextStyles) => {
+            setSettings(nextSettings);
+            setStyles(nextStyles);
+          }}
+        />
+      )}
 
       {/* Toast Notification */}
       {toast && (

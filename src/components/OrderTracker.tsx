@@ -49,6 +49,7 @@ import type {
   PaymentStatus,
   PublicSettings,
   StorageStatusResponse,
+  UserRole,
 } from '../types';
 import { fileToDataUrl, resizeImageForUpload } from '../utils/imageProcessing';
 import {
@@ -76,6 +77,7 @@ interface OrderTrackerProps {
   onSendOrderToJig: (order: OrderItem, options?: { designId?: string; loadAllDesigns?: boolean }) => void;
   onShowToast: (msg: string) => void;
   openSheetModalNonce?: number;
+  userRole?: UserRole;
 }
 
 const STATUS_META: Record<OrderStatus, { label: string; badge: string; next?: OrderStatus; nextLabel?: string }> = {
@@ -168,7 +170,10 @@ export function OrderTracker({
   onSendOrderToJig,
   onShowToast,
   openSheetModalNonce,
+  userRole = 'owner',
 }: OrderTrackerProps) {
+  const isOwner = userRole === 'owner';
+  const canEditDetails = userRole === 'owner' || userRole === 'staff';
   const defaultPrice = settings?.defaultUnitPrice ?? 100;
   const defaultCost = settings?.defaultUnitCost ?? 19;
 
@@ -831,6 +836,7 @@ export function OrderTracker({
   }
 
   async function fetchStorageStatus() {
+    if (!canEditDetails) return;
     try {
       const res = await fetch(withUrlBase('/api/storage/status'));
       if (!res.ok) return;
@@ -1600,29 +1606,33 @@ export function OrderTracker({
                 รีเฟรชคิว
               </button>
 
-              <button
-                type="button"
-                onClick={onOpenStoreSettings}
-                className="flex items-center gap-1.5 rounded-lg border border-sky-300 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-900 transition hover:bg-sky-100"
-              >
-                <Tag className="h-3.5 w-3.5" />
-                ตั้งค่าราคา & สต็อก
-              </button>
+              {isOwner && (
+                <button
+                  type="button"
+                  onClick={onOpenStoreSettings}
+                  className="flex items-center gap-1.5 rounded-lg border border-sky-300 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-900 transition hover:bg-sky-100"
+                >
+                  <Tag className="h-3.5 w-3.5" />
+                  ตั้งค่าราคา & สต็อก
+                </button>
+              )}
 
-              <button
-                type="button"
-                onClick={() => setShowSheetModal(true)}
-                className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
-                  sheetLinked
-                    ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                    : 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
-                }`}
-              >
-                <FileSpreadsheet className="h-3.5 w-3.5" />
-                {sheetLinked ? 'เชื่อมต่อ Google Sheets แล้ว' : 'ลิงก์ Google Sheets'}
-              </button>
+              {isOwner && (
+                <button
+                  type="button"
+                  onClick={() => setShowSheetModal(true)}
+                  className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                    sheetLinked
+                      ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                      : 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                  }`}
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  {sheetLinked ? 'เชื่อมต่อ Google Sheets แล้ว' : 'ลิงก์ Google Sheets'}
+                </button>
+              )}
 
-              {sheetLinked && (
+              {canEditDetails && sheetLinked && (
                 <button
                   type="button"
                   disabled={syncingAll || orders.length === 0}
@@ -1647,14 +1657,16 @@ export function OrderTracker({
                 </a>
               )}
 
-              <a
-                href={withUrlBase('/api/orders/export-csv')}
-                download="woodlaser-orders.csv"
-                className="flex items-center gap-1 rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-stone-800"
-              >
-                <Download className="h-3.5 w-3.5" />
-                ส่งออก CSV
-              </a>
+              {canEditDetails && (
+                <a
+                  href={withUrlBase('/api/orders/export-csv')}
+                  download="woodlaser-orders.csv"
+                  className="flex items-center gap-1 rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-stone-800"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  ส่งออก CSV
+                </a>
+              )}
             </div>
           </div>
 
@@ -1702,21 +1714,23 @@ export function OrderTracker({
                 )}
               </div>
 
-              <button
-                type="button"
-                disabled={storageStatus.cleanableOrderCount === 0}
-                onClick={() => setShowCleanupModal(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-50"
-                title="ลบเฉพาะไฟล์รูป/SVG ของออเดอร์ที่เสร็จแล้วหรือยกเลิกบนเซิร์ฟเวอร์ ไม่ลบข้อมูลใน Google Sheets"
-              >
-                <Trash2 className="h-3.5 w-3.5 text-stone-600" />
-                ล้างไฟล์รูปคิวที่เสร็จแล้ว
-                {storageStatus.cleanableOrderCount > 0 && (
-                  <span className="rounded bg-stone-200 px-1.5 py-0.2 font-mono text-[10px] font-bold text-stone-800">
-                    {storageStatus.cleanableOrderCount} คิว • ~{formatStorageBytes(storageStatus.cleanableBytes)}
-                  </span>
-                )}
-              </button>
+              {isOwner && (
+                <button
+                  type="button"
+                  disabled={storageStatus.cleanableOrderCount === 0}
+                  onClick={() => setShowCleanupModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  title="ลบเฉพาะไฟล์รูป/SVG ของออเดอร์ที่เสร็จแล้วหรือยกเลิกบนเซิร์ฟเวอร์ ไม่ลบข้อมูลใน Google Sheets"
+                >
+                  <Trash2 className="h-3.5 w-3.5 text-stone-600" />
+                  ล้างไฟล์รูปคิวที่เสร็จแล้ว
+                  {storageStatus.cleanableOrderCount > 0 && (
+                    <span className="rounded bg-stone-200 px-1.5 py-0.2 font-mono text-[10px] font-bold text-stone-800">
+                      {storageStatus.cleanableOrderCount} คิว • ~{formatStorageBytes(storageStatus.cleanableBytes)}
+                    </span>
+                  )}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -2199,28 +2213,32 @@ export function OrderTracker({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() => startEditingOrder(order)}
-                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
-                        editingOrderId === order.id
-                          ? 'border-amber-500 bg-amber-100 text-amber-950'
-                          : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
-                      }`}
-                      title="แก้ไขข้อมูลออเดอร์ (ชื่อ ทรงไม้ ข้อความ จำนวน ราคา)"
-                    >
-                      <Pencil className="h-3 w-3" />
-                      แก้ข้อมูล
-                    </button>
+                    {canEditDetails && (
+                      <button
+                        type="button"
+                        onClick={() => startEditingOrder(order)}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
+                          editingOrderId === order.id
+                            ? 'border-amber-500 bg-amber-100 text-amber-950'
+                            : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
+                        }`}
+                        title="แก้ไขข้อมูลออเดอร์ (ชื่อ ทรงไม้ ข้อความ จำนวน ราคา)"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        แก้ข้อมูล
+                      </button>
+                    )}
 
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteOrder(order.id, order.queueNo)}
-                      className="rounded-lg p-1.5 text-stone-400 hover:bg-rose-50 hover:text-rose-600"
-                      title="ลบออเดอร์"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                    {isOwner && (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteOrder(order.id, order.queueNo)}
+                        className="rounded-lg p-1.5 text-stone-400 hover:bg-rose-50 hover:text-rose-600"
+                        title="ลบออเดอร์"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    )}
                   </div>
                   </div>
 

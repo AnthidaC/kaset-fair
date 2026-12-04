@@ -232,6 +232,34 @@ function defaultProcessOptions(mode: ImageProcessMode = 'threshold'): ImageProce
 }
 
 export function CustomerPortal() {
+  const [kioskLocked] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('kiosk') === '1') {
+        window.sessionStorage.setItem('woodlaser_kiosk_mode', '1');
+        return true;
+      }
+      if (params.get('kiosk') === '0') {
+        window.sessionStorage.removeItem('woodlaser_kiosk_mode');
+        return false;
+      }
+      return window.sessionStorage.getItem('woodlaser_kiosk_mode') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    if (!kioskLocked || typeof window === 'undefined') return;
+    window.history.pushState(null, '', window.location.href);
+    const onPopState = () => {
+      window.history.pushState(null, '', window.location.href);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [kioskLocked]);
+
   const [initialLangInfo] = useState(() => detectInitialLang(false));
   const [lang, setLang] = useState<CustomerLang>(initialLangInfo.lang);
   const [autoCycle, setAutoCycle] = useState<boolean>(() => !initialLangInfo.explicit);
