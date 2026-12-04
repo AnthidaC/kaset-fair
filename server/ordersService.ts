@@ -32,7 +32,19 @@ import {
   type DiskSpaceInfo,
 } from './safeStorage.js';
 import { publishCatalogUpdated, publishOrdersChanged } from './sseService.js';
-import { storeOrderAssetBuffer, type OrderAssetKind } from './storageAdapter.js';
+import {
+  purgeExpiredOrderAssets,
+  resolveStorageDriver,
+  storeOrderAssetBuffer,
+  type OrderAssetKind,
+} from './storageAdapter.js';
+import {
+  assertWithinLocalQuota,
+  estimateDataUrlBytes,
+  getLocalQuotaStatus,
+  StorageQuotaError,
+  type LocalStorageQuotaStatus,
+} from './storageQuota.js';
 
 export type OrderStatus = 'pending' | 'lasering' | 'nfc' | 'done' | 'cancelled';
 export type PaymentStatus = 'unpaid' | 'transfer' | 'cash';
@@ -166,7 +178,7 @@ export interface CreateOrderInput {
 
 export interface AutoPruneEvent {
   at: string;
-  reason: 'low-disk' | 'critical-disk' | 'enospc';
+  reason: 'low-disk' | 'critical-disk' | 'enospc' | 'quota-limit';
   cleanedOrders: number;
   freedBytes: number;
   tier: 'synced-only' | 'all-completed';
@@ -190,6 +202,7 @@ export interface StorageStatusResponse {
   warningLevel: 'ok' | 'warn' | 'critical';
   autoPruneEnabled: boolean;
   lastAutoPrune: AutoPruneEvent | null;
+  localQuota: LocalStorageQuotaStatus;
 }
 
 export interface CleanupOrderFilesOptions {
@@ -238,10 +251,52 @@ export function isEnospcError(err: unknown): boolean {
 }
 
 export function formatStorageAwareError(err: unknown, fallback: string): string {
+  if (err instanceof StorageQuotaError) {
+    return err.message;
+  }
   if (isEnospcError(err)) {
     return 'พื้นที่จัดเก็บข้อมูลบนเซิร์ฟเวอร์เต็มชั่วคราว กรุณาแจ้งเจ้าหน้าที่ที่บูธเพื่อเคลียร์พื้นที่';
   }
   return err instanceof Error && err.message ? err.message : fallback;
+}
+
+export function estimateOrderIncomingBytes(input: {
+  paymentSlipDataUrl?: string;
+  thumbnailDataUrl?: string;
+  mockupDataUrl?: string;
+  designSnapshot?: unknown;
+  laserSvgParams?: { pngBase64?: string };
+  rawImages?: Array<{ dataUrl?: string }>;
+}): number {
+  let bytes = 0;
+  bytes += estimateDataUrlBytes(input.paymentSlipDataUrl);
+  bytes += estimateDataUrlBytes(input.thumbnailDataUrl);
+  bytes += estimateDataUrlBytes(input.mockupDataUrl);
+  bytes += estimateDataUrlBytes(input.laserSvgParams?.pngBase64);
+  if (Array.isArray(input.rawImages)) {
+    for (const raw of input.rawImages) {
+      bytes += estimateDataUrlBytes(raw?.dataUrl);
+    }
+  }
+  if (input.designSnapshot) {
+    try {
+      bytes += Buffer.byteLength(JSON.stringify(input.designSnapshot), 'utf8');
+    } catch {
+      // ignore
+    }
+  }
+  return bytes;
+}
+
+export async function ensureLocalStorageQuotaForIncomingBytes(incomingBytes: number): Promise<void> {
+  const driver = resolveStorageDriver(getConfig().saveFilesToDrive);
+  await assertWithinLocalQuota(incomingBytes, {
+    storageDriver: driver,
+    onAutoPrune: async (needed) => {
+      await purgeExpiredOrderAssets().catch(() => {});
+      await runAutoPruneIfNeeded('quota-limit', false, needed);
+    },
+  });
 }
 
 function isValidOrdersArray(val: unknown): val is OrderItem[] {
@@ -1700,6 +1755,9 @@ async function writeOrderDiskAssetsAsync(params: {
 export async function createOrder(
   input: CreateOrderInput & { explicitQueueNo?: string },
 ): Promise<{ order: OrderItem; summary: OrderSummary }> {
+  const incomingBytes = estimateOrderIncomingBytes(input);
+  await ensureLocalStorageQuotaForIncomingBytes(incomingBytes);
+
   const svgPromise = input.laserSvgParams ? tracePngToLightBurnSvg(input.laserSvgParams) : Promise.resolve(null);
   const tracedSvg = await svgPromise;
 
@@ -1822,12 +1880,14 @@ export async function createOrder(
     try {
       return await executeCreate();
     } catch (err) {
+      if (err instanceof StorageQuotaError) throw err;
       if (isEnospcError(err)) {
-        const pruned = runAutoPruneUnlocked('enospc', true);
+        const pruned = await runAutoPruneUnlocked('enospc', true);
         if (pruned && pruned.cleanedOrders > 0) {
           try {
             return await executeCreate();
           } catch (retryErr) {
+            if (retryErr instanceof StorageQuotaError) throw retryErr;
             throw new Error(formatStorageAwareError(retryErr, 'บันทึกออเดอร์ไม่สำเร็จ'));
           }
         }
@@ -1946,6 +2006,12 @@ export async function atomicPublicCheckout(body: PublicCheckoutInput) {
   if (preDisk && (preDisk.availableBytes < softFreeBytes || preDisk.usedPercent >= 90)) {
     await runAutoPruneIfNeeded('low-disk');
   }
+
+  let totalIncomingBytes = estimateDataUrlBytes(body.paymentSlipDataUrl);
+  for (const item of rawItems) {
+    totalIncomingBytes += estimateOrderIncomingBytes(item);
+  }
+  await ensureLocalStorageQuotaForIncomingBytes(totalIncomingBytes);
 
   const db = getDb();
   const committed = await db.transaction(async (tx) => {
@@ -2494,6 +2560,8 @@ export async function saveOrderDesign(
     throw new Error('ไม่พบข้อมูลแบบออกแบบสำหรับบันทึก');
   }
 
+  await ensureLocalStorageQuotaForIncomingBytes(estimateOrderIncomingBytes(input));
+
   const tracedSvg = input.laserSvgParams ? await tracePngToLightBurnSvg(input.laserSvgParams) : null;
 
   const dataRoot = getDataRootPath();
@@ -2663,12 +2731,14 @@ export async function saveOrderDesign(
     try {
       return await executeSaveDesign();
     } catch (err) {
+      if (err instanceof StorageQuotaError) throw err;
       if (isEnospcError(err)) {
-        const pruned = runAutoPruneUnlocked('enospc', true);
+        const pruned = await runAutoPruneUnlocked('enospc', true);
         if (pruned && pruned.cleanedOrders > 0) {
           try {
             return await executeSaveDesign();
           } catch (retryErr) {
+            if (retryErr instanceof StorageQuotaError) throw retryErr;
             throw new Error(formatStorageAwareError(retryErr, 'บันทึกแบบลงออเดอร์ไม่สำเร็จ'));
           }
         }
@@ -3743,10 +3813,11 @@ function pruneSingleOrderFilesInPlace(order: OrderItem, now: string): { updated:
   return { updated, freedBytes: targets.totalBytes };
 }
 
-function runAutoPruneUnlocked(
-  reason: 'low-disk' | 'critical-disk' | 'enospc',
+async function runAutoPruneUnlocked(
+  reason: 'low-disk' | 'critical-disk' | 'enospc' | 'quota-limit',
   forceCritical = false,
-): AutoPruneEvent | null {
+  incomingNeededBytes = 0,
+): Promise<AutoPruneEvent | null> {
   const disk = getDiskSpaceInfo(getDataRootPath());
   const { softFreeBytes, targetFreeBytes, criticalFreeBytes } = getAutoPruneThresholds();
   const isCritical =
@@ -3754,7 +3825,21 @@ function runAutoPruneUnlocked(
   const isLow =
     isCritical || (disk !== null && (disk.availableBytes < softFreeBytes || disk.usedPercent >= 90));
 
-  if (!isLow) return null;
+  const localQuota = getLocalQuotaStatus();
+  const quotaSoftBytes =
+    localQuota.enabled && localQuota.quotaBytes !== null ? Math.floor(localQuota.quotaBytes * 0.85) : null;
+  const quotaTargetBytes =
+    localQuota.enabled && localQuota.quotaBytes !== null
+      ? Math.max(0, Math.min(Math.floor(localQuota.quotaBytes * 0.7), localQuota.quotaBytes - incomingNeededBytes))
+      : null;
+  const quotaOverSoft =
+    localQuota.enabled &&
+    localQuota.policy === 'auto-prune' &&
+    localQuota.quotaBytes !== null &&
+    (reason === 'quota-limit' ||
+      localQuota.usedBytes + incomingNeededBytes >= (quotaSoftBytes ?? localQuota.quotaBytes));
+
+  if (!isLow && !quotaOverSoft) return null;
 
   const currentOrders = readOrdersFile();
   const now = new Date().toISOString();
@@ -3766,13 +3851,21 @@ function runAutoPruneUnlocked(
 
   const updatedById = new Map<string, OrderItem>();
   let availablePlusFreed = disk ? disk.availableBytes : 0;
+  let currentQuotaUsed = localQuota.usedBytes;
   let totalCleaned = 0;
   let totalFreed = 0;
   let tier2Count = 0;
 
+  const stillNeedsPruning = () => {
+    const needsDisk = isLow && (forceCritical || availablePlusFreed < targetFreeBytes);
+    const needsQuota =
+      quotaOverSoft && quotaTargetBytes !== null && currentQuotaUsed > quotaTargetBytes;
+    return needsDisk || needsQuota;
+  };
+
   // Tier 1: oldest completed orders already safely synced to Google Sheets & Drive
   for (const order of candidates) {
-    if (!forceCritical && availablePlusFreed >= targetFreeBytes) break;
+    if (!stillNeedsPruning()) break;
     if (!(order.sheetSynced && Boolean(order.driveFolderUrl))) continue;
     const { updated, freedBytes } = pruneSingleOrderFilesInPlace(order, now);
     if (freedBytes > 0) {
@@ -3780,13 +3873,14 @@ function runAutoPruneUnlocked(
       totalCleaned += 1;
       totalFreed += freedBytes;
       availablePlusFreed += freedBytes;
+      currentQuotaUsed = Math.max(0, currentQuotaUsed - freedBytes);
     }
   }
 
-  // Tier 2: only in critical low-disk or ENOSPC, clean remaining completed/cancelled orders
-  if (isCritical && (forceCritical || availablePlusFreed < targetFreeBytes)) {
+  // Tier 2: in critical low-disk, ENOSPC, or quota-limit, clean remaining completed/cancelled orders
+  if ((isCritical || quotaOverSoft) && stillNeedsPruning()) {
     for (const order of candidates) {
-      if (!forceCritical && availablePlusFreed >= targetFreeBytes) break;
+      if (!stillNeedsPruning()) break;
       if (updatedById.has(order.id)) continue;
       const { updated, freedBytes } = pruneSingleOrderFilesInPlace(order, now);
       if (freedBytes > 0) {
@@ -3795,6 +3889,7 @@ function runAutoPruneUnlocked(
         tier2Count += 1;
         totalFreed += freedBytes;
         availablePlusFreed += freedBytes;
+        currentQuotaUsed = Math.max(0, currentQuotaUsed - freedBytes);
       }
     }
   }
@@ -3803,10 +3898,19 @@ function runAutoPruneUnlocked(
 
   const nextOrders = currentOrders.map((o) => updatedById.get(o.id) ?? o);
   writeOrdersFile(nextOrders);
+  if (isDbReady()) {
+    const db = getDb();
+    for (const touched of updatedById.values()) {
+      await db
+        .execute(`DELETE FROM order_assets WHERE order_id = ? AND storage_driver != 's3'`, [touched.id])
+        .catch(() => {});
+      await persistOrderToDb(touched).catch(() => {});
+    }
+  }
 
   const event: AutoPruneEvent = {
     at: now,
-    reason: isCritical && reason === 'low-disk' ? 'critical-disk' : reason,
+    reason: reason === 'quota-limit' ? 'quota-limit' : isCritical && reason === 'low-disk' ? 'critical-disk' : reason,
     cleanedOrders: totalCleaned,
     freedBytes: totalFreed,
     tier: tier2Count > 0 ? 'all-completed' : 'synced-only',
@@ -3819,12 +3923,13 @@ function runAutoPruneUnlocked(
 }
 
 export async function runAutoPruneIfNeeded(
-  reason: 'low-disk' | 'critical-disk' | 'enospc' = 'low-disk',
+  reason: 'low-disk' | 'critical-disk' | 'enospc' | 'quota-limit' = 'low-disk',
   forceCritical = false,
+  incomingNeededBytes = 0,
 ): Promise<AutoPruneEvent | null> {
   if (autoPruneInFlight) return autoPruneInFlight;
   autoPruneInFlight = ordersWriteQueue
-    .runExclusive(() => runAutoPruneUnlocked(reason, forceCritical))
+    .runExclusive(() => runAutoPruneUnlocked(reason, forceCritical, incomingNeededBytes))
     .finally(() => {
       autoPruneInFlight = null;
     });
@@ -3835,12 +3940,16 @@ export function startStorageWatchdog(): void {
   if (watchdogStarted) return;
   watchdogStarted = true;
   const bootTimer = setTimeout(() => {
-    void runAutoPruneIfNeeded('low-disk');
+    void purgeExpiredOrderAssets()
+      .catch(() => {})
+      .then(() => runAutoPruneIfNeeded('low-disk'));
   }, 2_000);
   if (typeof bootTimer.unref === 'function') bootTimer.unref();
 
   const interval = setInterval(() => {
-    void runAutoPruneIfNeeded('low-disk');
+    void purgeExpiredOrderAssets()
+      .catch(() => {})
+      .then(() => runAutoPruneIfNeeded('low-disk'));
   }, 10 * 60 * 1000);
   if (typeof interval.unref === 'function') interval.unref();
 }
@@ -3849,6 +3958,7 @@ export function getStorageStatus(): StorageStatusResponse {
   const orders = readOrdersFile();
   const dataRoot = getDataRootPath();
   const disk = getDiskSpaceInfo(dataRoot);
+  const localQuota = getLocalQuotaStatus();
   let ordersJsonBytes = 0;
   try {
     if (fs.existsSync(ORDERS_PATH)) {
@@ -3884,6 +3994,11 @@ export function getStorageStatus(): StorageStatusResponse {
       warningLevel = 'warn';
     }
   }
+  if (localQuota.warningLevel === 'critical') {
+    warningLevel = 'critical';
+  } else if (localQuota.warningLevel === 'warn' && warningLevel === 'ok') {
+    warningLevel = 'warn';
+  }
 
   return {
     dataDir: dataRoot,
@@ -3901,8 +4016,9 @@ export function getStorageStatus(): StorageStatusResponse {
       isRunning: syncWorkerRunning,
     },
     warningLevel,
-    autoPruneEnabled: true,
+    autoPruneEnabled: localQuota.policy !== 'reject',
     lastAutoPrune: lastAutoPruneEvent,
+    localQuota,
   };
 }
 

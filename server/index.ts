@@ -59,6 +59,7 @@ import {
   createOrdersBatch,
   deleteOrder,
   deleteOrderDesign,
+  ensureLocalStorageQuotaForIncomingBytes,
   fetchDriveFileDataUrl,
   formatStorageAwareError,
   getOrderDesignJsonWithDriveFallback,
@@ -104,7 +105,22 @@ import {
 } from './sseService.js';
 import { buildPublicAppUrl, getUrlBase, resolveDataPath } from './runtimePaths.js';
 import { requireFeature } from './packageConfig.js';
-import { getAssetStorageSummary, listOrderAssets } from './storageAdapter.js';
+import { getAssetStorageSummary, listOrderAssets, purgeExpiredOrderAssets } from './storageAdapter.js';
+import { estimateDataUrlBytes, StorageQuotaError } from './storageQuota.js';
+
+function sendStorageError(res: express.Response, error: unknown, fallbackMsg: string): void {
+  if (error instanceof StorageQuotaError) {
+    res.status(error.status).json({
+      error: error.message,
+      code: error.code,
+      usedBytes: error.usedBytes,
+      quotaBytes: error.quotaBytes,
+    });
+    return;
+  }
+  const message = formatStorageAwareError(error, fallbackMsg);
+  res.status(400).json({ error: message });
+}
 
 function resolvePort(): number {
   const portArgIdx = process.argv.indexOf('--port');
@@ -645,7 +661,7 @@ appRouter.post('/api/export/back-logo-sheet-svg', requireRole('owner', 'staff', 
   }
 });
 
-appRouter.post('/api/banners/save', requireRole('owner', 'staff'), requireFeature('bannerStudio'), (req, res) => {
+appRouter.post('/api/banners/save', requireRole('owner', 'staff'), requireFeature('bannerStudio'), async (req, res) => {
   try {
     const body = req.body as { files?: Array<{ filename?: string; pngBase64?: string }> };
     const files = body?.files;
@@ -653,6 +669,12 @@ appRouter.post('/api/banners/save', requireRole('owner', 'staff'), requireFeatur
       res.status(400).json({ error: 'ไม่มีไฟล์แบนเนอร์สำหรับบันทึก' });
       return;
     }
+
+    let totalIncomingBytes = 0;
+    for (const item of files) {
+      totalIncomingBytes += estimateDataUrlBytes(item.pngBase64);
+    }
+    await ensureLocalStorageQuotaForIncomingBytes(totalIncomingBytes);
 
     const outputDir = resolveDataPath(['promo-banners'], ['promo-banners']);
     fs.mkdirSync(outputDir, { recursive: true });
@@ -676,6 +698,10 @@ appRouter.post('/api/banners/save', requireRole('owner', 'staff'), requireFeatur
 
     res.json({ ok: true, outputDir, savedFiles });
   } catch (error) {
+    if (error instanceof StorageQuotaError) {
+      sendStorageError(res, error, 'บันทึกไฟล์แบนเนอร์ไม่สำเร็จ');
+      return;
+    }
     const message = error instanceof Error ? error.message : 'บันทึกไฟล์แบนเนอร์ไม่สำเร็จ';
     res.status(500).json({ error: message });
   }
@@ -692,8 +718,7 @@ appRouter.post('/api/orders', requireRole('owner', 'staff'), async (req, res) =>
     const result = await createOrder(body);
     res.json(result);
   } catch (error) {
-    const message = formatStorageAwareError(error, 'บันทึกออเดอร์ไม่สำเร็จ');
-    res.status(400).json({ error: message });
+    sendStorageError(res, error, 'บันทึกออเดอร์ไม่สำเร็จ');
   }
 });
 
@@ -703,8 +728,7 @@ appRouter.post('/api/orders/batch', requireRole('owner', 'staff'), async (req, r
     const result = await createOrdersBatch(body.items || []);
     res.json(result);
   } catch (error) {
-    const message = formatStorageAwareError(error, 'บันทึกหลายรายการไม่สำเร็จ');
-    res.status(400).json({ error: message });
+    sendStorageError(res, error, 'บันทึกหลายรายการไม่สำเร็จ');
   }
 });
 
@@ -810,6 +834,7 @@ appRouter.get('/api/storage/status', requireRole('owner', 'staff'), async (_req,
 appRouter.post('/api/storage/cleanup', requireRole('owner'), async (req, res) => {
   try {
     const body = (req.body || {}) as CleanupOrderFilesOptions;
+    const expiredRes = await purgeExpiredOrderAssets().catch(() => ({ purgedCount: 0, freedBytes: 0 }));
     const result = await cleanupOrderFiles(body);
     recordAudit({
       actorId: req.authUser!.id,
@@ -817,9 +842,9 @@ appRouter.post('/api/storage/cleanup', requireRole('owner'), async (req, res) =>
       actorRole: req.authUser!.role,
       action: 'storage.cleanup',
       ip: req.ip,
-      detail: `cleanedOrders=${result.cleanedOrders}, freedBytes=${result.freedBytes}`,
+      detail: `cleanedOrders=${result.cleanedOrders}, freedBytes=${result.freedBytes}, expiredAssets=${expiredRes.purgedCount}`,
     });
-    res.json(result);
+    res.json({ ...result, purgedExpiredAssets: expiredRes.purgedCount });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'ล้างไฟล์รูปออเดอร์ไม่สำเร็จ';
     res.status(400).json({ error: message });
@@ -911,8 +936,7 @@ appRouter.post('/api/orders/:id/designs', requireRole('owner', 'staff'), async (
     const result = await saveOrderDesign(routeParam(req.params.id), body);
     res.json(result);
   } catch (error) {
-    const message = formatStorageAwareError(error, 'บันทึกแบบลงออเดอร์ไม่สำเร็จ');
-    res.status(400).json({ error: message });
+    sendStorageError(res, error, 'บันทึกแบบลงออเดอร์ไม่สำเร็จ');
   }
 });
 
@@ -925,8 +949,7 @@ appRouter.put('/api/orders/:id/designs/:designId', requireRole('owner', 'staff')
     });
     res.json(result);
   } catch (error) {
-    const message = formatStorageAwareError(error, 'อัปเดตแบบออกแบบไม่สำเร็จ');
-    res.status(400).json({ error: message });
+    sendStorageError(res, error, 'อัปเดตแบบออกแบบไม่สำเร็จ');
   }
 });
 
@@ -1166,8 +1189,7 @@ appRouter.post('/api/upload-sessions/:sessionId/image', async (req, res) => {
     });
     res.json(result);
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'ส่งรูปไม่สำเร็จ';
-    res.status(400).json({ error: message });
+    sendStorageError(res, error, 'ส่งรูปไม่สำเร็จ');
   }
 });
 
@@ -1183,8 +1205,7 @@ appRouter.post('/api/public/orders', async (req, res) => {
     const result = await atomicPublicCheckout(body);
     res.json(result);
   } catch (error) {
-    const message = formatStorageAwareError(error, 'ส่งคำสั่งทำไม่สำเร็จ');
-    res.status(400).json({ error: message });
+    sendStorageError(res, error, 'ส่งคำสั่งทำไม่สำเร็จ');
   }
 });
 

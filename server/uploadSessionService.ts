@@ -4,6 +4,13 @@ import path from 'node:path';
 import { getDb, isDbReady } from './db/database.js';
 import { resolveDataPath } from './runtimePaths.js';
 import { publishUploadReady } from './sseService.js';
+import {
+  assertAssetFileSizeWithinLimit,
+  assertWithinLocalQuota,
+  computeDirBytesSafe,
+  getLocalStorageQuotaConfig,
+  StorageQuotaError,
+} from './storageQuota.js';
 
 export type UploadPurpose = 'design' | 'slip';
 export type UploadKind = 'photo' | 'signature' | 'signature-draw' | 'slip';
@@ -185,6 +192,31 @@ export async function submitUploadToSession(
   }
 
   const parsed = parseImageDataUrl(payload.imageDataUrl);
+  assertAssetFileSizeWithinLimit(parsed.buffer.length, 'upload');
+
+  const quotaCfg = getLocalStorageQuotaConfig();
+  if (computeDirBytesSafe(UPLOAD_TEMP_DIR) + parsed.buffer.length > quotaCfg.maxUploadTempBytes) {
+    await purgeExpiredUploadSessions();
+    const afterUsed = computeDirBytesSafe(UPLOAD_TEMP_DIR);
+    if (afterUsed + parsed.buffer.length > quotaCfg.maxUploadTempBytes) {
+      throw new StorageQuotaError(
+        'พื้นที่พักไฟล์อัปโหลดชั่วคราวเต็ม กรุณารอสักครู่แล้วลองใหม่',
+        {
+          status: 507,
+          code: 'STORAGE_QUOTA_EXCEEDED',
+          usedBytes: afterUsed,
+          quotaBytes: quotaCfg.maxUploadTempBytes,
+        },
+      );
+    }
+  }
+
+  await assertWithinLocalQuota(parsed.buffer.length, {
+    onAutoPrune: async () => {
+      await purgeExpiredUploadSessions();
+    },
+  });
+
   const uploadId = crypto.randomBytes(4).toString('hex');
   const nextKind: UploadKind =
     row.purpose === 'slip' || payload.kind === 'slip'

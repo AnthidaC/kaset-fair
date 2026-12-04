@@ -1687,9 +1687,36 @@ export function OrderTracker({
                   ) : (
                     <HardDrive className="h-3.5 w-3.5 text-stone-500" />
                   )}
-                  {storageStatus.disk
-                    ? `ดิสก์ว่าง ${formatStorageBytes(storageStatus.disk.availableBytes)} / ${formatStorageBytes(storageStatus.disk.totalBytes)}`
-                    : 'พื้นที่เก็บข้อมูลเซิร์ฟเวอร์'}
+                  {storageStatus.localQuota?.enabled && storageStatus.localQuota.quotaBytes ? (
+                    <span className="inline-flex items-center gap-2">
+                      <span>
+                        โควตาพื้นที่ร้าน: {formatStorageBytes(storageStatus.localQuota.usedBytes)} /{' '}
+                        {formatStorageBytes(storageStatus.localQuota.quotaBytes)} (
+                        {storageStatus.localQuota.usedPercent ?? 0}%)
+                      </span>
+                      <span className="inline-block h-1.5 w-20 overflow-hidden rounded-full bg-stone-200">
+                        <span
+                          className={`block h-full rounded-full ${
+                            (storageStatus.localQuota.usedPercent ?? 0) >= 95
+                              ? 'bg-rose-600'
+                              : (storageStatus.localQuota.usedPercent ?? 0) >= 80
+                                ? 'bg-amber-500'
+                                : 'bg-emerald-600'
+                          }`}
+                          style={{
+                            width: `${Math.min(100, Math.max(2, storageStatus.localQuota.usedPercent ?? 0))}%`,
+                          }}
+                        />
+                      </span>
+                      <span className="rounded bg-stone-200/80 px-1.5 py-0.5 text-[10px] font-mono text-stone-700">
+                        {storageStatus.localQuota.policy === 'reject' ? 'Hard cap' : 'Auto-prune'}
+                      </span>
+                    </span>
+                  ) : storageStatus.disk ? (
+                    `ดิสก์ว่าง ${formatStorageBytes(storageStatus.disk.availableBytes)} / ${formatStorageBytes(storageStatus.disk.totalBytes)}`
+                  ) : (
+                    'พื้นที่เก็บข้อมูลเซิร์ฟเวอร์'
+                  )}
                 </span>
                 <span className="text-stone-500">
                   ไฟล์ออเดอร์ {formatStorageBytes(storageStatus.orderDesignsBytes)} • orders.json{' '}

@@ -364,6 +364,24 @@ export interface OrderItem {
   discountLabel?: string;
 }
 
+export interface LocalStorageQuotaStatus {
+  enabled: boolean;
+  quotaBytes: number | null;
+  usedBytes: number;
+  remainingBytes: number | null;
+  usedPercent: number | null;
+  policy: 'auto-prune' | 'reject';
+  exceeded: boolean;
+  warningLevel: 'ok' | 'warn' | 'critical';
+  maxAssetFileBytes: number;
+  maxUploadTempBytes: number;
+  breakdown: {
+    orderDesignsBytes: number;
+    uploadTempBytes: number;
+    bannersBytes: number;
+  };
+}
+
 export interface StorageStatusResponse {
   dataDir: string;
   disk: {
@@ -389,11 +407,12 @@ export interface StorageStatusResponse {
   autoPruneEnabled?: boolean;
   lastAutoPrune?: {
     at: string;
-    reason: 'low-disk' | 'critical-disk' | 'enospc';
+    reason: 'low-disk' | 'critical-disk' | 'enospc' | 'quota-limit';
     cleanedOrders: number;
     freedBytes: number;
     tier: 'synced-only' | 'all-completed';
   } | null;
+  localQuota?: LocalStorageQuotaStatus;
   assets?: {
     storageDriver: StorageDriver;
     assetCount: number;

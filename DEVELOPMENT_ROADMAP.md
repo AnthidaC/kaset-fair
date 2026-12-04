@@ -75,10 +75,11 @@
 ### Phase 3: Flexible Product Catalog, Storage Adapter, Packages & White-Label Engine ✅ *(เสร็จแล้ว)*
 *เป้าหมาย: ปลดล็อกข้อจำกัดที่ Hardcode สำหรับงานเกษตรแฟร์ จัดการไฟล์รูปภาพแบบมืออาชีพ และแบ่งขายเป็นแพ็กเกจสำเร็จรูป*
 
-1. **Pluggable Storage Adapter & `order_assets` Table** (`server/storageAdapter.ts`, `server/db/schema.ts`, `server/ordersService.ts`):
+1. **Pluggable Storage Adapter & `order_assets` Table** (`server/storageAdapter.ts`, `server/storageQuota.ts`, `server/db/schema.ts`, `server/ordersService.ts`):
    - ตาราง `order_assets` บันทึก metadata ของทุกไฟล์งาน (`raw_main`, `raw_secondary`, `raw_signature`, `slip`, `mockup`, `laser_bw`, `laser_svg`, `thumb`, `design_json`) พร้อม SHA-256 และวันหมดอายุ `expiresAt` (`RAW_ASSET_RETENTION_DAYS`)
    - บีบอัดรูปอัปโหลดลูกค้า (`raw_*`) และสลิปโอนเงิน (`slip`) เป็น **WebP (`<=1600px`, quality 85)** อัตโนมัติ ส่วนไฟล์สำหรับยิงเลเซอร์ (`laser_bw`, `laser_svg`) คงไว้แบบ **Lossless 100%**
    - รองรับ `STORAGE_DRIVER=local | local+drive | s3` (ลงนาม AWS SigV4 สำหรับ Cloudflare R2 / AWS S3 / MinIO โดยไม่พึ่ง SDK ภายนอก) และ Endpoint `GET /api/orders/:id/assets`
+   - **Host-Controlled Local Storage Quota (`server/storageQuota.ts`)**: ตั้งเพดานพื้นที่ `LOCAL_STORAGE_QUOTA_MB` ต่อร้านบนเซิร์ฟเวอร์กลางได้พร้อมนโยบาย `auto-prune` / `reject` (`HTTP 507 STORAGE_QUOTA_EXCEEDED`), จำกัดขนาดต่อไฟล์ `MAX_ASSET_FILE_MB` (`HTTP 413 ASSET_TOO_LARGE`), จำกัดพื้นที่ `upload-temp` (`MAX_UPLOAD_TEMP_MB`), และระบบ Auto-Purge ไฟล์หมดอายุ (`expires_at`)
 2. **Modular Package & Feature Flags Engine** (`server/packageConfig.ts`, `server/index.ts`, `src/components/Header.tsx`):
    - แยกแพ็กเกจ `APP_PACKAGE=starter | pro | enterprise | custom` พร้อม Middleware `requireFeature(...)` ป้องกัน Backend API (`403 FEATURE_DISABLED`) และซ่อนเมนู/UI ตามแพ็กเกจ
 3. **Dynamic Product & Shape Catalog** (`src/types.ts`, `src/data/woodPresets.ts`, `src/components/ShopSettingsPage.tsx`, `src/components/CustomerPortal.tsx`):

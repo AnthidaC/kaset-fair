@@ -5,6 +5,7 @@ import sharp from 'sharp';
 import { getDb, isDbReady } from './db/database.js';
 import { getActiveFeatureFlags } from './packageConfig.js';
 import { getDataDir } from './runtimePaths.js';
+import { assertAssetFileSizeWithinLimit } from './storageQuota.js';
 
 export type StorageDriver = 'local' | 'local+drive' | 's3';
 
@@ -317,6 +318,7 @@ export async function storeOrderAssetBuffer(params: {
 }> {
   const driver = resolveStorageDriver(Boolean(params.saveFilesToDrive));
   const optimized = await optimizeAssetBuffer(params.assetKind, params.buffer, params.mimeType);
+  assertAssetFileSizeWithinLimit(optimized.buffer.length, params.assetKind);
 
   let finalLocalPath = params.localPath;
   if (optimized.optimized) {
@@ -341,6 +343,13 @@ export async function storeOrderAssetBuffer(params: {
       );
       if (cloudUrl) {
         storageKey = `s3://${s3Cfg.bucket}/${s3Key}`;
+        if (process.env.S3_KEEP_LOCAL_CACHE === 'false') {
+          try {
+            fs.rmSync(finalLocalPath, { force: true });
+          } catch {
+            // ignore unlink error
+          }
+        }
       }
     }
   }
@@ -436,4 +445,51 @@ export async function getAssetStorageSummary(saveFilesToDrive = false): Promise<
     byKind[r.asset_kind] = { count, bytes };
   }
   return { storageDriver, assetCount, totalAssetBytes, byKind };
+}
+
+export async function purgeExpiredOrderAssets(
+  nowIso = new Date().toISOString(),
+): Promise<{ purgedCount: number; freedBytes: number }> {
+  if (!isDbReady()) return { purgedCount: 0, freedBytes: 0 };
+  const db = getDb();
+  const rows = await db.query<{
+    id: string;
+    storage_key: string;
+    size_bytes: number;
+    storage_driver: string;
+  }>(
+    `SELECT id, storage_key, size_bytes, storage_driver
+     FROM order_assets
+     WHERE expires_at IS NOT NULL AND expires_at <= ? AND storage_driver != 's3'`,
+    [nowIso],
+  );
+
+  if (rows.length === 0) return { purgedCount: 0, freedBytes: 0 };
+
+  const dataRoot = path.resolve(getDataDir() || process.cwd());
+  let purgedCount = 0;
+  let freedBytes = 0;
+
+  for (const row of rows) {
+    const relKey = String(row.storage_key || '').replace(/^\/+/, '');
+    if (relKey && !relKey.startsWith('s3://')) {
+      const resolved = path.resolve(dataRoot, relKey);
+      const relCheck = path.relative(dataRoot, resolved);
+      if (!relCheck.startsWith('..') && !path.isAbsolute(relCheck)) {
+        try {
+          if (fs.existsSync(resolved)) {
+            const st = fs.statSync(resolved);
+            fs.rmSync(resolved, { force: true });
+            freedBytes += st.size || Number(row.size_bytes || 0);
+          }
+        } catch {
+          // ignore unlink error
+        }
+      }
+    }
+    await db.execute(`DELETE FROM order_assets WHERE id = ?`, [row.id]).catch(() => {});
+    purgedCount += 1;
+  }
+
+  return { purgedCount, freedBytes };
 }

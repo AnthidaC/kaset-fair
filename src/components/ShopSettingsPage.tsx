@@ -43,6 +43,7 @@ import type {
   PackageEdition,
   PublicSettings,
   ShopAddonItem,
+  StorageStatusResponse,
   VolumeDiscountTier,
   WoodToneId,
 } from '../types';
@@ -107,6 +108,7 @@ export function ShopSettingsPage({
 }: ShopSettingsPageProps) {
   const [form, setForm] = useState<PublicSettings | null>(settings);
   const [lanUrls, setLanUrls] = useState<string[]>([]);
+  const [storageStatus, setStorageStatus] = useState<StorageStatusResponse | null>(null);
   const [saving, setSaving] = useState(false);
   const [cloudBusy, setCloudBusy] = useState<'push' | 'pull' | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -147,6 +149,12 @@ export function ShopSettingsPage({
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data?.lanUrls) setLanUrls(data.lanUrls);
+      })
+      .catch(() => {});
+    fetch(withUrlBase('/api/storage/status'))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.dataDir) setStorageStatus(data as StorageStatusResponse);
       })
       .catch(() => {});
   }, []);
@@ -1565,6 +1573,17 @@ export function ShopSettingsPage({
                 <p className="text-[11px] text-stone-500">
                   เปิด-ปิดโมดูลตามแพ็กเกจ (Starter / Pro / Enterprise / Custom) • Storage Driver ปัจจุบัน:{' '}
                   <strong className="font-mono text-stone-800">{form.storageDriver || 'local'}</strong>
+                  {storageStatus?.localQuota && (
+                    <>
+                      {' '}
+                      • โควตา Local:{' '}
+                      <strong className="font-mono text-stone-800">
+                        {storageStatus.localQuota.enabled && storageStatus.localQuota.quotaBytes
+                          ? `${(storageStatus.localQuota.usedBytes / (1024 * 1024)).toFixed(1)} / ${(storageStatus.localQuota.quotaBytes / (1024 * 1024)).toFixed(0)} MB (${storageStatus.localQuota.policy})`
+                          : 'ไม่จำกัด (On-Premise)'}
+                      </strong>
+                    </>
+                  )}
                 </p>
               </div>
             </div>
